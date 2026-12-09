@@ -260,15 +260,15 @@ func TestTransportRecoveryMatrix(t *testing.T) {
 				waitEvent(t, ctx, events, session.StateDetached)
 				waitEvent(t, ctx, events, session.StateResuming)
 				waitEvent(t, ctx, events, session.StateActive)
+				st := c.Stats()
+				if st.ResumeSuccesses != 1 || st.EndpointSwitches != 1 {
+					t.Fatal(st)
+				}
 				exchange(t, ctx, s, peer, 2)
 				exchange(t, ctx, peer, s, 2)
 				again, err := c.Connect(ctx)
 				if err != nil || again != s || svc.h.calls.Load() != originalCalls+1 {
 					t.Fatal("logical session replaced", err)
-				}
-				st := c.Stats()
-				if st.ResumeSuccesses != 1 || st.EndpointSwitches != 1 {
-					t.Fatal(st)
 				}
 				if err := s.Close(ctx); err != nil {
 					t.Fatal(err)

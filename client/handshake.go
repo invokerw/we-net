@@ -68,19 +68,18 @@ func (c *Client) attempt(ctx context.Context, l *login, index int) (err error) {
 		}
 	}
 	var peer wire.Control
-	if l.id == nil {
+	resuming := l.id != nil
+	if !resuming {
 		peer, err = c.open(handshake, b, l, credential)
 	} else {
 		c.mu.Lock()
 		c.totals.ResumeAttempts++
 		c.mu.Unlock()
 		defer func() {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			if err == nil {
-				c.totals.ResumeSuccesses++
-			} else {
+			if err != nil {
+				c.mu.Lock()
 				c.totals.ResumeFailures++
+				c.mu.Unlock()
 			}
 		}()
 		peer, err = c.resume(handshake, b, l.id, credential)
@@ -102,7 +101,15 @@ func (c *Client) attempt(ctx context.Context, l *login, index int) (err error) {
 	if err = handshake.Err(); err != nil {
 		return err
 	}
-	return l.id.engine.Activate(b, peer.Ack)
+	// Activate wakes application I/O and schedules the Active callback. Publish
+	// the outcome under the same lock that Stats uses to snapshot the binding.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	err = l.id.engine.Activate(b, peer.Ack)
+	if resuming && err == nil {
+		c.totals.ResumeSuccesses++
+	}
+	return err
 }
 
 func (c *Client) open(ctx context.Context, b *protocol.Binding, l *login, credential []byte) (wire.Control, error) {
