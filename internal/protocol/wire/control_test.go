@@ -1,0 +1,111 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"reflect"
+	"testing"
+
+	"github.com/invokerw/we-net/session"
+)
+
+func controls() []Control {
+	id := session.ID{15: 1}
+	token := [32]byte{31: 99}
+	return []Control{
+		{Kind: Open, Mask: AllowNone | AllowDeflate, MaxPlain: 61440, Credential: []byte("player")},
+		{Kind: OpenOK, Epoch: 1, SID: id, Token: token, Compression: Deflate, MaxPlain: 8192, GraceMS: 120000},
+		{Kind: Resume, Ack: 8, TxAck: 7, TxTried: 9, SID: id, Token: token, Credential: []byte("again")}, {Kind: ResumeOK, Ack: 7, Epoch: 2, TxAck: 6, TxTried: 8},
+		{Kind: Ready, Ack: 8, Epoch: 2}, {Kind: ReadyOK, Ack: 7, Epoch: 2}, {Kind: Reject, Reason: session.Busy}, {Kind: Close, Ack: 9, Reason: session.Normal},
+		{Kind: ACK, Ack: 9}, {Kind: ACK, Ack: 8, Flags: Gap}, {Kind: ACK, Ack: 8, Flags: Paused}, {Kind: Ping, Ack: 9, PingID: 55}, {Kind: Pong, Ack: 9, PingID: 55},
+	}
+}
+
+func TestControlFrames(t *testing.T) {
+	for _, f := range controls() {
+		b, err := f.AppendFrame([]byte{99})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b[0] != 99 {
+			t.Fatal("lost prefix")
+		}
+		b = b[1:]
+		g, err := DecodeControl(b)
+		if err != nil || !reflect.DeepEqual(f, g) {
+			t.Fatalf("kind %x round trip: %v", f.Kind, err)
+		}
+		bad := [][]byte{append(bytes.Clone(b), 1), b[:len(b)-1]}
+		for _, i := range []int{1, 2, 18} {
+			x := bytes.Clone(b)
+			x[i] = 0xff
+			bad = append(bad, x)
+		}
+		for _, x := range bad {
+			g, err := DecodeControl(x)
+			if !errors.Is(err, ErrInvalidFrame) || !reflect.DeepEqual(g, Control{}) {
+				t.Fatalf("kind %x exposed invalid frame", f.Kind)
+			}
+		}
+	}
+}
+
+func TestControlFieldValidation(t *testing.T) {
+	open, ok := controls()[0], controls()[1]
+	for _, bad := range []Control{{Kind: ACK, Flags: Gap | Paused}, {Kind: Open, Mask: AllowNone, MaxPlain: MaxPlain + 1}, {Kind: Open, Ack: 1, Mask: AllowNone, MaxPlain: 1}, {Kind: OpenOK, Epoch: 1, MaxPlain: 1, Compression: 2}, {Kind: Resume, TxAck: 1}, {Kind: Ready}, {Kind: Reject, Reason: 99}, {Kind: Kind(0xff)}} {
+		if _, err := bad.AppendFrame(nil); err == nil {
+			t.Fatalf("invalid control kind %x accepted", bad.Kind)
+		}
+	}
+	open.Credential = make([]byte, MaxCredential)
+	b, err := open.AppendFrame(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeControl(b); err != nil {
+		t.Fatal(err)
+	}
+	binary.BigEndian.PutUint16(b[headerSize+5:], 1)
+	if _, err := DecodeControl(b); err == nil {
+		t.Fatal("credential length mismatch accepted")
+	}
+	open.Credential = make([]byte, MaxCredential+1)
+	if _, err := open.AppendFrame(nil); err == nil {
+		t.Fatal("oversize credential accepted")
+	}
+	open.Credential = nil
+	open.Mask = AllowNone
+	if _, err := NegotiatedData(open, ok, true); err == nil {
+		t.Fatal("accepted unoffered algorithm")
+	}
+	if got, err := SelectCompression(AllowNone|AllowDeflate, AllowNone); err != nil || got != None {
+		t.Fatal("missing none fallback")
+	}
+	if _, err := SelectCompression(AllowDeflate, AllowDeflate); err == nil {
+		t.Fatal("accepted missing mandatory none")
+	}
+}
+
+func FuzzControl(f *testing.F) {
+	for _, c := range controls() {
+		b, err := c.AppendFrame(nil)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(b)
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		c, err := DecodeControl(b)
+		if err != nil {
+			if !reflect.DeepEqual(c, Control{}) {
+				t.Fatal("partial control")
+			}
+			return
+		}
+		got, err := c.AppendFrame(nil)
+		if err != nil || !bytes.Equal(got, b) {
+			t.Fatal("control encoding mismatch")
+		}
+	})
+}
