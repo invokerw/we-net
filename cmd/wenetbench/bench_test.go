@@ -6,12 +6,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/invokerw/we-net/server"
+	"github.com/invokerw/we-net/session"
 	"go.uber.org/goleak"
 )
 
@@ -37,6 +40,58 @@ func TestAudit(t *testing.T) {
 		t.Fatal(a)
 	}
 }
+
+// Track which public send method the benchmark exercises for each burst.
+type recordedSends struct {
+	session.Session
+	tail    uint64
+	singles int
+	batches []int
+}
+
+func (s *recordedSends) Send(context.Context, session.Message) (uint64, error) {
+	s.singles++
+	s.tail++
+	return s.tail, nil
+}
+func (s *recordedSends) SendBatch(_ context.Context, msgs []session.Message) (uint64, error) {
+	first := s.tail + 1
+	s.batches = append(s.batches, len(msgs))
+	s.tail += uint64(len(msgs))
+	return first, nil
+}
+func (*recordedSends) WaitAck(context.Context, uint64) error { return nil }
+
+func TestUploadBurst(t *testing.T) {
+	for _, batch := range []int{1, 16} {
+		t.Run(strconv.Itoa(batch), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := workload{Duration: 2125 * time.Millisecond, Rate: 8, Payload: 64, Batch: batch, UploadBurst: 16}
+				s := &recordedSends{}
+				f := newSender(t.Context(), s)
+				start := time.Now()
+				err := generate(t.Context(), w, f, start, uploadMsg, func(tail uint64) {
+					due := w.offset(16)
+					if tail == 17 {
+						due = w.offset(17)
+					}
+					if elapsed := time.Since(start); elapsed != due {
+						t.Errorf("sequence %d released at %v, want %v", tail, elapsed, due)
+					}
+				})
+				f.finish()
+				if err != nil || f.totals.Acked != 17 {
+					t.Fatalf("generate: %v, ACKs: %d", err, f.totals.Acked)
+				}
+				if batch == 1 && (s.singles != 17 || len(s.batches) != 0) ||
+					batch == 16 && (s.singles != 1 || !slices.Equal(s.batches, []int{16})) {
+					t.Fatalf("Send called %d times, SendBatch sizes %v", s.singles, s.batches)
+				}
+			})
+		})
+	}
+}
+
 func TestBenchmark(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent(), goleak.IgnoreAnyFunction("github.com/xtaci/kcp-go/v5.sendWorker"))
 	ctx, cancel := context.WithCancel(t.Context())
@@ -78,7 +133,7 @@ func TestBenchmark(t *testing.T) {
 				args = append(args, "-duration", "1.1s", "-rate", "20", "-disconnect-every", "320ms")
 			}
 			if mode == "compress" {
-				args = append(args, "-payload", "2048", "-batch", "4")
+				args = append(args, "-payload", "2048", "-batch", "4", "-echo-batch", "1")
 			}
 			if scenario == "timeout" {
 				args = append(args, "-slow-pause", "2s", "-drain", "50ms")

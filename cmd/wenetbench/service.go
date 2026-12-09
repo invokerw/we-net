@@ -107,7 +107,11 @@ func (h *service) OnSession(ctx context.Context, p server.Principal, s session.S
 	echo := newSender(play, s)
 	defer func() { cancel(); echo.finish(); <-pushDone }()
 	scratch := make([]byte, w.Payload)
-	buf := make([]session.Received, w.Batch)
+	echoBatch := w.EchoBatch
+	if echoBatch == 0 {
+		echoBatch = w.Batch
+	}
+	buf := make([]session.Received, echoBatch)
 	for {
 		n, err := s.RecvBatch(play, buf)
 		if err != nil {

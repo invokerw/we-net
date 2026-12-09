@@ -24,6 +24,8 @@ type runConfig struct {
 	Rate           int           `json:"messages_per_player_s"`
 	Payload        int           `json:"payload_bytes"`
 	Batch          int           `json:"batch"`
+	UploadBurst    int           `json:"upload_burst,omitempty"`
+	EchoBatch      int           `json:"echo_batch,omitempty"`
 	Seed           uint64        `json:"seed"`
 	Pattern        string        `json:"pattern"`
 	Compression    string        `json:"compression"`
@@ -35,7 +37,7 @@ type runConfig struct {
 }
 
 func (c runConfig) workload(run uint64, id uint32) workload {
-	return workload{Run: run, Player: id, Scenario: c.Scenario, Duration: c.Duration, Rate: c.Rate, Payload: c.Payload, Batch: c.Batch, Seed: c.Seed, Pattern: c.Pattern, Compression: c.Compression}
+	return workload{Run: run, Player: id, Scenario: c.Scenario, Duration: c.Duration, Rate: c.Rate, Payload: c.Payload, Batch: c.Batch, UploadBurst: c.UploadBurst, EchoBatch: c.EchoBatch, Seed: c.Seed, Pattern: c.Pattern, Compression: c.Compression}
 }
 func (c runConfig) validate() error {
 	if err := c.workload(0, 0).validate(); err != nil {

@@ -35,6 +35,8 @@ type workload struct {
 	Rate        int           `json:"rate"`
 	Payload     int           `json:"payload"`
 	Batch       int           `json:"batch"`
+	UploadBurst int           `json:"upload_burst,omitempty"`
+	EchoBatch   int           `json:"echo_batch,omitempty"`
 	Seed        uint64        `json:"seed"`
 	Pattern     string        `json:"pattern"`
 	Compression string        `json:"compression"`
@@ -51,6 +53,12 @@ func (w workload) validate() error {
 	}
 	if w.Payload < headerBytes || w.Payload > maxPayload || w.Batch < 1 || w.Batch > 16 {
 		return fmt.Errorf("payload must be %d..%d bytes and batch 1..16", headerBytes, maxPayload)
+	}
+	if w.UploadBurst != 0 && (w.UploadBurst < w.Batch || w.UploadBurst > 16) {
+		return errors.New("upload-burst must be 0 or in [batch,16]")
+	}
+	if w.EchoBatch < 0 || w.EchoBatch > 16 {
+		return errors.New("echo-batch must be in [0,16]")
 	}
 	if w.Pattern != "repeated" && w.Pattern != "random" && w.Pattern != "mixed" {
 		return errors.New("pattern must be repeated, random or mixed")

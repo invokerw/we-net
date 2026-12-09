@@ -72,7 +72,13 @@ func newSender(ctx context.Context, s session.Session) *sender {
 	return f
 }
 func (f *sender) send(ctx context.Context, msgs []session.Message) error {
-	first, err := f.session.SendBatch(ctx, msgs)
+	var first uint64
+	var err error
+	if len(msgs) == 1 {
+		first, err = f.session.Send(ctx, msgs[0])
+	} else {
+		first, err = f.session.SendBatch(ctx, msgs)
+	}
 	if err != nil {
 		return err
 	}
@@ -99,8 +105,12 @@ func generate(ctx context.Context, w workload, s *sender, start time.Time, kind 
 	s.totals.Planned = count
 	stop, cancel := context.WithDeadline(ctx, start.Add(w.Duration))
 	defer cancel()
+	burst := w.Batch
+	if kind == uploadMsg && w.UploadBurst != 0 {
+		burst = w.UploadBurst
+	}
 	for seq := uint64(1); seq <= count; {
-		n := int(min(uint64(w.Batch), count-seq+1))
+		n := int(min(uint64(burst), count-seq+1))
 		if err := sleepUntil(stop, timer, start.Add(w.offset(seq+uint64(n)-1))); err != nil {
 			return err
 		}
@@ -108,11 +118,15 @@ func generate(ctx context.Context, w workload, s *sender, start time.Time, kind 
 		for i := range msgs {
 			msgs[i] = w.message(seq+uint64(i), kind)
 		}
-		if err := s.send(stop, msgs); err != nil {
-			return err
-		}
-		if onSend != nil {
-			onSend(s.last)
+		for len(msgs) > 0 {
+			size := min(w.Batch, len(msgs))
+			if err := s.send(stop, msgs[:size]); err != nil {
+				return err
+			}
+			if onSend != nil {
+				onSend(s.last)
+			}
+			msgs = msgs[size:]
 		}
 		seq += uint64(n)
 	}
