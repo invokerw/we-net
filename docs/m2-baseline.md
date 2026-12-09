@@ -16,3 +16,5 @@
 ```sh
 go test -run '^$' -bench '^BenchmarkOrderedSession$' -benchmem -benchtime=1s -count=5 -cpu=4 ./internal/protocol
 ```
+
+同为 64 B 小包，Linux 回环实测补充了每条业务消息的系统调用数，以及包含凑批等待的回显 p99。[单条与每批 16 条对照](linux-send-batch.md)
