@@ -25,3 +25,23 @@
 断线后，客户端优先重试上次成功的端点，再轮换同组端点。只要原服务进程仍保存会话，TCP、WebSocket 和 KCP 可以互相接管，业务继续使用同一个 `session.Session`。客户端在取得 OPEN_OK 时保存恢复资料，服务端在收到 READY 时提交新绑定。双方从对端已接收的序号继续发送。`Shutdown(ctx)` 停止接入和新的发送入队，等待已入队的消息得到确认，直到排空或达到截止时间。
 
 `Server.Stats()` 可查看活动会话、挂起会话、挂起字节、淘汰数和恢复结果。96 个会话同时断线的实测值与复现命令见[挂起内存基线](docs/m3-detached-memory.md)。
+
+## M4 压测与示例
+
+运行 `go run ./examples/echo` 会在本机建立经 Noise 认证的 TCP 会话，发送一条消息、等待 ACK，并打印回显。用 `-endpoint` 可以指定其他监听地址。[回显示例](examples/echo/main.go)
+
+`wenetbench` 提供 `echo`、`push`、`resume`、`slow`、`compress` 和 `mixed` 六种场景。先在一个终端启动压测服务，再在另一个终端用它生成的公钥连接。示例中的服务只绑定回环地址，压测凭据只用来区分运行和玩家。
+
+```sh
+go build -o ./wenetbench ./cmd/wenetbench
+./wenetbench serve -listen tcp://127.0.0.1:7000 -listen ws://127.0.0.1:7001/game \
+  -public-key-out /tmp/wenet.pub -max-conns-per-ip 2048 -max-handshakes-per-ip 64
+```
+
+```sh
+./wenetbench run -endpoints tcp://127.0.0.1:7000,ws://127.0.0.1:7001/game \
+  -server-key /tmp/wenet.pub -scenario resume -clients 100 -ramp 5s -duration 30s \
+  -disconnect-every 5s -rate 20 -payload 256 -seed 42 -json resume.json
+```
+
+`run -help` 列出全部参数。每个玩家使用独立业务序号，JSON 分方向记录计划、入队、确认和实收，并给出首个错误。排空超时或交付校验失败时，命令写出报告并以非零状态退出。

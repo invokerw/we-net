@@ -1,0 +1,231 @@
+package main
+
+import (
+	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/invokerw/we-net/server"
+	"github.com/invokerw/we-net/session"
+	"github.com/invokerw/we-net/transport"
+	"github.com/invokerw/we-net/transport/drivers"
+	"github.com/invokerw/we-net/transport/ws"
+)
+
+func credential(run uint64, player uint32) []byte {
+	b := make([]byte, 13)
+	b[0] = benchVersion
+	binary.BigEndian.PutUint64(b[1:], run)
+	binary.BigEndian.PutUint32(b[9:], player)
+	return b
+}
+func identity(run uint64, player uint32) server.Principal {
+	return server.Principal{TenantID: strconv.FormatUint(run, 16), PlayerID: strconv.FormatUint(uint64(player), 10)}
+}
+func benchAuth(_ context.Context, b []byte) (server.Principal, error) {
+	if len(b) != 13 || b[0] != benchVersion {
+		return server.Principal{}, session.AuthDenied
+	}
+	return identity(binary.BigEndian.Uint64(b[1:]), binary.BigEndian.Uint32(b[9:])), nil
+}
+
+type service struct {
+	server.BuiltinHandler
+	srv    *server.Server
+	limits server.Limits
+	meter  meter
+	build  build
+	ready  func([]string)
+}
+
+func (h *service) OnBoot(*server.Server) { _, eps := h.meter.snapshot(); h.ready(eps) }
+func (h *service) sample() snapshot {
+	r, eps := h.meter.snapshot()
+	return snapshot{benchVersion, h.build, h.limits, eps, h.srv.Stats(), processNow(), r}
+}
+
+type receipt struct {
+	Upload        audit     `json:"upload"`
+	Echo          sent      `json:"echo"`
+	Push          sent      `json:"push"`
+	EchoACK       histogram `json:"echo_ack"`
+	PushACK       histogram `json:"push_ack"`
+	UploadThrough uint64    `json:"upload_contiguous_through"`
+	First         *issue    `json:"first_error,omitempty"`
+}
+
+func (h *service) OnSession(ctx context.Context, p server.Principal, s session.Session) {
+	defer s.Close(context.Background())
+	if p.PlayerID == "0" {
+		for {
+			req, err := s.Recv(ctx)
+			if err != nil || req.ID != probeMsg {
+				return
+			}
+			if sendJSON(ctx, s, sampleMsg, h.sample()) != nil {
+				return
+			}
+		}
+	}
+	var w workload
+	if receiveJSON(ctx, s, startMsg, &w) != nil || w.validate() != nil || p != identity(w.Run, w.Player) {
+		return
+	}
+	if sendJSON(ctx, s, readyMsg, benchVersion) != nil {
+		return
+	}
+	play, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var r receipt
+	pushDone := make(chan struct{})
+	start := time.Now()
+	if w.hasPush() {
+		go func() {
+			defer close(pushDone)
+			f := newSender(play, s)
+			err := generate(play, w, f, start, pushMsg, nil)
+			f.finish()
+			r.Push = f.totals
+			r.PushACK = f.latency
+			if err != nil && play.Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
+				cancel()
+			}
+		}()
+	} else {
+		close(pushDone)
+	}
+	echo := newSender(play, s)
+	defer func() { cancel(); echo.finish(); <-pushDone }()
+	scratch := make([]byte, w.Payload)
+	buf := make([]session.Received, w.Batch)
+	for {
+		n, err := s.RecvBatch(play, buf)
+		if err != nil {
+			return
+		}
+		var replies []session.Message
+		finished := false
+		for _, m := range buf[:n] {
+			if m.ID == finishMsg && !finished {
+				finished = true
+				continue
+			}
+			if finished || m.ID != uploadMsg || !w.hasUpload() {
+				return
+			}
+			if problem := r.Upload.check(w, m.Payload, scratch, uploadMsg, "upload"); r.First == nil {
+				r.First = problem
+			}
+			replies = append(replies, session.Message{ID: echoMsg, Payload: m.Payload, NoCompress: w.Compression == "none"})
+		}
+		if len(replies) > 0 {
+			echo.totals.Planned += uint64(len(replies))
+			if echo.send(play, replies) != nil {
+				return
+			}
+		}
+		if finished {
+			break
+		}
+	}
+	// Echo and push producers have stopped before the receipt is emitted. Their
+	// last WaitAck proves the receiver admitted every preceding outbound record.
+	<-pushDone
+	if echo.last != 0 && s.WaitAck(play, echo.last) != nil {
+		return
+	}
+	// Close and join the ACK observer before reading its histogram and totals.
+	echo.finish()
+	r.UploadThrough = r.Upload.prefix
+	r.Echo = echo.totals
+	r.EchoACK = echo.latency
+	data, err := json.Marshal(r)
+	if err != nil {
+		return
+	}
+	seq, err := s.Send(play, session.Message{ID: resultMsg, Payload: data})
+	if err == nil {
+		_ = s.WaitAck(play, seq)
+	}
+	// The client consumes the queued receipt before closing its session.
+	if err == nil {
+		_, _ = s.Recv(play)
+	}
+}
+
+type serveConfig struct {
+	listen               []string
+	publicOut, cert, key string
+	limits               server.Limits
+}
+
+func serve(ctx context.Context, c serveConfig, ready func([]string), output io.Writer) error {
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	h := &service{limits: c.limits, build: buildInfo()}
+	var opts []server.Option
+	var overrides []transport.Driver
+	if c.cert != "" || c.key != "" {
+		cert, err := tls.LoadX509KeyPair(c.cert, c.key)
+		if err != nil {
+			return err
+		}
+		overrides = append(overrides, ws.NewTLS(ws.WithTLSConfig(&tls.Config{Certificates: []tls.Certificate{cert}})))
+	}
+	reg, err := drivers.NewRegistry(overrides...)
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]bool)
+	for _, ep := range c.listen {
+		d, err := reg.Lookup(ep)
+		if err != nil {
+			return err
+		}
+		if !seen[d.Scheme()] {
+			opts = append(opts, server.WithDriver(meteredDriver{d, &h.meter}))
+			seen[d.Scheme()] = true
+		}
+	}
+	opts = append(opts, server.WithListen(c.listen...), server.WithServerKey(key), server.WithHandler(h), server.WithAuthenticator(benchAuth), server.WithLimits(c.limits))
+	h.srv, err = server.New(opts...)
+	if err != nil {
+		return err
+	}
+	// Publish the key only after all listeners have bound successfully.
+	var publishErr error
+	serviceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	h.ready = func(eps []string) {
+		pub := hex.EncodeToString(key.PublicKey().Bytes())
+		publishErr = os.WriteFile(c.publicOut, []byte(pub+"\n"), 0644)
+		if publishErr != nil {
+			cancel()
+			return
+		}
+		fmt.Fprintf(output, "listening %v, public key %s\n", eps, c.publicOut)
+		if ready != nil {
+			ready(eps)
+		}
+	}
+	err = h.srv.Serve(serviceCtx)
+	if publishErr != nil {
+		return publishErr
+	}
+	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+		return nil
+	}
+	return err
+}

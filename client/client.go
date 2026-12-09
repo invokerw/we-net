@@ -38,6 +38,7 @@ type Stats struct {
 type Client struct {
 	endpoints           []string
 	registry            *transport.Registry
+	overrides           []transport.Driver
 	key                 *ecdh.PublicKey
 	credentials         Credentials
 	policy              ReconnectPolicy
@@ -63,7 +64,20 @@ func New(opts ...Option) (*Client, error) {
 			return nil, err
 		}
 	}
-	registry, err := drivers.NewRegistry(ws.NewTLS(ws.WithTLSConfig(c.tls)))
+	overrides := c.overrides
+	if c.tls != nil {
+		provided := false
+		for _, d := range overrides {
+			if d.Scheme() == transport.SchemeWSS {
+				provided = true
+				break
+			}
+		}
+		if !provided {
+			overrides = append(overrides, ws.NewTLS(ws.WithTLSConfig(c.tls)))
+		}
+	}
+	registry, err := drivers.NewRegistry(overrides...)
 	if err != nil {
 		return nil, err
 	}

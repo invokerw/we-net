@@ -1,0 +1,126 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/invokerw/we-net/server"
+	"go.uber.org/goleak"
+)
+
+func TestAudit(t *testing.T) {
+	w := workload{Run: 15, Player: 2, Scenario: "echo", Duration: 175 * time.Millisecond, Rate: 20, Payload: 64, Batch: 1, Seed: 42, Pattern: "mixed", Compression: "none"}
+	if w.count() != 4 || w.offset(4) != 150*time.Millisecond {
+		t.Fatal("fractional schedule", w.count(), w.offset(4))
+	}
+	a := audit{}
+	scratch := make([]byte, w.Payload)
+	check := func(seq uint64) *issue {
+		return a.check(w, w.message(seq, uploadMsg).Payload, scratch, uploadMsg, "upload")
+	}
+	if check(1) != nil || check(3).Sequence != 2 || check(2).Detail != "out of order" || check(2).Detail != "duplicate" || check(4) != nil {
+		t.Fatal(a)
+	}
+	wrong := w
+	wrong.Player++
+	if p := a.check(w, wrong.message(4, uploadMsg).Payload, scratch, uploadMsg, "upload"); p == nil || p.Detail != "payload content or identity" {
+		t.Fatal(p)
+	}
+	if a.Unique != 4 || a.Duplicates != 1 || a.Reordered != 1 || a.Gaps != 1 || a.Corrupt != 1 || a.prefix != 4 {
+		t.Fatal(a)
+	}
+}
+func TestBenchmark(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent(), goleak.IgnoreAnyFunction("github.com/xtaci/kcp-go/v5.sendWorker"))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "bench.pub")
+	bound := make(chan []string, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(ctx, serveConfig{listen: []string{"tcp://127.0.0.1:0", "ws://127.0.0.1:0/game", "kcp://127.0.0.1:0"}, publicOut: keyPath, limits: server.DefaultLimits()}, func(eps []string) { bound <- eps }, io.Discard)
+	}()
+	var eps []string
+	select {
+	case eps = <-bound:
+	case err := <-done:
+		t.Fatal(err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("bind timeout")
+	}
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	for _, scenario := range []string{"echo", "push", "resume", "slow", "compress", "mixed", "idle", "timeout"} {
+		t.Run(scenario, func(t *testing.T) {
+			mode := scenario
+			duration, rate := "320ms", 25
+			if mode == "idle" {
+				mode = "echo"
+				rate = 0
+			}
+			if mode == "timeout" {
+				mode = "slow"
+			}
+			args := []string{"run", "-server-key", keyPath, "-endpoints", strings.Join(eps, ","), "-scenario", mode, "-rate", strconv.Itoa(rate), "-ramp", "15ms", "-duration", duration, "-clients", "4", "-drain", "3s", "-slow-pause", "180ms", "-recv-slots", "2"}
+			if mode == "resume" || mode == "mixed" {
+				args = append(args, "-duration", "1.1s", "-rate", "20", "-disconnect-every", "320ms")
+			}
+			if mode == "compress" {
+				args = append(args, "-payload", "2048", "-batch", "4")
+			}
+			if scenario == "timeout" {
+				args = append(args, "-slow-pause", "2s", "-drain", "50ms")
+			}
+			file := filepath.Join(dir, scenario+".json")
+			args = append(args, "-json", file)
+			err := command(ctx, args, io.Discard, io.Discard)
+			b, readErr := os.ReadFile(file)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			var r report
+			if e := json.Unmarshal(b, &r); e != nil {
+				t.Fatal(e)
+			}
+			if scenario == "timeout" {
+				if err == nil || r.OK || r.DrainTimeouts == 0 || r.First == nil || r.First.Direction != "echo" || r.First.Sequence != 1 {
+					t.Fatalf("expected reported drain failure: err=%v first=%+v timeouts=%d", err, r.First, r.DrainTimeouts)
+				}
+				return
+			}
+			if err != nil || !r.OK || r.Completed != 4 || r.Connected != 4 {
+				t.Fatalf("err=%v players=%d/%d upload=%+v echo=%+v push=%+v", err, r.Completed, r.Connected, r.Upload, r.Echo, r.Push)
+			}
+			n := 4 * r.Config.workload(r.RunID, 1).count()
+			if mode != "push" && (r.Upload.Unique != n || r.EchoLatency.Samples != n) {
+				t.Fatal("uplink/echo", r.Upload, r.Echo, r.EchoLatency)
+			}
+			if (mode == "push" || mode == "mixed") && r.Push.Unique != n {
+				t.Fatal("push", r.Push)
+			}
+			if r.ACKLatency.Samples != r.Upload.Acked+r.Echo.Acked+r.Push.Acked {
+				t.Fatal("missing ACK timestamps", r.ACKLatency)
+			}
+			if mode == "slow" && (r.PausedWithQueue != 4 || r.PausedBytes == 0) {
+				t.Fatal("consumer queue was not exercised", r.PausedBytes)
+			}
+			if mode == "resume" || mode == "mixed" {
+				if r.ForcedCuts < 8 || r.ProtocolSwitches != r.ForcedCuts || r.Recovery.Samples != uint64(r.ForcedCuts) || r.RecoveryDrain.Samples != r.Recovery.Samples || r.ClientStats.ResumeSuccesses != r.Recovery.Samples {
+					t.Fatal("recoveries", r.ForcedCuts, r.ProtocolSwitches, r.Recovery, r.RecoveryDrain, r.ClientStats)
+				}
+			}
+		})
+	}
+}

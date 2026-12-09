@@ -6,6 +6,8 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+
+	"github.com/invokerw/we-net/transport"
 )
 
 func WithEndpoints(endpoints ...string) Option {
@@ -78,6 +80,18 @@ func WithLogger(l *slog.Logger) Option {
 			return errors.New("client: nil logger")
 		}
 		c.logger = l
+		return nil
+	}
+}
+
+// WithDriver installs an ordered transport driver, overriding the built-in for
+// its scheme. A custom WSS driver is responsible for its own TLS configuration.
+func WithDriver(d transport.Driver) Option {
+	return func(c *Client) error {
+		if d == nil {
+			return errors.New("client: nil driver")
+		}
+		c.overrides = append(c.overrides, d)
 		return nil
 	}
 }
