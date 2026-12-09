@@ -45,6 +45,9 @@ func (b *Budget) check(n int, reserve bool) (bool, <-chan struct{}) {
 	}
 	if reserve {
 		b.used += n
+		if n < 0 { // an atomic replacement returned more storage than it took
+			b.changed.wake()
+		}
 	}
 	return true, nil
 }

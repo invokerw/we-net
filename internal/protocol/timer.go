@@ -22,9 +22,9 @@ func (b *activeBinding) rto() time.Duration {
 }
 
 func (e *Engine) resetRTO(b *activeBinding, now time.Time) {
-	b.timeouts, b.oldestRetry = 0, false
+	b.timeouts = 0
 	b.rtoStart = time.Time{}
-	if b.flow == flowOpen && e.txAck < e.txTried {
+	if b.flow == flowOpen && e.txAck < b.sent {
 		b.rtoStart = now
 	}
 	wake(b.timer)
@@ -70,7 +70,10 @@ func (e *Engine) timerLoop(b *activeBinding) {
 // return value asks the caller to detach under the same generation check.
 func (b *activeBinding) deadline(now time.Time) time.Time {
 	next := b.lastIn.Add(idleTimeout)
-	if !next.After(now) {
+	if b.readBlocked {
+		// ACKs and probes may be waiting behind the DATA held by our reader.
+		next = now.Add(idleTimeout)
+	} else if !next.After(now) {
 		return next
 	}
 	if !b.ackBy.IsZero() {
@@ -81,15 +84,13 @@ func (b *activeBinding) deadline(now time.Time) time.Time {
 			next = b.ackBy
 		}
 	}
-	if !b.rtoStart.IsZero() {
+	if !b.readBlocked && !b.rtoStart.IsZero() {
 		due := b.rtoStart.Add(b.rto())
 		if !due.After(now) {
 			b.timeouts++
 			switch b.timeouts {
-			case 1:
+			case 1, 2:
 				b.pingPending = true
-			case 2:
-				b.oldestRetry = true
 			default:
 				return now
 			}

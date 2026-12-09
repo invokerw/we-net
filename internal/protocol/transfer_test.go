@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	mathrand "math/rand"
 	"testing"
 	"time"
 
@@ -82,15 +81,10 @@ func tcpBindings(t testing.TB, ctx context.Context, key *ecdh.PrivateKey, captur
 
 type faultBinding struct {
 	*Binding
-	dropSeq, holdSeq                        uint64
-	dropped, reordered, duplicated, lostACK bool
-	held, next                              ActiveFrame
+	duplicated, lostACK bool
+	next                ActiveFrame
 }
 
-func injectFaults(b *Binding, seed int64) *faultBinding {
-	r := mathrand.New(mathrand.NewSource(seed))
-	return &faultBinding{Binding: b, holdSeq: uint64(3 + r.Intn(3)), dropSeq: uint64(9 + r.Intn(3))}
-}
 func (b *faultBinding) ReadActive(ctx context.Context, c *wire.DataCodec) (ActiveFrame, error) {
 	if b.next.Control.Kind != 0 {
 		f := b.next
@@ -109,19 +103,9 @@ func (b *faultBinding) ReadActive(ctx context.Context, c *wire.DataCodec) (Activ
 		if f.Control.Kind != wire.Data {
 			return f, nil
 		}
-		switch {
-		case b.held.Control.Kind != 0:
-			b.next, b.held = b.held, ActiveFrame{}
-			b.reordered = true
-		case f.Message.Seq == 1 && !b.duplicated:
+		if f.Message.Seq == 1 && !b.duplicated {
 			b.next = f
 			b.duplicated = true
-		case f.Message.Seq == b.holdSeq && !b.reordered:
-			b.held = f
-			continue
-		case f.Message.Seq == b.dropSeq && !b.dropped:
-			b.dropped = true
-			continue
 		}
 		return f, nil
 	}
@@ -141,7 +125,7 @@ func TestEncryptedBidirectionalFaults(t *testing.T) {
 	a, b := testEngine(t, l, wire.Deflate, nil, nil), testEngine(t, l, wire.Deflate, nil, nil)
 	defer a.Close(ctx)
 	defer b.Close(ctx)
-	ac, bc := injectFaults(ca, 42), injectFaults(sb, 43)
+	ac, bc := &faultBinding{Binding: ca}, &faultBinding{Binding: sb}
 	const count = 96
 	var sent [2][]session.Message
 	for side, s := range []*Engine{a, b} {
@@ -190,7 +174,7 @@ func TestEncryptedBidirectionalFaults(t *testing.T) {
 		if err := s.WaitAck(ctx, count); err != nil {
 			t.Fatal(err)
 		}
-		if stats := s.Stats(); stats.Received != count || stats.Acked != count || stats.Inflight != 0 || stats.RecvBufBytes != 0 || stats.Retransmits == 0 || stats.Duplicates == 0 {
+		if stats := s.Stats(); stats.Received != count || stats.Acked != count || stats.Inflight != 0 || stats.RecvBufBytes != 0 || stats.Retransmits != 0 || stats.Duplicates == 0 {
 			t.Fatal(stats)
 		}
 	}
@@ -201,8 +185,8 @@ func TestEncryptedBidirectionalFaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, f := range []*faultBinding{ac, bc} {
-		if !f.dropped || !f.reordered || !f.duplicated || !f.lostACK {
-			t.Fatalf("fault coverage: drop=%v reorder=%v duplicate=%v ack=%v", f.dropped, f.reordered, f.duplicated, f.lostACK)
+		if !f.duplicated || !f.lostACK {
+			t.Fatalf("fault coverage: duplicate=%v ack=%v", f.duplicated, f.lostACK)
 		}
 	}
 }
@@ -235,32 +219,26 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 		}
 		<-capture // Noise initiator hello
 		<-capture // initial flow advertisement
-		for attempt := range 2 {
-			var flags byte
-			if attempt > 0 {
-				flags = wire.Gap
+		if err := peer.WriteControl(ctx, wire.Control{Kind: wire.ACK}); err != nil {
+			t.Fatal(err)
+		}
+		f, err := peer.ReadActive(ctx, e.codec)
+		if err != nil || f.Message.Seq != 1 || f.Message.ID != 7 || !bytes.Equal(payload, f.Message.Payload) {
+			t.Fatal(round, f.Control, err)
+		}
+		select {
+		case record := <-capture:
+			if len(record) >= len(payload) {
+				t.Fatal("DATA was not compressed")
 			}
-			if err := peer.WriteControl(ctx, wire.Control{Kind: wire.ACK, Flags: flags}); err != nil {
-				t.Fatal(err)
-			}
-			f, err := peer.ReadActive(ctx, e.codec)
-			if err != nil || f.Message.Seq != 1 || f.Message.ID != 7 || !bytes.Equal(payload, f.Message.Payload) {
-				t.Fatal(round, attempt, f.Control, err)
-			}
-			select {
-			case record := <-capture:
-				if len(record) >= len(payload) {
-					t.Fatal("DATA was not compressed")
+			for _, old := range ciphertexts {
+				if bytes.Equal(record, old) {
+					t.Fatal("ciphertext reused on retry or fresh binding")
 				}
-				for _, old := range ciphertexts {
-					if bytes.Equal(record, old) {
-						t.Fatal("ciphertext reused on retry or fresh binding")
-					}
-				}
-				ciphertexts = append(ciphertexts, record)
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
 			}
+			ciphertexts = append(ciphertexts, record)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
 		}
 		// Observe a subsequent control write before retiring the binding. The
 		// record may reach the peer before the DATA writer publishes its stats.
@@ -284,7 +262,7 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 	if err := e.WaitAck(ctx, 1); err != nil {
 		t.Fatal(err)
 	}
-	if s := e.Stats(); s.Retransmits != 3 || s.Acked != 1 {
+	if s := e.Stats(); s.Retransmits != 1 || s.Acked != 1 {
 		t.Fatal(s)
 	}
 }

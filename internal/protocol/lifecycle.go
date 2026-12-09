@@ -118,8 +118,8 @@ func (e *Engine) Status() Status {
 	return Status{State: e.state, Reason: e.reason, ActiveSince: e.lifecycle.activeSince, Offline: e.lifecycle.offline, Held: held, Changed: e.lifecycle.changed.watch()}
 }
 
-// Reserve freezes both streams only after validating the peer against the
-// live binding. The send ring always covers (txAck, txLast] by construction.
+// Reserve checks both cursors against one snapshot before fencing an old link.
+// The pending queue pins the promised suffix until commit or abandonment.
 func (e *Engine) Reserve(peer wire.Control) (Cursors, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -132,15 +132,22 @@ func (e *Engine) Reserve(peer wire.Control) (Cursors, error) {
 	if e.state == session.StateResuming {
 		return Cursors{}, session.Busy
 	}
-	if peer.Ack < e.txAck || peer.Ack > e.txTried || peer.TxAck > e.rx || e.rx > peer.TxTried {
+	if peer.Ack < e.txAck || peer.Ack < e.historyFloor(e.txLast) || peer.Ack > e.txTried || peer.TxAck > e.rx || e.rx > peer.TxTried {
 		return Cursors{}, session.CursorMismatch
 	}
 	if b := e.active; b != nil {
 		e.unbind(b, net.ErrClosed)
 		go b.stop()
 	}
+	e.reservedRx, e.reservedLast = peer.Ack, e.txLast
 	e.transition(session.StateResuming, nil)
 	return Cursors{e.txLast, e.txTried, e.txAck, e.rx}, nil
+}
+
+func (e *Engine) detach(cause error) {
+	e.sendBudget.release(e.discardThrough(e.historyFloor(e.txLast)))
+	e.transition(session.StateDetached, cause)
+	e.sendChanged.wake()
 }
 
 // Abandon releases an uncommitted candidate without acknowledging any data.
@@ -148,7 +155,7 @@ func (e *Engine) Abandon(cause error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.state == session.StateOpening || e.state == session.StateResuming {
-		e.transition(session.StateDetached, cause)
+		e.detach(cause)
 	}
 }
 

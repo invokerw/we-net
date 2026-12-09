@@ -30,11 +30,11 @@ type activeBinding struct {
 	first                              wire.Control
 	firstDeadline                      time.Time
 	flow                               peerFlow
-	rxHigh, advertised                 uint64
+	readBlocked                        bool // reader holds the next DATA until receive space opens
+	advertised                         uint64
 	ackNow                             bool
 	ackBy                              time.Time
-	retryAfter, retryEnd               uint64 // pending interval (after, end]
-	oldestRetry, gapWriting            bool
+	sent, replayEnd                    uint64 // this binding sends (sent, txLast] in order
 	pongPending, pingPending           bool
 	pongID, pingID                     uint64
 	pingAt, lastProbe                  time.Time
@@ -43,15 +43,15 @@ type activeBinding struct {
 	timeouts                           int
 }
 
-func newActiveBinding(link ActiveLink, rx, ack, tried uint64) *activeBinding {
+func newActiveBinding(link ActiveLink, rx, peerRx, replayEnd uint64) *activeBinding {
 	ctx, cancel := context.WithCancel(context.Background())
 	now := time.Now()
 	return &activeBinding{
 		link: link, ctx: ctx, cancel: cancel,
 		writer: make(chan struct{}, 1), timer: make(chan struct{}, 1),
 		pongTaken: make(chan struct{}, 1), flow: awaitFlow,
-		rxHigh: rx, advertised: rx, ackNow: true,
-		retryAfter: ack, retryEnd: tried,
+		advertised: rx, ackNow: true,
+		sent: peerRx, replayEnd: replayEnd,
 		lastIn: now, lastOut: now, lastProbe: now,
 	}
 }
@@ -120,7 +120,18 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 		return false
 	}
 	f := frame.Control
-	if f.Ack > e.txTried {
+	// A forward gap fences the whole frame, including its piggybacked ACK.
+	// A legacy Gap request also requires a fresh, two-sided resume.
+	seq := frame.Message.Seq
+	gap := f.Kind == wire.Data && seq > e.rx && seq-e.rx > 1
+	legacyGap := f.Kind == wire.ACK && f.Flags == wire.Gap && f.Ack >= e.txAck && f.Ack <= b.sent
+	if gap || legacyGap {
+		e.unbind(b, session.CursorMismatch)
+		e.mu.Unlock()
+		b.stop()
+		return false
+	}
+	if f.Ack > b.sent {
 		e.terminate(session.ProtocolError)
 		e.mu.Unlock()
 		return false
@@ -130,7 +141,29 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 	e.applyACK(b, f, now)
 	switch f.Kind {
 	case wire.Data:
-		e.receive(b, frame.Message, now)
+		for !e.receive(b, frame.Message, now) {
+			// Keep one authenticated, in-order record at the reader while the
+			// receiver is full. Its sequence and ACK of receipt are uncommitted.
+			b.readBlocked = true
+			wake(b.timer)
+			space := e.recvChanged.watch()
+			e.mu.Unlock()
+			select {
+			case <-space:
+			case <-b.ctx.Done():
+			}
+			e.mu.Lock()
+			if e.active != b || e.state == session.StateClosed {
+				e.mu.Unlock()
+				return false
+			}
+			now = time.Now()
+		}
+		if b.readBlocked {
+			b.readBlocked = false
+			b.lastIn = now
+			e.resetRTO(b, now)
+		}
 	case wire.Ping:
 		b.pongID, b.pongPending = f.PingID, true
 		b.advertise()
@@ -165,17 +198,10 @@ func (e *Engine) applyACK(b *activeBinding, f wire.Control, now time.Time) {
 	previous := b.flow
 	if f.Kind == wire.ACK {
 		b.flow = flowOpen
-		switch f.Flags {
-		case wire.Paused:
+		if f.Flags == wire.Paused {
 			b.flow = flowPaused
-		case wire.Gap:
-			if !b.gapWriting && b.retryAfter >= b.retryEnd {
-				b.retryAfter = f.Ack
-			}
-			b.retryEnd = e.txTried
 		}
 	}
-	b.retryAfter = max(b.retryAfter, e.txAck)
 	if progress || previous != b.flow {
 		e.resetRTO(b, now)
 	}
@@ -189,7 +215,7 @@ func (e *Engine) applyACK(b *activeBinding, f wire.Control, now time.Time) {
 type outbound struct {
 	control        wire.Control
 	item           *sendEntry
-	seq, ack       uint64
+	ack            uint64
 	prepare, retry bool
 }
 
@@ -205,7 +231,7 @@ func (b *activeBinding) writeData(job outbound) error {
 	case <-b.ctx.Done():
 		return b.ctx.Err()
 	}
-	return b.link.WriteData(b.ctx, job.item.body, job.seq, job.ack)
+	return b.link.WriteData(b.ctx, job.item.body, job.item.seq, job.ack)
 }
 
 func (e *Engine) writeLoop(b *activeBinding) {
@@ -229,7 +255,6 @@ func (e *Engine) writeLoop(b *activeBinding) {
 		case job.item != nil:
 			err := b.writeData(job)
 			e.mu.Lock()
-			b.gapWriting = false
 			if err == nil && e.active == b && e.state == session.StateActive {
 				e.stats.Sent++
 				if job.retry {
@@ -287,24 +312,18 @@ func (e *Engine) nextWrite(b *activeBinding) (outbound, bool) {
 	item.refs++
 	if !item.prepared {
 		item.preparing = true
-		return outbound{item: item, seq: seq, prepare: true}, true
+		return outbound{item: item, prepare: true}, true
 	}
-	retry := seq <= e.txTried
-	if retry {
-		b.oldestRetry = false
-		if b.retryAfter < b.retryEnd && seq == b.retryAfter+1 {
-			b.gapWriting = true
-			b.retryAfter = seq
-		}
-	} else {
+	b.sent = seq
+	if seq > e.txTried {
 		e.txTried = seq
 		e.inflightBytes += item.plain
-		if b.rtoStart.IsZero() {
-			e.resetRTO(b, now)
-		}
+	}
+	if b.rtoStart.IsZero() {
+		e.resetRTO(b, now)
 	}
 	b.carried(e.rx, now)
-	return outbound{item: item, seq: seq, ack: e.rx, retry: retry}, true
+	return outbound{item: item, ack: e.rx, retry: seq <= b.replayEnd}, true
 }
 
 func (b *activeBinding) carried(rx uint64, now time.Time) {
@@ -318,7 +337,7 @@ func (e *Engine) nextControl(b *activeBinding, now time.Time) wire.Control {
 		return wire.Control{Kind: wire.Close, Reason: e.reason}
 	case b.ackNow:
 		b.ackNow = false
-		return wire.Control{Kind: wire.ACK, Flags: e.recvFlags(b)}
+		return wire.Control{Kind: wire.ACK, Flags: e.recvFlags()}
 	case b.pongPending:
 		b.pongPending = false
 		wake(b.pongTaken)
@@ -338,11 +357,8 @@ func (e *Engine) nextSequence(b *activeBinding) uint64 {
 	if b.flow != flowOpen {
 		return 0
 	}
-	if b.oldestRetry && e.txAck < e.txTried {
-		return e.txAck + 1
-	}
-	if b.retryAfter < b.retryEnd {
-		return b.retryAfter + 1
+	if b.sent < e.txTried {
+		return b.sent + 1
 	}
 	if e.txTried == e.txLast || e.txTried-e.txAck >= uint64(e.limits.InflightMessages) {
 		return 0
@@ -360,7 +376,7 @@ func (e *Engine) prepare(b *activeBinding, job outbound) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	item.preparing = false
-	if e.active == b && e.state == session.StateActive && job.seq > e.txAck {
+	if e.active == b && e.state == session.StateActive && item.seq > e.txAck {
 		if err != nil {
 			e.terminate(session.ProtocolError)
 		} else {

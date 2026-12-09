@@ -161,5 +161,8 @@ func (c *Client) resume(ctx context.Context, b *protocol.Binding, id *identity, 
 	}
 	id.epoch = ok.Epoch
 	_, err = id.engine.Reserve(ok)
+	if errors.Is(err, session.CursorMismatch) {
+		b.Reject(ctx, session.CursorMismatch)
+	}
 	return ok, err
 }

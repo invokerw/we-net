@@ -2,9 +2,15 @@ package session
 
 import "errors"
 
+// DefaultReplayMessages is the default per-direction history depth.
+const DefaultReplayMessages = 16
+
 // Limits specifies the negotiated local receive limit and per-session queue capacities.
 // Use DefaultLimits as the starting point for WithLimits.
 type Limits struct {
+	// ReplayMessages retains the latest numbered sends, including acknowledged sends.
+	// Zero selects up to DefaultReplayMessages within the negotiated send capacity.
+	ReplayMessages                  int
 	MaxPlain                        int
 	SendMessages, SendBytes         int
 	InflightMessages, InflightBytes int
@@ -16,7 +22,7 @@ func DefaultLimits() Limits {
 }
 
 func (l Limits) Validate() error {
-	if l.MaxPlain < 1 || l.MaxPlain > 65497 || l.SendMessages < 1 || l.SendBytes < 1 || l.InflightMessages < 1 || l.InflightBytes < 1 || l.ReceiveMessages < 1 || l.ReceiveBytes < l.MaxPlain {
+	if l.ReplayMessages < 0 || l.MaxPlain < 1 || l.MaxPlain > 65497 || l.SendMessages < 1 || l.SendBytes < 1 || l.InflightMessages < 1 || l.InflightBytes < 1 || l.ReceiveMessages < 1 || l.ReceiveBytes < l.MaxPlain {
 		return errors.New("session: invalid receive limit or queue capacity")
 	}
 	return nil

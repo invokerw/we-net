@@ -41,6 +41,8 @@ type Engine struct {
 
 	tx                       []*sendEntry
 	txLast, txTried, txAck   uint64
+	txFloor                  uint64 // the ring owns (txFloor, txLast]
+	reservedRx, reservedLast uint64 // promises made before READY
 	sendBytes, inflightBytes int
 	entries                  int // includes ring entries pinned by retiring writers
 	sendChanged              notification
@@ -64,10 +66,20 @@ func NewEngine(id session.ID, limits session.Limits, codec *wire.DataCodec, send
 	if limits.SendBytes < peer || limits.InflightBytes < peer || !sendBudget.fits(peer) || !recvBudget.fits(limits.MaxPlain) {
 		return nil, session.Incompatible
 	}
+	maxHistory := limits.SendBytes / peer
+	if sendBudget != nil {
+		maxHistory = min(maxHistory, sendBudget.limit/peer)
+	}
+	if limits.ReplayMessages == 0 {
+		limits.ReplayMessages = min(session.DefaultReplayMessages, limits.SendMessages, maxHistory)
+	}
+	if limits.ReplayMessages > maxHistory {
+		return nil, session.Incompatible
+	}
 	return &Engine{
 		id: id, limits: limits, codec: codec, state: session.StateOpening,
 		sendBudget: sendBudget, recvBudget: recvBudget,
-		tx:   make([]*sendEntry, limits.SendMessages),
+		tx:   make([]*sendEntry, max(limits.SendMessages, limits.ReplayMessages)),
 		recv: make([]session.Received, limits.ReceiveMessages),
 	}, nil
 }
@@ -124,11 +136,24 @@ func (e *Engine) Commit(link ActiveLink, peerRx uint64, first wire.Control, dead
 	if link == nil {
 		return errors.New("protocol: nil active link")
 	}
-	if peerRx < e.txAck || peerRx > e.txTried {
+	if peerRx < e.txAck || peerRx > e.txTried || peerRx < e.txFloor {
 		return session.CursorMismatch
 	}
+	var replayEnd uint64
+	switch e.state {
+	case session.StateResuming:
+		if peerRx != e.reservedRx {
+			return session.CursorMismatch
+		}
+		replayEnd = e.reservedLast
+	case session.StateDetached:
+		if peerRx < e.historyFloor(e.txLast) {
+			return session.CursorMismatch
+		}
+		replayEnd = e.txLast
+	}
 	e.acknowledge(peerRx)
-	b := newActiveBinding(link, e.rx, peerRx, e.txTried)
+	b := newActiveBinding(link, e.rx, peerRx, replayEnd)
 	b.first, b.firstDeadline = first, deadline
 	e.active = b
 	e.transition(session.StateActive, nil)
@@ -157,7 +182,7 @@ func (e *Engine) unbind(b *activeBinding, cause error) {
 		if e.draining {
 			e.terminate(session.Shutdown)
 		} else if e.state != session.StateClosed {
-			e.transition(session.StateDetached, cause)
+			e.detach(cause)
 		}
 	}
 }

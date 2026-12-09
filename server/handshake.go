@@ -83,12 +83,16 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 	if err = b.WriteControl(ctx, reply); err != nil {
 		return
 	}
-	ready, err := b.ReadCandidate(ctx, wire.Ready)
+	ready, err := b.ReadCandidate(ctx, wire.Ready, wire.Reject)
 	if err != nil {
 		s.rejectCandidate(ctx, b, err)
 		return
 	}
-	if ready.Epoch != reply.Epoch || ready.Ack != req.Ack {
+	if resuming && ready.Kind == wire.Reject && ready.Reason == session.CursorMismatch {
+		err = ready.Reason
+		return
+	}
+	if ready.Kind != wire.Ready || ready.Epoch != reply.Epoch || ready.Ack != req.Ack {
 		err = session.ProtocolError
 		s.rejectCandidate(ctx, b, err)
 		return

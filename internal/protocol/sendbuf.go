@@ -9,6 +9,7 @@ import (
 )
 
 type sendEntry struct {
+	seq                 uint64 // fixed when this message is numbered
 	msg                 session.Message
 	body                wire.DataBody
 	prepared, preparing bool
@@ -27,29 +28,56 @@ func (e *Engine) releaseBytes(n int) {
 	}
 }
 
-func (e *Engine) releaseEntry(item *sendEntry) {
+// dropRef returns the byte credit released by the last owner. A replacement
+// reserves its net cost in the global budget before changing any ring slots.
+func (e *Engine) dropRef(item *sendEntry) int {
 	item.refs--
-	if item.refs == 0 {
-		e.entries--
-		e.releaseBytes(item.stored)
-		item.msg, item.body = session.Message{}, wire.DataBody{}
+	if item.refs != 0 {
+		return 0
 	}
+	e.entries--
+	e.sendBytes -= item.stored
+	return item.stored
 }
 
-// acknowledge releases ring slots immediately. An outstanding writer keeps
-// its own storage charge even if a later send already reuses the same slot.
+func (e *Engine) releaseEntry(item *sendEntry) {
+	e.sendBudget.release(e.dropRef(item))
+	// Even a still-cached entry may now be reclaimable by a waiting Send.
+	e.sendChanged.wake()
+	e.storageChanged()
+}
+
+// The replayable interval is (historyFloor(last), last]. During active I/O
+// the same ring can additionally own older entries for delivery and flow control.
+func (e *Engine) historyFloor(last uint64) uint64 {
+	return last - min(last, uint64(e.limits.ReplayMessages))
+}
+
+func (e *Engine) discardThrough(end uint64) int {
+	freed := 0
+	for e.txFloor < end {
+		e.txFloor++
+		slot := e.txSlot(e.txFloor)
+		item := e.tx[slot]
+		e.tx[slot] = nil
+		if e.txFloor > e.txAck && e.txFloor <= e.txTried {
+			e.inflightBytes -= item.plain
+		}
+		freed += e.dropRef(item)
+	}
+	return freed
+}
+
 func (e *Engine) acknowledge(ack uint64) {
 	if ack <= e.txAck {
 		return
 	}
-	for e.txAck < ack {
-		e.txAck++
-		slot := e.txSlot(e.txAck)
-		item := e.tx[slot]
-		e.tx[slot] = nil
-		e.inflightBytes -= item.plain
-		e.releaseEntry(item)
+	for seq := max(e.txAck, e.txFloor); seq < ack; {
+		seq++
+		e.inflightBytes -= e.tx[e.txSlot(seq)].plain
 	}
+	e.txAck = ack
+	e.sendBudget.release(e.discardThrough(min(ack, e.historyFloor(e.txLast))))
 	e.sendChanged.wake()
 }
 
@@ -106,13 +134,13 @@ func (e *Engine) enqueue(ctx context.Context, msgs []session.Message, wait bool)
 		if uint64(len(msgs)) > math.MaxUint64-e.txLast {
 			return 0, session.ErrInvalidSeq
 		}
+		var ok bool
 		var global <-chan struct{}
-		if e.txLast-e.txAck <= uint64(e.limits.SendMessages-len(msgs)) && total <= e.limits.SendBytes-e.sendBytes {
-			var ok bool
-			ok, global = e.sendBudget.check(total, true)
-			if ok {
-				break
-			}
+		if e.state == session.StateDetached || e.txLast-max(e.txFloor, e.txAck) <= uint64(e.limits.SendMessages-len(msgs)) {
+			ok, global = e.appendBatch(msgs, total)
+		}
+		if ok {
+			break
 		}
 		if !wait {
 			return 0, session.ErrWouldBlock
@@ -126,17 +154,6 @@ func (e *Engine) enqueue(ctx context.Context, msgs []session.Message, wait bool)
 		}
 		e.mu.Lock()
 	}
-	first := e.txLast + 1
-	for _, m := range msgs {
-		n := len(m.Payload)
-		owned := make([]byte, n)
-		copy(owned, m.Payload)
-		m.Payload = owned
-		e.txLast++
-		e.tx[e.txSlot(e.txLast)] = &sendEntry{msg: m, plain: n, stored: n, refs: 1}
-	}
-	e.entries += len(msgs)
-	e.sendBytes += total
 	if !e.lifecycle.offline.IsZero() {
 		e.storageChanged()
 		checkOffline = e.lifecycle.checkOffline
@@ -144,7 +161,50 @@ func (e *Engine) enqueue(ctx context.Context, msgs []session.Message, wait bool)
 	if e.active != nil {
 		wake(e.active.writer)
 	}
-	return first, nil
+	return e.txLast - uint64(len(msgs)) + 1, nil
+}
+
+// appendBatch holds the engine lock. On a detached session a large batch can
+// itself wrap the history. Only its surviving suffix needs physical storage.
+func (e *Engine) appendBatch(msgs []session.Message, total int) (bool, <-chan struct{}) {
+	floor := e.historyFloor(e.txLast + uint64(len(msgs)))
+	if e.state != session.StateDetached {
+		floor = min(floor, e.txAck)
+	}
+	oldEnd := min(floor, e.txLast)
+	skip := int(floor - oldEnd)
+	for _, m := range msgs[:skip] {
+		total -= len(m.Payload)
+	}
+	credit := 0
+	for seq := e.txFloor; seq < oldEnd; {
+		seq++
+		if item := e.tx[e.txSlot(seq)]; item.refs == 1 {
+			credit += item.stored
+		}
+	}
+	delta := total - credit
+	if delta > e.limits.SendBytes-e.sendBytes {
+		return false, nil
+	}
+	if ok, changed := e.sendBudget.check(delta, true); !ok {
+		return false, changed
+	}
+	e.discardThrough(oldEnd) // credit already applied atomically above
+	e.txFloor += uint64(skip)
+	e.txLast += uint64(skip)
+	for _, m := range msgs[skip:] {
+		n := len(m.Payload)
+		owned := make([]byte, n)
+		copy(owned, m.Payload)
+		m.Payload = owned
+		e.txLast++
+		e.tx[e.txSlot(e.txLast)] = &sendEntry{seq: e.txLast, msg: m, plain: n, stored: n, refs: 1}
+	}
+	e.entries += len(msgs) - skip
+	e.sendBytes += total
+	e.sendChanged.wake() // the newly replaceable prefix can unblock a different batch
+	return true, nil
 }
 
 func (e *Engine) WaitAck(ctx context.Context, seq uint64) error {

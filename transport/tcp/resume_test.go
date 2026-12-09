@@ -1,0 +1,158 @@
+package tcp_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/binary"
+	"net"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/invokerw/we-net/client"
+	"github.com/invokerw/we-net/server"
+	"github.com/invokerw/we-net/session"
+	"github.com/invokerw/we-net/transport"
+	"github.com/invokerw/we-net/transport/internal/stream"
+	"github.com/invokerw/we-net/transport/tcp"
+)
+
+type truncateDriver struct {
+	*tcp.Driver
+	listening chan string
+	dials     atomic.Int32
+	written   chan int
+}
+
+func (d *truncateDriver) Listen(ctx context.Context, ep string) (transport.Listener, error) {
+	ln, err := d.Driver.Listen(ctx, ep)
+	if err == nil {
+		d.listening <- "tcp://" + ln.Addr().String()
+	}
+	return ln, err
+}
+func (d *truncateDriver) Dial(ctx context.Context, ep string) (transport.Link, error) {
+	if d.dials.Add(1) != 1 {
+		return d.Driver.Dial(ctx, ep)
+	}
+	u, err := transport.ParseEndpoint(ep)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := new(net.Dialer).DialContext(ctx, "tcp", u.Host)
+	if err != nil {
+		return nil, err
+	}
+	return stream.NewLink(&truncateConn{conn, d.written}, transport.SchemeTCP), nil
+}
+
+type truncateConn struct {
+	net.Conn
+	written chan int
+}
+
+func (c *truncateConn) Write(p []byte) (int, error) {
+	const record = 22 + 16 + 73 // DATA header, Noise tag, test payload
+	if len(p) == record+2 && int(binary.BigEndian.Uint16(p)) == record {
+		n, err := c.Conn.Write(p[:len(p)/2])
+		c.written <- n
+		c.Conn.Close()
+		if err == nil {
+			err = net.ErrClosed
+		}
+		return n, err
+	}
+	return c.Conn.Write(p)
+}
+
+type truncateHandler struct {
+	server.BuiltinHandler
+	session chan session.Session
+}
+
+func (h truncateHandler) OnSession(_ context.Context, _ server.Principal, s session.Session) {
+	h.session <- s
+}
+
+func TestResumePartialTCPWrite(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &truncateDriver{Driver: tcp.New(), listening: make(chan string, 1), written: make(chan int, 1)}
+	h := truncateHandler{session: make(chan session.Session, 1)}
+	s, err := server.New(server.WithDriver(d), server.WithListen("tcp://127.0.0.1:0"), server.WithServerKey(key), server.WithHandler(h), server.WithAuthenticator(func(context.Context, []byte) (server.Principal, error) {
+		return server.Principal{PlayerID: "player"}, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(context.Background()) }()
+	defer func() {
+		if err := s.Shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-ctx.Done():
+			t.Error(ctx.Err())
+		}
+	}()
+	var ep string
+	select {
+	case ep = <-d.listening:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	c, err := client.New(client.WithEndpoints(ep), client.WithDriver(d), client.WithServerPublicKey(key.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	local, err := c.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var remote session.Session
+	select {
+	case remote = <-h.session:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	payload := bytes.Repeat([]byte{7}, 73)
+	if seq, err := local.Send(ctx, session.Message{ID: 7, Payload: payload}); seq != 1 || err != nil {
+		t.Fatal(seq, err)
+	}
+	var n int
+	select {
+	case n = <-d.written:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	m, err := remote.Recv(ctx)
+	if err != nil || m.Seq != 1 || m.ID != 7 || !bytes.Equal(m.Payload, payload) {
+		t.Fatal(m, err)
+	}
+	if err := local.WaitAck(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	for local.Stats().Retransmits == 0 {
+		select {
+		case <-time.After(time.Millisecond):
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if n != 56 || c.Stats().ResumeSuccesses != 1 || s.Stats().ResumeSuccesses != 1 || local.Stats().Retransmits != 1 || remote.Stats().Duplicates != 0 || local.ID() != remote.ID() {
+		t.Fatal(n, c.Stats(), remote.Stats())
+	}
+	t.Logf("original TCP write=%d/113 bytes, C->S delivered=[%d] replay writes=%d, S->C replay writes=%d", n, m.Seq, local.Stats().Retransmits, remote.Stats().Retransmits)
+}

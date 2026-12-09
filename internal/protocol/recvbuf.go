@@ -10,12 +10,9 @@ import (
 
 func (e *Engine) recvSlot(seq uint64) uint64 { return (seq - 1) % uint64(len(e.recv)) }
 
-func (e *Engine) recvFlags(b *activeBinding) byte {
+func (e *Engine) recvFlags() byte {
 	if e.paused {
 		return wire.Paused
-	}
-	if e.rx < b.rxHigh {
-		return wire.Gap
 	}
 	return 0
 }
@@ -25,39 +22,41 @@ func (b *activeBinding) advertise() {
 	wake(b.writer)
 }
 
-func (e *Engine) receive(b *activeBinding, m session.Received, now time.Time) {
-	b.rxHigh = max(b.rxHigh, m.Seq)
+func (e *Engine) receive(b *activeBinding, m session.Received, now time.Time) bool {
 	if m.Seq <= e.rx {
 		e.stats.Duplicates++
-	}
-	if e.paused || m.Seq <= e.rx || m.Seq != e.rx+1 {
 		b.advertise()
-		return
+		return true
 	}
-	// The decoder returns an owned allocation with exact capacity. Charge the
-	// storage we actually retain, including any spare capacity from a link.
+	if e.paused {
+		b.advertise()
+		return false
+	}
+	// The low watermark leaves space for one maxPlain record whenever open.
 	n := cap(m.Payload)
 	if n > e.limits.ReceiveBytes-e.recvBytes || e.queued == len(e.recv) {
 		e.paused = true
 	} else if ok, _ := e.recvBudget.check(n, true); !ok {
 		e.paused = true
-	} else {
-		e.recv[e.recvSlot(m.Seq)] = m
-		e.rx = m.Seq
-		e.queued++
-		e.recvBytes += n
-		e.recvChanged.wake()
-		e.paused = e.limits.ReceiveBytes-e.recvBytes < e.limits.MaxPlain || e.queued == len(e.recv)
 	}
 	if e.paused {
+		b.advertise()
 		wake(b.timer)
+		return false
 	}
-	if e.recvFlags(b) != 0 || e.rx-b.advertised >= ackEvery {
+	e.recv[e.recvSlot(m.Seq)] = m
+	e.rx = m.Seq
+	e.queued++
+	e.recvBytes += n
+	e.recvChanged.wake()
+	e.paused = e.limits.ReceiveBytes-e.recvBytes < e.limits.MaxPlain || e.queued == len(e.recv)
+	if e.paused || e.rx-b.advertised >= ackEvery {
 		b.advertise()
 	} else if b.ackBy.IsZero() {
 		b.ackBy = now.Add(ackDelay)
 		wake(b.timer)
 	}
+	return true
 }
 
 // resumeReceive returns the global notification only when it is the remaining
@@ -74,6 +73,7 @@ func (e *Engine) resumeReceive(b *activeBinding) <-chan struct{} {
 		return changed
 	}
 	e.paused = false
+	e.recvChanged.wake()
 	if b != nil {
 		b.advertise()
 	}

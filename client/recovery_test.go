@@ -79,6 +79,10 @@ func startService(t *testing.T, ds ...transport.Driver) *service {
 }
 func startKeyedService(t *testing.T, key *ecdh.PrivateKey, ds ...transport.Driver) *service {
 	t.Helper()
+	return startServiceWithOptions(t, key, nil, ds...)
+}
+func startServiceWithOptions(t *testing.T, key *ecdh.PrivateKey, options []server.Option, ds ...transport.Driver) *service {
+	t.Helper()
 	var err error
 	h := &callbacks{boot: make(chan struct{}), shutdown: make(chan struct{}), sessions: make(chan session.Session, 16), events: make(map[session.ID][]session.State)}
 	svc := &service{h: h, pub: key.PublicKey(), endpoints: make(map[string]string)}
@@ -98,6 +102,7 @@ func startKeyedService(t *testing.T, key *ecdh.PrivateKey, ds ...transport.Drive
 		observers = append(observers, o)
 		opts = append(opts, server.WithDriver(o))
 	}
+	opts = append(opts, options...)
 	opts = append(opts, server.WithListen(eps...))
 	svc.s, err = server.New(opts...)
 	if err != nil {
