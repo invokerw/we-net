@@ -52,4 +52,4 @@ go test ./internal/protocol/wire -run '^$' -fuzz '^FuzzDecodeData$' -fuzztime=10
 go run ./examples/echo -message 'M4 echo'
 ```
 
-全库竞态与 goleak 检查通过。场景测试覆盖 TCP、WebSocket、KCP 之间轮换、消费者恢复、空载、压缩批量，以及超时后输出首个未交付流水号。两个 fuzz 目标分别执行 3,301,969 次和 2,616,684 次，通过。已在本机构建 darwin/arm64 并交叉构建 linux/amd64 和 windows/amd64。弱网验证覆盖 KCP 数据报丢包和解密后的固定种子 DATA/ACK 故障注入。本机缺少 Linux `tc netem`，这两轮回环数据不含内核注入的延迟或丢包。
+全库竞态与 goleak 检查通过。场景测试覆盖 TCP、WebSocket、KCP 之间轮换、消费者恢复、空载、压缩批量，以及超时后输出首个未交付流水号。两个 fuzz 目标分别执行 3,301,969 次和 2,616,684 次，通过。已在本机构建 darwin/arm64 并交叉构建 linux/amd64 和 windows/amd64。弱网验证覆盖 KCP 数据报丢包和解密后的固定种子 DATA/ACK 故障注入。本节千人基线使用 macOS 回环。后续在独立 Linux 环境使用 `tc netem` 验证了延迟、抖动、丢包和跨协议恢复。[Linux 弱网实测](linux-netem.md)
