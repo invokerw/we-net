@@ -1,6 +1,4 @@
-// Package client defines the public client contract and configuration. M1
-// implements the transport and frame layers. Connect uses the logical session
-// engine and reconnect lifecycle scheduled for M2 and M3.
+// Package client defines the public client contract and configuration.
 package client
 
 import (
@@ -74,7 +72,7 @@ func New(opts ...Option) (*Client, error) {
 	return c, nil
 }
 
-// Connect is reserved for the M3 client lifecycle. M1 reports errors.ErrUnsupported before dialing.
+// Connect is reserved for the M3 endpoint lifecycle and currently returns errors.ErrUnsupported.
 func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -82,7 +80,7 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 	if c.closed.Load() {
 		return nil, net.ErrClosed
 	}
-	return nil, fmt.Errorf("client: logical session engine: %w", errors.ErrUnsupported)
+	return nil, fmt.Errorf("client: connect: %w", errors.ErrUnsupported)
 }
 
 func (c *Client) Close(ctx context.Context) error { c.closed.Store(true); return nil }

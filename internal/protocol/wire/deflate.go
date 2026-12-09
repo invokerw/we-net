@@ -72,7 +72,13 @@ func deflateBody(payload []byte) ([]byte, error) {
 	if err := w.writer.Close(); err != nil {
 		return nil, err
 	}
-	return out.Bytes(), nil
+	if out.Len() >= len(payload) {
+		return nil, nil
+	}
+	// Trim the chosen body while the temporary compression workspace is held.
+	body := make([]byte, out.Len())
+	copy(body, out.Bytes())
+	return body, nil
 }
 
 func inflateBody(stream []byte, plainLen int) ([]byte, error) {
@@ -87,8 +93,12 @@ func inflateBody(stream []byte, plainLen int) ([]byte, error) {
 		return nil, err
 	}
 	defer w.reader.Close()
-	payload, err := io.ReadAll(io.LimitReader(w.reader, int64(plainLen)+1))
-	if err != nil || len(payload) != plainLen || w.input.Len() != 0 {
+	payload := make([]byte, plainLen)
+	if _, err := io.ReadFull(w.reader, payload); err != nil {
+		return nil, ErrInvalidFrame
+	}
+	var extra [1]byte
+	if n, err := io.ReadFull(w.reader, extra[:]); n != 0 || err != io.EOF || w.input.Len() != 0 {
 		return nil, ErrInvalidFrame
 	}
 	return payload, nil

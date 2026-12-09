@@ -19,6 +19,7 @@ const tagSize = 16
 const maxRecordSize = 1<<16 - 1
 
 // RecordLink is the ordered record I/O required by the cipher states.
+// ReadRecord transfers ownership of the record to the reader.
 type RecordLink interface {
 	ReadRecord(context.Context) ([]byte, error)
 	WriteRecord(context.Context, []byte) error
@@ -148,7 +149,9 @@ func (c *Conn) ReadFrame(ctx context.Context) ([]byte, error) {
 		c.Close()
 		return nil, ErrAuthentication
 	}
-	frame, err := c.rx.Decrypt(nil, nil, record)
+	// The input record is owned by this reader. Reuse it for plaintext so
+	// concurrent links need no separate decryption buffer.
+	frame, err := c.rx.Decrypt(record[:0], nil, record)
 	if err != nil {
 		c.Close()
 		return nil, ErrAuthentication

@@ -1,6 +1,4 @@
-// Package server defines the public server contract and configuration. The M1
-// release provides the transport and frame layers. Serving logical sessions
-// requires the session engine and endpoint lifecycle from M2 and M3.
+// Package server defines the public server contract and configuration.
 package server
 
 import (
@@ -87,7 +85,7 @@ func New(opts ...Option) (*Server, error) {
 	return s, nil
 }
 
-// Serve is reserved for the M3 server lifecycle. M1 reports errors.ErrUnsupported before listening.
+// Serve is reserved for the M3 endpoint lifecycle and currently returns errors.ErrUnsupported.
 func (s *Server) Serve(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -95,7 +93,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	if s.closed.Load() {
 		return net.ErrClosed
 	}
-	return fmt.Errorf("server: logical session engine: %w", errors.ErrUnsupported)
+	return fmt.Errorf("server: serve: %w", errors.ErrUnsupported)
 }
 
 func (s *Server) Shutdown(ctx context.Context) error { s.closed.Store(true); return nil }

@@ -2,7 +2,6 @@
 package wire
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"slices"
@@ -47,12 +46,18 @@ func NewDataCodec(localMaxPlain, peerMaxPlain int, compression Compression) (*Da
 	return &DataCodec{localMaxPlain: localMaxPlain, peerMaxPlain: peerMaxPlain, compression: compression}, nil
 }
 
+func (c *DataCodec) LocalMaxPlain() int { return c.localMaxPlain }
+func (c *DataCodec) PeerMaxPlain() int  { return c.peerMaxPlain }
+
 // DataBody is the immutable wire representation retained for retransmission.
 type DataBody struct {
 	msgID uint32
 	flags byte
 	body  []byte
 }
+
+// StoredBytes is the capacity retained by the send buffer for this body.
+func (d DataBody) StoredBytes() int { return cap(d.body) }
 
 // Prepare takes ownership of a send-buffer message on success. The raw path
 // reuses its payload. The compressed path retains only the length and stream.
@@ -69,7 +74,7 @@ func (c *DataCodec) Prepare(msg session.Message) (DataBody, error) {
 		if err != nil {
 			return DataBody{}, err
 		}
-		if len(body) < len(msg.Payload) {
+		if body != nil {
 			data.flags, data.body = compressed, body
 		}
 	}
@@ -105,7 +110,8 @@ func (c *DataCodec) Decode(frame []byte) (session.Received, uint64, error) {
 		if len(body) > c.localMaxPlain {
 			return session.Received{}, 0, ErrInvalidFrame
 		}
-		payload = bytes.Clone(body)
+		payload = make([]byte, len(body))
+		copy(payload, body)
 	case compressed:
 		if c.compression != Deflate || len(body) < 2 {
 			return session.Received{}, 0, ErrInvalidFrame
