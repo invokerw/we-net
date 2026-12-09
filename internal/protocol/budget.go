@@ -58,3 +58,10 @@ func (b *Budget) release(n int) {
 	b.used -= n
 	b.changed.wake()
 }
+
+// Used includes entries still pinned by a retiring writer.
+func (b *Budget) Used() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return uint64(b.used)
+}

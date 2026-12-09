@@ -1,6 +1,9 @@
 package protocol
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 const (
 	ackDelay      = 20 * time.Millisecond
@@ -46,7 +49,7 @@ func (e *Engine) timerLoop(b *activeBinding) {
 			next = b.deadline(now)
 		}
 		if !next.After(now) {
-			e.unbind(b)
+			e.unbind(b, context.DeadlineExceeded)
 			e.mu.Unlock()
 			b.stop()
 			return

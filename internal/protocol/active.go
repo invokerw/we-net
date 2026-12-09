@@ -27,6 +27,8 @@ type activeBinding struct {
 	stopOnce                 sync.Once
 	writer, timer, pongTaken chan struct{}
 
+	first                              wire.Control
+	firstDeadline                      time.Time
 	flow                               peerFlow
 	rxHigh, advertised                 uint64
 	ackNow                             bool
@@ -93,7 +95,7 @@ func (e *Engine) readLoop(b *activeBinding) {
 				}
 				e.mu.Unlock()
 			} else {
-				e.disconnect(b)
+				e.disconnect(b, err)
 			}
 			return
 		}
@@ -145,7 +147,7 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 		}
 	case wire.Close:
 		e.terminate(f.Reason)
-		e.unbind(b)
+		e.unbind(b, f.Reason)
 		e.mu.Unlock()
 		b.stop()
 		return false
@@ -207,6 +209,15 @@ func (b *activeBinding) writeData(job outbound) error {
 }
 
 func (e *Engine) writeLoop(b *activeBinding) {
+	if b.first.Kind != 0 {
+		ctx, cancel := context.WithDeadline(b.ctx, b.firstDeadline)
+		err := b.link.WriteControl(ctx, b.first)
+		cancel()
+		if err != nil {
+			e.disconnect(b, err)
+			return
+		}
+	}
 	for {
 		job, active := e.nextWrite(b)
 		if !active {
@@ -219,7 +230,7 @@ func (e *Engine) writeLoop(b *activeBinding) {
 			err := b.writeData(job)
 			e.mu.Lock()
 			b.gapWriting = false
-			if err == nil && e.active == b {
+			if err == nil && e.active == b && e.state == session.StateActive {
 				e.stats.Sent++
 				if job.retry {
 					e.stats.Retransmits++
@@ -228,13 +239,19 @@ func (e *Engine) writeLoop(b *activeBinding) {
 			e.releaseEntry(job.item)
 			e.mu.Unlock()
 			if err != nil {
-				e.disconnect(b)
+				e.disconnect(b, err)
 				return
 			}
 		case job.control.Kind != 0:
 			err := b.link.WriteControl(b.ctx, job.control)
-			if err != nil || job.control.Kind == wire.Close {
-				e.disconnect(b)
+			if err != nil {
+				e.disconnect(b, err)
+				return
+			}
+			if job.control.Kind == wire.Close {
+				// Some ordered links queue writes locally. Keep the final
+				// record alive until peer EOF or the existing close deadline.
+				<-b.ctx.Done()
 				return
 			}
 		default:

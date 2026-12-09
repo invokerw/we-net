@@ -1,16 +1,16 @@
-// Package server defines the public server contract and configuration.
+// Package server accepts and authenticates game sessions across transport endpoints.
 package server
 
 import (
 	"context"
 	"crypto/ecdh"
 	"errors"
-	"fmt"
 	"log/slog"
-	"net"
-	"sync/atomic"
+	"math"
+	"sync"
 	"time"
 
+	"github.com/invokerw/we-net/internal/protocol"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 	"github.com/invokerw/we-net/transport/drivers"
@@ -48,16 +48,26 @@ type Stats struct {
 }
 
 type Server struct {
-	endpoints    []string
-	overrides    []transport.Driver
-	registry     *transport.Registry
-	handler      Handler
-	authenticate Authenticator
-	key          *ecdh.PrivateKey
-	limits       Limits
-	grace        time.Duration
-	logger       *slog.Logger
-	closed       atomic.Bool
+	endpoints              []string
+	overrides              []transport.Driver
+	registry               *transport.Registry
+	handler                Handler
+	authenticate           Authenticator
+	key                    *ecdh.PrivateKey
+	limits                 Limits
+	grace                  time.Duration
+	logger                 *slog.Logger
+	mu                     sync.Mutex // orders candidate reservation, READY, eviction and shutdown
+	serving, stopping      bool
+	acceptCtx              context.Context
+	stopAccept             context.CancelFunc
+	drainCtx               context.Context
+	done                   chan struct{}
+	workers, callbacks     sync.WaitGroup
+	admission              admission
+	sessions               sessionRegistry
+	sendBudget, recvBudget *protocol.Budget
+	totals                 Stats
 }
 
 type Option func(*Server) error
@@ -82,19 +92,11 @@ func New(opts ...Option) (*Server, error) {
 			return nil, err
 		}
 	}
+	s.acceptCtx, s.stopAccept = context.WithCancel(context.Background())
+	s.done = make(chan struct{})
+	s.sessions.init(s.grace)
+	s.admission.ips = make(map[string]*ipUsage)
+	s.sendBudget = protocol.NewBudget(int(min(s.limits.GlobalSendBytes, int64(math.MaxInt))))
+	s.recvBudget = protocol.NewBudget(int(min(s.limits.GlobalReceiveBytes, int64(math.MaxInt))))
 	return s, nil
 }
-
-// Serve is reserved for the M3 endpoint lifecycle and currently returns errors.ErrUnsupported.
-func (s *Server) Serve(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if s.closed.Load() {
-		return net.ErrClosed
-	}
-	return fmt.Errorf("server: serve: %w", errors.ErrUnsupported)
-}
-
-func (s *Server) Shutdown(ctx context.Context) error { s.closed.Store(true); return nil }
-func (s *Server) Stats() Stats                       { return Stats{} }

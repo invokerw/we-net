@@ -39,6 +39,17 @@ func (b *Binding) WriteControl(ctx context.Context, f wire.Control) error {
 	return b.channel.WriteFrame(ctx, p)
 }
 
+// Reject finishes the candidate exchange. Queued transports need time to put
+// the terminal record on the wire. Stream peers normally close immediately.
+func (b *Binding) Reject(ctx context.Context, reason session.Reason) {
+	if err := b.WriteControl(ctx, wire.Control{Kind: wire.Reject, Reason: reason}); err != nil {
+		return
+	}
+	drain, cancel := context.WithTimeout(ctx, closeGrace)
+	defer cancel()
+	_, _ = b.channel.ReadFrame(drain)
+}
+
 func (b *Binding) WriteData(ctx context.Context, body wire.DataBody, seq, ack uint64) error {
 	p, err := body.AppendFrame(nil, seq, ack)
 	if err != nil {

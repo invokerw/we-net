@@ -338,7 +338,7 @@ func TestTimersAndGenerationFence(t *testing.T) {
 		if e.acceptFrame(old, ActiveFrame{Control: wire.Control{Kind: wire.ACK, Ack: 1}}) || e.Stats().Acked != 0 {
 			t.Fatal("stale ACK committed")
 		}
-		e.disconnect(old)
+		e.disconnect(old, context.Canceled)
 		p.ack(0, 0)
 		p.want(t, wire.Data, 1, 0, 0)
 		p.ack(0, wire.Paused)

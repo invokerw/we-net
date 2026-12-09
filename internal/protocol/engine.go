@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"time"
 
@@ -35,10 +36,13 @@ type Engine struct {
 	active                 *activeBinding
 	running                int // includes retired bindings finishing I/O
 	idle                   notification
+	lifecycle              lifecycle
+	draining               bool
 
 	tx                       []*sendEntry
 	txLast, txTried, txAck   uint64
 	sendBytes, inflightBytes int
+	entries                  int // includes ring entries pinned by retiring writers
 	sendChanged              notification
 
 	recv              []session.Received
@@ -103,6 +107,12 @@ func (e *Engine) Stats() session.Stats {
 // It takes ownership of link on success. Only the committed binding may publish
 // I/O results. Data queued before activation is subject to its first flow ACK.
 func (e *Engine) Activate(link ActiveLink, peerRx uint64) error {
+	return e.Commit(link, peerRx, wire.Control{}, time.Time{})
+}
+
+// Commit publishes the accepted cursor. A server supplies READY_OK as the
+// writer's first frame so business sends cannot overtake the confirmation.
+func (e *Engine) Commit(link ActiveLink, peerRx uint64, first wire.Control, deadline time.Time) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.state == session.StateClosed {
@@ -119,7 +129,9 @@ func (e *Engine) Activate(link ActiveLink, peerRx uint64) error {
 	}
 	e.acknowledge(peerRx)
 	b := newActiveBinding(link, e.rx, peerRx, e.txTried)
-	e.active, e.state = b, session.StateActive
+	b.first, b.firstDeadline = first, deadline
+	e.active = b
+	e.transition(session.StateActive, nil)
 	e.resumeReceive(b)
 	e.running++
 	go e.run(b)
@@ -131,7 +143,7 @@ func (e *Engine) Detach() {
 	e.mu.Lock()
 	b := e.active
 	if b != nil {
-		e.unbind(b)
+		e.unbind(b, net.ErrClosed)
 	}
 	e.mu.Unlock()
 	if b != nil {
@@ -139,18 +151,20 @@ func (e *Engine) Detach() {
 	}
 }
 
-func (e *Engine) unbind(b *activeBinding) {
+func (e *Engine) unbind(b *activeBinding, cause error) {
 	if e.active == b {
 		e.active = nil
-		if e.state != session.StateClosed {
-			e.state = session.StateDetached
+		if e.draining {
+			e.terminate(session.Shutdown)
+		} else if e.state != session.StateClosed {
+			e.transition(session.StateDetached, cause)
 		}
 	}
 }
 
-func (e *Engine) disconnect(b *activeBinding) {
+func (e *Engine) disconnect(b *activeBinding, cause error) {
 	e.mu.Lock()
-	e.unbind(b)
+	e.unbind(b, cause)
 	e.mu.Unlock()
 	b.stop()
 }
@@ -161,7 +175,8 @@ func (e *Engine) terminate(reason session.Reason) {
 	if e.state == session.StateClosed {
 		return
 	}
-	e.state, e.reason = session.StateClosed, reason
+	e.reason = reason
+	e.transition(session.StateClosed, reason)
 	for _, item := range e.tx {
 		if item != nil {
 			e.releaseEntry(item)
@@ -180,8 +195,12 @@ func (e *Engine) terminate(reason session.Reason) {
 }
 
 func (e *Engine) Close(ctx context.Context) error {
+	return e.End(ctx, session.Normal)
+}
+
+func (e *Engine) End(ctx context.Context, reason session.Reason) error {
 	e.mu.Lock()
-	e.terminate(session.Normal)
+	e.terminate(reason)
 	if e.running == 0 {
 		e.mu.Unlock()
 		return nil
@@ -193,7 +212,7 @@ func (e *Engine) Close(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		if b != nil {
-			e.disconnect(b)
+			e.disconnect(b, ctx.Err())
 		}
 		return ctx.Err()
 	}

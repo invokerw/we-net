@@ -124,6 +124,7 @@ func (e *Engine) RecvBatch(ctx context.Context, dst []session.Received) (int, er
 		e.queued--
 	}
 	e.recvBytes -= released
+	e.storageChanged()
 	e.recvBudget.release(released)
 	if e.paused {
 		e.resumeReceive(e.active)

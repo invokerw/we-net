@@ -12,8 +12,16 @@
 
 ## M2 有序会话
 
-`internal/protocol.Engine` 实现 `session.Session`。`SendBatch` 整批占用连续序号，`WaitAck` 等到对端把消息放入接收队列，`Recv` 和 `RecvBatch` 返回可独立持有、修改的载荷。发送缓冲、接收队列和累计水位都随逻辑会话跨链路保留。端点在 READY 交换完成后调用 `Activate` 接入已认证的链路。公开的 `server.Serve` 和 `client.Connect` 由 M3 接入，目前返回 `errors.ErrUnsupported`。
+`internal/protocol.Engine` 实现 `session.Session`。`SendBatch` 整批占用连续序号，`WaitAck` 等到对端把消息放入接收队列，`Recv` 和 `RecvBatch` 返回可独立持有、修改的载荷。发送缓冲、接收队列和累计水位都随逻辑会话跨链路保留。新绑定在 READY 交换中接管这两条消息流。
 
 接收端用 `Gap` 请求缺失后缀，用 `Paused` 通告背压。写者优先处理控制帧，再按序补发和发送新 DATA。跨会话共享配额归还后，等待中的生产者或接收端会重新检查容量。首发选定的压缩帧体可用于补发，每次写入都会重新加密。
 
 在项目根目录运行 `go test -race ./...`。会话测试在真实 TCP 上验证双向丢帧、乱序和重复后的逐条交付，并用假时钟覆盖 ACK 延迟、超时、暂停探测和旧绑定隔离。小包和压缩测试的测量口径、结果与复现命令见[分配基线](docs/m2-baseline.md)。
+
+## M3 两端与恢复
+
+服务端通过 `server.WithListen` 配置端点，通过 `WithServerKey` 和 `WithAuthenticator` 配置 X25519 私钥和业务身份认证，再调用 `Serve(ctx)`。客户端配置 `client.WithEndpoints` 和 `WithServerPublicKey` 后调用 `Connect(ctx)`。首次 `Active` 回调返回后，`Connect` 交付会话。服务端每个会话只调用一次 `OnSession`，其 `ctx` 在逻辑会话终止时取消。
+
+断线后，客户端优先重试上次成功的端点，再轮换同组端点。只要原服务进程仍保存会话，TCP、WebSocket 和 KCP 可以互相接管，业务继续使用同一个 `session.Session`。客户端在取得 OPEN_OK 时保存恢复资料，服务端在收到 READY 时提交新绑定。双方从对端已接收的序号继续发送。`Shutdown(ctx)` 停止接入和新的发送入队，等待已入队的消息得到确认，直到排空或达到截止时间。
+
+`Server.Stats()` 可查看活动会话、挂起会话、挂起字节、淘汰数和恢复结果。96 个会话同时断线的实测值与复现命令见[挂起内存基线](docs/m3-detached-memory.md)。

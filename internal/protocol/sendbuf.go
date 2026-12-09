@@ -23,12 +23,14 @@ func (e *Engine) releaseBytes(n int) {
 	e.sendBudget.release(n)
 	if n > 0 {
 		e.sendChanged.wake()
+		e.storageChanged()
 	}
 }
 
 func (e *Engine) releaseEntry(item *sendEntry) {
 	item.refs--
 	if item.refs == 0 {
+		e.entries--
 		e.releaseBytes(item.stored)
 		item.msg, item.body = session.Message{}, wire.DataBody{}
 	}
@@ -84,10 +86,19 @@ func (e *Engine) enqueue(ctx context.Context, msgs []session.Message, wait bool)
 	}
 
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	var checkOffline func()
+	defer func() {
+		e.mu.Unlock()
+		if checkOffline != nil {
+			checkOffline()
+		}
+	}()
 	for {
 		if e.state == session.StateClosed {
 			return 0, e.reason
+		}
+		if e.draining {
+			return 0, session.Shutdown
 		}
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -124,7 +135,12 @@ func (e *Engine) enqueue(ctx context.Context, msgs []session.Message, wait bool)
 		e.txLast++
 		e.tx[e.txSlot(e.txLast)] = &sendEntry{msg: m, plain: n, stored: n, refs: 1}
 	}
+	e.entries += len(msgs)
 	e.sendBytes += total
+	if !e.lifecycle.offline.IsZero() {
+		e.storageChanged()
+		checkOffline = e.lifecycle.checkOffline
+	}
 	if e.active != nil {
 		wake(e.active.writer)
 	}

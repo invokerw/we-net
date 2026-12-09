@@ -1,4 +1,4 @@
-// Package client defines the public client contract and configuration.
+// Package client connects game sessions and resumes them across configured endpoints.
 package client
 
 import (
@@ -6,12 +6,11 @@ import (
 	"crypto/ecdh"
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"log/slog"
-	"net"
-	"sync/atomic"
+	"sync"
 	"time"
 
+	"github.com/invokerw/we-net/internal/protocol"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 	"github.com/invokerw/we-net/transport/drivers"
@@ -37,20 +36,25 @@ type Stats struct {
 }
 
 type Client struct {
-	endpoints   []string
-	registry    *transport.Registry
-	key         *ecdh.PublicKey
-	credentials Credentials
-	policy      ReconnectPolicy
-	limits      Limits
-	tls         *tls.Config
-	state       StateHandler
-	logger      *slog.Logger
-	closed      atomic.Bool
+	endpoints           []string
+	registry            *transport.Registry
+	key                 *ecdh.PublicKey
+	credentials         Credentials
+	policy              ReconnectPolicy
+	limits              Limits
+	tls                 *tls.Config
+	state               StateHandler
+	logger              *slog.Logger
+	mu                  sync.Mutex
+	closed              bool
+	current             *login
+	engine              *protocol.Engine
+	preferred, lastDial int
+	totals              Stats
 }
 
 func New(opts ...Option) (*Client, error) {
-	c := &Client{policy: ReconnectPolicy{100 * time.Millisecond, 5 * time.Second, 30 * time.Second}, limits: session.DefaultLimits(), logger: slog.Default()}
+	c := &Client{lastDial: -1, policy: ReconnectPolicy{100 * time.Millisecond, 5 * time.Second, 30 * time.Second}, limits: session.DefaultLimits(), logger: slog.Default()}
 	for _, opt := range opts {
 		if opt == nil {
 			return nil, errors.New("client: nil option")
@@ -71,17 +75,3 @@ func New(opts ...Option) (*Client, error) {
 	}
 	return c, nil
 }
-
-// Connect is reserved for the M3 endpoint lifecycle and currently returns errors.ErrUnsupported.
-func (c *Client) Connect(ctx context.Context) (session.Session, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if c.closed.Load() {
-		return nil, net.ErrClosed
-	}
-	return nil, fmt.Errorf("client: connect: %w", errors.ErrUnsupported)
-}
-
-func (c *Client) Close(ctx context.Context) error { c.closed.Store(true); return nil }
-func (c *Client) Stats() Stats                    { return Stats{} }
