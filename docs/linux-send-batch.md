@@ -14,6 +14,12 @@
 
 按每玩家 80 条/s 的均匀到达速率，批首消息需要等其余 15 条到期，计划等待时间为 187.5 ms。两种凑批方式的 p99 六轮都落在 180.224–196.607 ms 的桶内。当前 `SendBatch` 一次提交多个发送队列条目，协议写循环仍逐条发 DATA。每消息 `write` 次数的中位数为立即发送 1.060、凑齐后逐条发送 1.078、批量发送 1.079。[发送队列](../internal/protocol/sendbuf.go) · [协议写循环](../internal/protocol/active.go) · [TCP 记录写入](../transport/internal/stream/link.go)
 
+## 游戏消息的时效性
+
+玩家输入、技能释放等消息生成后即可调用 `Send`。同一逻辑帧内，发给同一玩家的多条状态更新都已就绪时，可以把现有条目一次交给 `SendBatch`。`SendBatch` 按调用方传入的条数整批入队，容量不足时会等待整批所需的空间。本次对照中，等待第 16 条到期发生在压测器的发送调度阶段。[发送队列](../internal/protocol/sendbuf.go) · [压测调度](../cmd/wenetbench/traffic.go)
+
+待评审的 TCP 合并写方案只取同一连接上已就绪的记录。队列中只有一条就立即写出，有多条时按序合并，并限制单次写入的字节数。评估时以现有逐条写为基线，分别测量空闲后首条输入的回显 p99，以及同一发送方向已有突发流量时一条关键消息的回显 p99。两组都从关键消息生成时计时，同时记录每条业务消息的 `write` 次数。[协议写循环](../internal/protocol/active.go) · [TCP 记录写入](../transport/internal/stream/link.go)
+
 ## 负载和计数口径
 
 - 客户端和服务端各使用独立进程，各设 `GOMAXPROCS=2`。虚拟机提供 4 个逻辑 CPU（QEMU Virtual CPU version 2.5+），内核为 `5.14.0-362.8.1.el9_3.x86_64`。两端均用 Go 1.27.4 从干净提交 `9e39cbb` 构建。
