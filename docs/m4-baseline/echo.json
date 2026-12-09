@@ -1,0 +1,297 @@
+{
+  "version": 1,
+  "ok": true,
+  "run_id": 6303121139601538986,
+  "config": {
+    "endpoints": [
+      "tcp://127.0.0.1:57364"
+    ],
+    "scenario": "echo",
+    "clients": 1000,
+    "ramp_ns": 10000000000,
+    "duration_ns": 60000000000,
+    "messages_per_player_s": 20,
+    "payload_bytes": 256,
+    "batch": 1,
+    "seed": 42,
+    "pattern": "random",
+    "compression": "none",
+    "disconnect_every_ns": 15000000000,
+    "slow_pause_ns": 2000000000,
+    "receive_slots": 256,
+    "drain_timeout_ns": 30000000000,
+    "connect_timeout_ns": 10000000000
+  },
+  "client_build": {
+    "cpu_model": "Apple M6",
+    "os_version": "27.0",
+    "go": "go1.27.4",
+    "os": "darwin",
+    "arch": "arm64",
+    "logical_cpus": 12,
+    "gomaxprocs": 4,
+    "git_revision": "c4b67627afe97f4cad7c1ca7ca6af8d7c8f88ed8",
+    "git_modified": false
+  },
+  "server_start": {
+    "version": 1,
+    "build": {
+      "cpu_model": "Apple M6",
+      "os_version": "27.0",
+      "go": "go1.27.4",
+      "os": "darwin",
+      "arch": "arm64",
+      "logical_cpus": 12,
+      "gomaxprocs": 4,
+      "git_revision": "c4b67627afe97f4cad7c1ca7ca6af8d7c8f88ed8",
+      "git_modified": false
+    },
+    "limits": {
+      "MaxPlain": 61440,
+      "SendMessages": 512,
+      "SendBytes": 1048576,
+      "InflightMessages": 64,
+      "InflightBytes": 262144,
+      "ReceiveMessages": 256,
+      "ReceiveBytes": 524288,
+      "GlobalSendBytes": 268435456,
+      "GlobalReceiveBytes": 268435456,
+      "DetachedBytes": 67108864,
+      "DetachedSessions": 4096,
+      "ConnectionsPerIP": 2048,
+      "HandshakesPerIP": 64,
+      "Handshakes": 256,
+      "HandshakeTimeout": 5000000000,
+      "AuthTimeout": 2000000000,
+      "ControlRate": 256,
+      "ControlBurst": 512
+    },
+    "endpoints": [
+      "tcp://127.0.0.1:57364"
+    ],
+    "stats": {
+      "active_sessions": 1,
+      "detached_sessions": 0,
+      "detached_bytes": 0,
+      "handshakes_in_flight": 0,
+      "send_buf_bytes": 0,
+      "recv_buf_bytes": 0,
+      "resume_attempts": 0,
+      "resume_successes": 0,
+      "resume_failures": 0,
+      "detached_evictions": 0,
+      "retransmits": 0,
+      "duplicates": 0
+    },
+    "process": {
+      "cpu_seconds": 0.023717,
+      "heap_alloc_bytes": 358920,
+      "total_alloc_bytes": 358920,
+      "mallocs": 1379,
+      "goroutines": 12
+    },
+    "records": {
+      "records_in": 5,
+      "records_out": 4,
+      "bytes_in": 228,
+      "bytes_out": 235
+    }
+  },
+  "server_end": {
+    "version": 1,
+    "build": {
+      "cpu_model": "Apple M6",
+      "os_version": "27.0",
+      "go": "go1.27.4",
+      "os": "darwin",
+      "arch": "arm64",
+      "logical_cpus": 12,
+      "gomaxprocs": 4,
+      "git_revision": "c4b67627afe97f4cad7c1ca7ca6af8d7c8f88ed8",
+      "git_modified": false
+    },
+    "limits": {
+      "MaxPlain": 61440,
+      "SendMessages": 512,
+      "SendBytes": 1048576,
+      "InflightMessages": 64,
+      "InflightBytes": 262144,
+      "ReceiveMessages": 256,
+      "ReceiveBytes": 524288,
+      "GlobalSendBytes": 268435456,
+      "GlobalReceiveBytes": 268435456,
+      "DetachedBytes": 67108864,
+      "DetachedSessions": 4096,
+      "ConnectionsPerIP": 2048,
+      "HandshakesPerIP": 64,
+      "Handshakes": 256,
+      "HandshakeTimeout": 5000000000,
+      "AuthTimeout": 2000000000,
+      "ControlRate": 256,
+      "ControlBurst": 512
+    },
+    "endpoints": [
+      "tcp://127.0.0.1:57364"
+    ],
+    "stats": {
+      "active_sessions": 1,
+      "detached_sessions": 0,
+      "detached_bytes": 0,
+      "handshakes_in_flight": 0,
+      "send_buf_bytes": 0,
+      "recv_buf_bytes": 0,
+      "resume_attempts": 0,
+      "resume_successes": 0,
+      "resume_failures": 0,
+      "detached_evictions": 0,
+      "retransmits": 0,
+      "duplicates": 0
+    },
+    "process": {
+      "cpu_seconds": 46.844368,
+      "heap_alloc_bytes": 51962000,
+      "total_alloc_bytes": 3688470400,
+      "mallocs": 31565582,
+      "goroutines": 12
+    },
+    "records": {
+      "records_in": 2407573,
+      "records_out": 1206291,
+      "bytes_in": 398895737,
+      "bytes_out": 353593583
+    }
+  },
+  "server_sampled_peaks": {
+    "active_sessions": 1001,
+    "detached_sessions": 0,
+    "detached_bytes": 0,
+    "handshakes_in_flight": 1,
+    "send_buf_bytes": 98048,
+    "recv_buf_bytes": 512,
+    "resume_attempts": 0,
+    "resume_successes": 0,
+    "resume_failures": 0,
+    "detached_evictions": 0,
+    "retransmits": 0,
+    "duplicates": 0
+  },
+  "client_process": {
+    "start": {
+      "cpu_seconds": 0.006682,
+      "heap_alloc_bytes": 319232,
+      "total_alloc_bytes": 319232,
+      "mallocs": 1004,
+      "goroutines": 6
+    },
+    "end": {
+      "cpu_seconds": 48.109833,
+      "heap_alloc_bytes": 61898544,
+      "total_alloc_bytes": 4014831944,
+      "mallocs": 36444478,
+      "goroutines": 11
+    },
+    "sampled_peak_heap_bytes": 79099600,
+    "sampled_peak_goroutines": 7011
+  },
+  "server_process": {
+    "start": {
+      "cpu_seconds": 0.023717,
+      "heap_alloc_bytes": 358920,
+      "total_alloc_bytes": 358920,
+      "mallocs": 1379,
+      "goroutines": 12
+    },
+    "end": {
+      "cpu_seconds": 46.844368,
+      "heap_alloc_bytes": 51962000,
+      "total_alloc_bytes": 3688470400,
+      "mallocs": 31565582,
+      "goroutines": 12
+    },
+    "sampled_peak_heap_bytes": 65469552,
+    "sampled_peak_goroutines": 5012
+  },
+  "client_stats": {
+    "dial_attempts": 1000,
+    "endpoint_switches": 0,
+    "resume_attempts": 0,
+    "resume_successes": 0,
+    "resume_failures": 0,
+    "retransmits": 0,
+    "duplicates": 0,
+    "send_buf_bytes": 0,
+    "recv_buf_bytes": 0,
+    "rtt": 202541
+  },
+  "connected_players": 1000,
+  "drained_players": 1000,
+  "paused_players_with_queued_data": 0,
+  "bytes_queued_at_consumer_restart": 0,
+  "delivered_messages_per_s": 39963.219656301655,
+  "delivered_payload_bytes_per_s": 10230584.232013224,
+  "drain_timeouts": 0,
+  "upload": {
+    "planned": 1200000,
+    "enqueued": 1200000,
+    "acked": 1200000,
+    "received": 1200000,
+    "gaps": 0,
+    "duplicates": 0,
+    "out_of_order": 0,
+    "invalid_content": 0,
+    "unique": 1200000,
+    "missing": 0
+  },
+  "echo": {
+    "planned": 1200000,
+    "enqueued": 1200000,
+    "acked": 1200000,
+    "received": 1200000,
+    "gaps": 0,
+    "duplicates": 0,
+    "out_of_order": 0,
+    "invalid_content": 0,
+    "unique": 1200000,
+    "missing": 0
+  },
+  "push": {
+    "planned": 0,
+    "enqueued": 0,
+    "acked": 0,
+    "received": 0,
+    "gaps": 0,
+    "duplicates": 0,
+    "out_of_order": 0,
+    "invalid_content": 0,
+    "unique": 0,
+    "missing": 0
+  },
+  "planned_to_echo": {
+    "samples": 1200000,
+    "p50_us": 63,
+    "p95_us": 127,
+    "p99_us": 239
+  },
+  "enqueue_to_ack": {
+    "samples": 2400000,
+    "p50_us": 6143,
+    "p95_us": 20479,
+    "p99_us": 20479
+  },
+  "detach_to_active": {
+    "samples": 0,
+    "p50_us": 0,
+    "p95_us": 0,
+    "p99_us": 0
+  },
+  "detach_to_backlog_ack": {
+    "samples": 0,
+    "p50_us": 0,
+    "p95_us": 0,
+    "p99_us": 0
+  },
+  "forced_disconnects": 0,
+  "endpoint_rotations": 0,
+  "connection_setup_ns": 9992645167,
+  "traffic_and_drain_ns": 60055221292
+}
