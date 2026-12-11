@@ -83,9 +83,10 @@ func TestResumePartialTCPWrite(t *testing.T) {
 			OnMessage: func(_ context.Context, _ session.Session, payload []byte) error { messages <- payload; return nil },
 		}
 	}
-	s, err := server.New(server.WithDriver(d), server.WithListen("tcp://127.0.0.1:0"), server.WithServerKey(key), server.WithCallbacks(callbacks), server.WithAuthenticator(func(context.Context, []byte) (server.Principal, error) {
+	authenticate := func(context.Context, []byte) (server.Principal, error) {
 		return server.Principal{PlayerID: "player"}, nil
-	}))
+	}
+	s, err := server.New([]string{"tcp://127.0.0.1:0"}, callbacks, server.WithAuthenticator(authenticate), server.WithServerKey(key), server.WithDriver(d))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +111,7 @@ func TestResumePartialTCPWrite(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	c, err := client.New(client.WithEndpoints(ep), client.WithDriver(d), client.WithServerPublicKey(key.PublicKey()))
+	c, err := client.New([]string{ep}, session.Callbacks{}, client.WithServerPublicKey(key.PublicKey()), client.WithDriver(d))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,4 +1,4 @@
-// Package server accepts and authenticates game sessions across transport endpoints.
+// Package server accepts game sessions across transport endpoints.
 package server
 
 import (
@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -18,6 +19,11 @@ import (
 
 type Principal struct{ TenantID, PlayerID string }
 type Authenticator func(context.Context, []byte) (Principal, error)
+
+// CallbackFactory creates callbacks once per logical session. Anonymous sessions
+// receive the zero Principal. The callbacks are retained across reconnects.
+type CallbackFactory func(Principal) session.Callbacks
+
 type Handler interface {
 	OnBoot(*Server)
 	OnShutdown(*Server)
@@ -51,9 +57,10 @@ type Server struct {
 	overrides              []transport.Driver
 	registry               *transport.Registry
 	handler                Handler
-	newCallbacks           func(Principal) session.Callbacks
+	newCallbacks           CallbackFactory
 	authenticate           Authenticator
 	key                    *ecdh.PrivateKey
+	explicitPlaintext      bool
 	limits                 Limits
 	grace                  time.Duration
 	logger                 *slog.Logger
@@ -72,8 +79,23 @@ type Server struct {
 
 type Option func(*Server) error
 
-func New(opts ...Option) (*Server, error) {
-	s := &Server{compression: true, handler: BuiltinHandler{}, limits: DefaultLimits(), grace: 120 * time.Second, logger: slog.Default()}
+// New creates a server for one or more listen endpoints. By default it accepts
+// anonymous sessions with uncompressed DATA and uses the transport directly.
+func New(listen []string, newCallbacks CallbackFactory, opts ...Option) (*Server, error) {
+	if len(listen) == 0 {
+		return nil, errors.New("server: at least one listen endpoint required")
+	}
+	if newCallbacks == nil {
+		return nil, errors.New("server: nil callback factory")
+	}
+	s := &Server{
+		endpoints:    slices.Clone(listen),
+		newCallbacks: newCallbacks,
+		handler:      BuiltinHandler{},
+		limits:       DefaultLimits(),
+		grace:        120 * time.Second,
+		logger:       slog.Default(),
+	}
 	for _, opt := range opts {
 		if opt == nil {
 			return nil, errors.New("server: nil option")
@@ -81,6 +103,9 @@ func New(opts ...Option) (*Server, error) {
 		if err := opt(s); err != nil {
 			return nil, err
 		}
+	}
+	if s.explicitPlaintext && s.key != nil {
+		return nil, errors.New("server: WithPlaintext conflicts with WithServerKey")
 	}
 	registry, err := drivers.NewRegistry(s.overrides...)
 	if err != nil {

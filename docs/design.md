@@ -14,7 +14,7 @@
 - TCP、WebSocket、KCP 共用有序可靠的 `Link` 契约。新增驱动应通过第 4.1 节的记录流契约测试。
 - 每个方向独立序号，累计 ACK + 发送缓冲区，保证有序、去重、重传、背压。
 - 断线自动重拨、指数退避、端点轮换，并用 `SessionID + token` 恢复原会话。
-- 链路级加密（Noise）+ 可选逐消息压缩（DEFLATE），且与传输协议无关。
+- 服务端默认接受匿名会话，明文传输未压缩的消息。玩家认证、逐消息 DEFLATE 压缩和 Noise 加密可独立启用。
 - 提供压测工具 `wenetbench`，覆盖吞吐、延迟、断线恢复、弱网和慢消费场景。
 - 可观测：各层 `Stats`、会话状态回调、可接 pprof。
 
@@ -27,14 +27,14 @@
 
 每个会话的每个方向只有一条有序消息流。大消息或底层丢包重传会阻塞同方向后续消息（队头阻塞，HOL）。对延迟要求不同的聊天和位置同步可使用独立会话与链路。单条消息超过对端 `maxPlain` 时由业务分片和重组，默认上限为 60 KiB。
 
-首版交付 Go 服务端和 Go 客户端。浏览器通过 WS/WSS 接入，需要单独实现 JS/WASM 端的 Noise NK、帧编解码和恢复状态机，并通过同一组互操作向量。
+首版交付 Go 服务端和 Go 客户端。浏览器通过 WS/WSS 接入，需要实现所选模式的链路握手、帧编解码和恢复状态机。Noise 模式可使用同一组互操作向量验证。
 
 ### 1.3 设计原则
 
 1. 适配器识别记录边界。会话引擎解析帧类型、传输序号和 ACK。业务决定 `[]byte` 的编码，自行解析消息号。
 2. 序号水位、发送缓冲和接收队列属于逻辑会话，在宽限期和容量预算内跨链路保留。
 3. 链路两端各使用一个读者和一个写者。共享状态串行提交，网络 I/O 与业务回调在锁外执行。
-4. 生产链路在 transport 之上使用 Noise。WSS 可额外使用 TLS，协议状态机测试可在解密后注入帧。
+4. 两端在本地配置链路模式，每次建链均使用该模式。WSS 的 TLS 与 we-net 层的 Noise 独立配置。
 5. **预算优先**：所有队列有上限，满了就背压，不允许无界增长。
 
 ## 2. 分层与目录
@@ -59,7 +59,7 @@ flowchart TD
 | `session` | 应用会话 `Session`、业务回调 `Callbacks`，以及可选的 `BatchSender` 和 `Diagnostics` | 无 |
 | `internal/protocol` | 两端共享的会话引擎：握手、帧、序号、ACK、缓冲、恢复 | `transport`、`session` |
 | `internal/protocol/wire` | 帧编解码、压缩、长度校验 | `session` |
-| `internal/protocol/secure` | Noise 握手、记录加解密、令牌校验 | `session` |
+| `internal/protocol/secure` | 明文和 Noise 握手、记录加解密、令牌校验 | `session` |
 | `server` | 监听器、认证、会话索引、宽限期、容量与停服 | `session`、`internal/protocol`、`transport` |
 | `client` | 拨号、重拨、端点选择、恢复驱动 | 同上 |
 | `cmd/wenetbench` | 压测服务端和客户端 | 只走公开 API |
@@ -119,7 +119,7 @@ we-net/
 | `Codec` / `SimpleCodec` | 业务自行编解码 | 应用可在 `Send` 前编码，在 `OnMessage` 中解析消息号、protobuf 或 JSON。 |
 | `Action(ActNone/ActClose/ActShutdown)` | `error` + `context.Context` | Go 惯例：返回错误或取消 ctx，不复制三态枚举。 |
 | `SessionStats` / `Server` 计数 | `session.Diagnostics`、`transport.Stats`、`server.Stats`、`client.Stats` | `Stats()` 提供单会话、物理链路或端点的统计快照。 |
-| `WithLocalAddress` / `WithServerAddress` | `WithListen` / `WithEndpoints` | 保留 `WithXxx` 函数式选项。 |
+| `WithLocalAddress` / `WithServerAddress` | `server.New` / `client.New` 的第一个参数 | 传入至少含一个端点的地址列表。 |
 | `EndPointType` 常量 | `transport.Scheme`（`"tcp"`/`"ws"`/`"wss"`/`"kcp"`） | 用 URL scheme 表达，避免枚举膨胀。 |
 
 ## 4. transport 层
@@ -206,7 +206,7 @@ type Stats struct {
 
 ### 5.1 帧格式
 
-安全握手完成后，每条记录解密为一帧。整数均为无符号大端，公共帧头为 18 字节。Noise prologue `we-net/2` 在握手阶段绑定协议版本，版本不匹配时握手失败。
+链路握手完成后，每条记录承载一帧。Noise 模式加密整帧，明文模式直接发送帧。整数均为无符号大端，公共帧头为 18 字节。两种模式均在握手阶段确认协议版本，见第 5.2 节。
 
 | 偏移 | 字段 | 含义 |
 | --- | --- | --- |
@@ -227,7 +227,7 @@ type Stats struct {
 | `0x11 ACK` | 空帧体。`Paused` 暂停该方向的 DATA，flags 为 0 表示放行。收到有效的 `Gap` 时解绑并走 RESUME。 |
 | `0x12 PING` / `0x13 PONG` | `id:u64`，PONG 原样回显，发送端用本地单调时钟算 RTT。 |
 
-`bytes16` 是 `u16` 长度前缀加字节串，凭据上限 2 KiB，控制帧体上限 4 KiB。下文的 `recordLen` 包含 16 B 的 Noise 认证标签，不含适配器的长度前缀或 WebSocket 封装。未压缩载荷长度为 `recordLen - 18 - 16`。压缩时，流本身最多占 `65,535 - 18 - 2 - 16 = 65,499` B。
+`bytes16` 是 `u16` 长度前缀加字节串，凭据上限 2 KiB，控制帧体上限 4 KiB。`recordLen` 是适配器的记录体长度。下文的 Noise 示例包含 16 B 认证标签，未压缩载荷长度为 `recordLen - 18 - 16`。明文模式直接发送同一帧，因此记录短 16 B。两种模式使用相同的 `maxPlain` 上限。
 
 `maxPlain` 限制**一条 DATA 解压后的业务载荷字节数**，合法范围为 1～65,501 B（65,535 − 18 − 16），默认 60 KiB。两端各保存自己的接收上限和对端的接收上限。`Send` 按对端上限校验，读者按本端上限校验。例如 OPEN 报 60 KiB、OPEN_OK 报 8 KiB，服务端可下发 60 KiB 快照，客户端每条上行最多 8 KiB。
 
@@ -237,7 +237,7 @@ type Stats struct {
 
 OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。READY 和 READY_OK 分别携带发送方冻结的 `rx`（首次 OPEN 时为 0），接收方核对与候选快照相等。恢复水位仅在第 7.2 节的提交点生效。活动帧（含 CLOSE）报告发送方当前 `rx`。
 
-解密后校验类型与标志、绑定状态、字段和长度（含解压结果），再在当前代次提交。活动帧的 `ack` 上限为本绑定已交给写者的序号，初值为握手确认的对端 `rx`。跳号 DATA 整帧丢弃，包括捎带的 ACK。处理合法 CLOSE 时先并入累计确认，再终止等待者。
+收到帧后校验类型与标志、绑定状态、字段和长度（含解压结果），再在当前代次提交。活动帧的 `ack` 上限为本绑定已交给写者的序号，初值为握手确认的对端 `rx`。跳号 DATA 整帧丢弃，包括捎带的 ACK。处理合法 CLOSE 时先并入累计确认，再终止等待者。
 
 `seq=42, ack=18` 的未压缩 DATA 携带 `hi` 时，加密前共 20 B，加密后 `recordLen=36`。
 
@@ -251,12 +251,12 @@ OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。READY 和 READY_OK 分别携带�
 10 01 000000000000002b 0000000000000012 0200 4b4c1c0523190000
 ```
 
-### 5.2 安全握手
+### 5.2 链路握手
 
-`internal/protocol/secure` 使用 `Noise_NK_25519_ChaChaPoly_SHA256`：
+`internal/protocol/secure` 使用 `Noise_NK_25519_ChaChaPoly_SHA256`。
 
 - 客户端通过发布配置内置服务端静态公钥（可轮换，端点组共用同一服务身份），先发握手记录。
-- 双方每次链路使用新临时密钥，握手载荷为空，prologue 固定为 `we-net/2` 的 UTF-8 字节。
+- 双方每条链路使用新临时密钥，prologue 固定为 `we-net/2` 的 UTF-8 字节。客户端握手载荷为空。服务端通过经过 Noise 认证的响应载荷告知是否请求玩家凭据。请求凭据沿用空载荷（48 字节响应），匿名使用单字节 `0x00`（49 字节响应）。
 - 握手完成后才允许发送 OPEN/RESUME、凭据和业务帧。
 - 每个方向独立使用 Noise `CipherState` 与记录计数器，AAD 为空。一旦加密消耗计数器，写者必须在该绑定完整写出这条密文。取消、写错或写入结果不明时关闭该链路。重发同一业务 `seq` 也产生新的密文记录。
 - 重连重新握手并得到两把新方向密钥；协议层的 DATA 序号与 ACK 都在密文内。
@@ -264,14 +264,18 @@ OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。READY 和 READY_OK 分别携带�
 
 Go 端使用 `github.com/flynn/noise`，并提供与 Web/非 Go 客户端共享的握手测试向量。WSS 的 HTTPS 只保护到网关；网关终止 TLS 后，游戏帧仍由端到端 Noise 保护。
 
-威胁模型：服务端由静态公钥认证；客户端身份由加密通道内的业务凭据 + 恢复令牌确定；每链路前向保密；Noise nonce 防重放；令牌只存摘要、恒时比较。
+Noise 模式通过静态公钥验证服务端身份。启用玩家认证时，客户端在加密通道内提供业务凭据。每个会话恢复时都要提交令牌，服务端仅保存令牌摘要，并以恒定时间比较。
+
+两端省略密钥时，每条新链路（含恢复链路）先交换两条 ASCII 记录。客户端先发 `we-net/2/plain/client`。要求认证的服务端回复 `we-net/2/plain/server`，匿名服务端回复 `we-net/2/plain/server/anonymous`。每条记录均无换行或终止符。客户端确认回复后才发 OPEN 或 RESUME。TCP、WS、KCP 直接传输恢复令牌、DATA 及启用认证时的凭据。WSS 由 TLS 保护至其终止点。
+
+仅接受明文的服务端收到 Noise 握手时回复 `we-net/2/reject/plaintext-only`。启用 Noise 的服务端收到明文 hello 或无法验证客户端的 Noise 握手时回复 `we-net/2/reject/noise-required`。这两条记录用于结束候选链路并诊断配置。每次拨号都使用客户端原先配置的模式和公钥。旧版服务端直接断开连接时，客户端按链路中断重试。启用认证的服务端沿用既有 v2 成功握手格式。旧版客户端接入匿名服务端前需支持上述匿名响应。
 
 ### 5.3 压缩
 
 - 两端在 OPEN 中协商 `deflate` 后，DATA 按载荷大小尝试编码，默认阈值 512 B。仅当 `2 + 压缩流长度 < 原始长度` 且整条记录可写入时设置 `Compressed`，其余发送原始载荷。空载荷使用未压缩格式。
-- 控制帧使用原始编码。两端默认允许 DEFLATE，在客户端或服务端配置 `WithCompression(false)` 会为整个会话的两个方向选择 `none`。恢复链路沿用首次握手结果。逐消息重置仍会暴露单条消息的压缩长度，业务应将秘密和不可信输入分开发送，避免进入同一压缩上下文。
+- 控制帧使用原始编码。服务端默认选择 `none`。开启 `server.WithCompression(true)` 且客户端允许时选择 `deflate`。客户端默认支持两种算法，可用 `client.WithCompression(false)` 只接受 `none`。恢复链路沿用首次握手结果。逐消息重置仍会暴露单条消息的压缩长度，业务应将秘密和不可信输入分开发送，避免进入同一压缩上下文。
 - 收到压缩 DATA 时，先检查算法、两个长度字节和 `plainLen ≤ 本端 maxPlain`，再以 `plainLen + 1` 限制解压输出。要求流正常结束、输出恰为 `plainLen` 并耗尽该帧体。未压缩 DATA 直接检查推导出的长度。
-- 发送缓冲入队时拥有原始载荷。首次发送完成编码时，用最终选定的帧体替换原条目，保留原长和压缩标志，并归还旧存储。未压缩时沿用原切片。每个序号长期只保留一份载荷。补发和恢复复用此帧体，写者重建带当前 `ack` 的帧头并重新加密。
+- 发送缓冲入队时拥有原始载荷。首次发送完成编码时，用最终选定的帧体替换原条目，保留原长和压缩标志，并归还旧存储。未压缩时沿用原切片。每个序号长期只保留一份载荷。补发和恢复复用此帧体，写者重建带当前 `ack` 的帧头，Noise 模式下再重新加密。
 - 使用 `sync.Pool` 复用 `flate.Writer` 和实现 `flate.Resetter` 的 reader。每条消息独占实例并 `Reset` 到新的输入或输出。写者 `Close` 完成该流，使用结束清除对载荷缓冲的引用。编解码工作区另计有界配额（第 6.4 节）。
 
 ## 6. 消息顺序、累计 ACK 与重传
@@ -343,7 +347,7 @@ Detached 会话的收发缓冲同时占用原有全局配额。另按会话合�
 | `Opening` | 新建候选绑定；OPEN_OK 返回 ID、令牌、协商参数和离线宽限期；客户端先保存，再发 READY。 |
 | `Active` | 服务端收到匹配的 READY 时提交绑定，首个出站帧为 READY_OK。客户端收到 READY_OK 时提交。双方随即通告接收状态，写者按第 6.2 节开放 DATA。每个 SessionID 只启动一次业务处理函数。 |
 | `Detached` | 链路 EOF、写失败、DATA 跳号、心跳超时或失去确认进展。按第 6.4 节预算保留会话水位和队列，默认宽限期 120 s。 |
-| `Resuming` | 替代链路完成 Noise 握手，双方核对水位并等待 READY 提交；业务仍可在预算内 `Send`，`OnMessage` 继续交付已入队消息。 |
+| `Resuming` | 替代链路完成所选模式的握手，双方核对水位并等待 READY 提交。业务仍可在预算内 `Send`，`OnMessage` 继续交付已入队消息。 |
 | `Closed` | 业务关闭、停服、到期、容量淘汰或状态不可恢复。唤醒阻塞调用，撤销令牌并回收缓冲。新登录取得新 SessionID。 |
 
 ### 7.2 双向续传握手
@@ -352,7 +356,7 @@ Detached 会话的收发缓冲同时占用原有全局配额。另按会话合�
 sequenceDiagram
     participant C as client / 客户端会话
     participant S as server / 服务端会话
-    C->>S: 新链路完成 Noise 握手
+    C->>S: 新链路完成 Noise 或明文模式握手
     C->>S: RESUME(sid, token, C.rx, C.txAck, C.txTried, 凭据)
     S->>S: 校验身份与双向水位，预留新 epoch，隔离旧链路
     S->>C: RESUME_OK(epoch, S.rx, S.txAck, S.txTried)
@@ -367,7 +371,7 @@ sequenceDiagram
 
 `epoch` 是本次候选绑定的编号：服务端分配并放入 RESUME_OK，客户端在 READY 中原样带回，服务端在 READY_OK 中确认。它同时是本地围栏 token：旧链路的读循环、写完成和定时器都带着旧 epoch，提交后其状态更新自然失效。epoch 只在上述控制帧体中出现，DATA/ACK 不带。
 
-1. 客户端发送 RESUME，头部 `ack = C.rx` 表示最后连续接收的下行序号。服务端验证令牌、凭据、身份和水位，检查自己的历史覆盖完整下行区间 `(C.rx, S.txLast]`。通过后隔离旧链路、预留该区间，响应 RESUME_OK。响应头部的 `ack = S.rx` 表示最后连续接收的上行序号。两端仍核对 `本地.txAck ≤ 对端.rx ≤ 本地.txTried` 及 `对端.txAck ≤ 本地.rx ≤ 对端.txTried`，防止确认回退或超前。
+1. 客户端发送 RESUME，头部 `ack = C.rx` 表示最后连续接收的下行序号。服务端验证令牌和水位，启用玩家认证时还需核对凭据与原身份。服务端检查自己的历史覆盖完整下行区间 `(C.rx, S.txLast]`。通过后隔离旧链路、预留该区间，响应 RESUME_OK。响应头部的 `ack = S.rx` 表示最后连续接收的上行序号。两端仍核对 `本地.txAck ≤ 对端.rx ≤ 本地.txTried` 及 `对端.txAck ≤ 本地.rx ≤ 对端.txTried`，防止确认回退或超前。
 2. 客户端检查自己的历史覆盖完整上行区间 `(S.rx, C.txLast]`。任一端缺一包就发 `REJECT(CursorMismatch)`。服务端可在 RESUME 后拒绝，客户端可在 RESUME_OK 后用 REJECT 结束候选。两端都通过才交换 READY / READY_OK，在此之前候选不承载业务 DATA。新包在正常配额内追加到预留区间之后，已经承诺的包保持有效。
 3. 服务端收到匹配的 READY 后提交并先写 READY_OK，客户端收到匹配的 READY_OK 后提交。各自将对端报告的 `rx` 并入累计确认，从该序号的下一条开始，按原序号发送到本端预留时的 `txLast`，再发后来编号的数据。区间为空时补零包。`Retransmits` 累计该恢复区间成功写出的 DATA，包括离线已编号而首次上链的包。若补发途中再次断链，下一次握手重新使用各自已连续入队的序号和当前历史边界。
 4. 同一时刻只允许一个候选绑定；有效候选占位时其他尝试返回 `Busy`。每次预留 `epoch` 单调递增，取消也消耗代次；提交、更换、过期由同一会话锁/事件循环串行裁决。迟到旧链路的 DATA、ACK、EOF、写完成和定时器事件都不能修改新绑定。
@@ -384,15 +388,16 @@ sequenceDiagram
 | `1 AuthDenied` | 凭据无效，或恢复令牌、租户、玩家身份不匹配。 | 停止本次登录或恢复，向业务返回认证错误。更新凭据后可重新登录。 |
 | `2 SessionGone` | 原进程找不到可恢复的 ID，包括到期、被淘汰或进程重启。 | 结束旧 Session。新 OPEN 登录，由业务同步状态。 |
 | `3 CursorMismatch` | 双向水位或缓冲连续性检查失败。 | 结束旧 Session，新 OPEN 后全量同步。 |
-| `4 Incompatible` | Noise 成功后，端点不能满足合法的压缩或容量参数，例如监听器已禁用原会话选定的 deflate。 | 保留会话与凭据，换同组可用端点继续当前 OPEN 或 RESUME，适用第 9 节退避。prologue 不匹配在 Noise 阶段失败。 |
+| `4 Incompatible` | 链路握手成功后，端点不能满足合法的压缩或容量参数，例如监听器已禁用原会话选定的 deflate。 | 保留会话与凭据，换同组可用端点继续当前 OPEN 或 RESUME，适用第 9 节退避。prologue 不匹配在 Noise 阶段失败。 |
 | `5 Busy` | 候选槽已被占用，或端点暂时无认证资源。 | 在 Connect 的 ctx 或恢复宽限期内轮换重试。临时 I/O 错误同样处理。 |
 | `6 Shutdown` | 停服端点可回 `REJECT(Shutdown)`，活动会话收到 `CLOSE(Shutdown)`。所有者撤销旧 ID 的恢复资格。 | 尚未返回 Session 的 `Connect` 在剩余 ctx 内换端点、新 OPEN。已返回的 Session 进入 Closed，业务可对可用端点重新 `Connect`，以新 ID 登录并同步。 |
 | `7 Normal` | 业务正常关闭，发送 `CLOSE(Normal)`。 | 结束当前 Session 和自动重拨，向等待者报告正常关闭。 |
-| `8 ProtocolError` | 已认证的帧含非法类型、标志、长度、状态或未来 ACK。 | 候选上结束本次握手并报告协议错误。活动绑定检测到违规时尽力发 `CLOSE(ProtocolError)`。发送或收到此 CLOSE 都终止会话并上报。 |
+| `8 ProtocolError` | 帧含非法类型、标志、长度、状态或未来 ACK。 | 候选上结束本次握手并报告协议错误。活动绑定检测到违规时尽力发 `CLOSE(ProtocolError)`。发送或收到此 CLOSE 都终止会话并上报。 |
+| `9 EncryptionMismatch` | 端点与客户端的明文、Noise 模式不同，或 Noise 握手的公钥验证失败。 | 继续尝试同组端点。一轮内每个端点均明确不匹配时，首次连接通过 `Connect` 返回错误，已发布的会话通过 `OnClose` 报告原因。 |
 
 ### 7.4 恢复边界
 
-恢复部署单位是**单个服务进程**。客户端配置的 TCP、WS、KCP 恢复端点应直达同一进程及其 `registry`。SessionID 和令牌位于 Noise 密文中，普通负载均衡器无法据此把重拨分配给原实例。进程退出后，在其他实例上发起新 OPEN 并同步游戏状态。将来的跨节点迁移还需一致地移交双向水位、未确认载荷、已确认未消费的队列、身份和所有者租约。
+恢复部署单位是**单个服务进程**。客户端配置的 TCP、WS、KCP 恢复端点应直达同一进程及其 `registry`。启用 Noise 时，SessionID 和令牌位于密文中，普通负载均衡器无法据此把重拨分配给原实例。进程退出后，在其他实例上发起新 OPEN 并同步游戏状态。将来的跨节点迁移还需一致地移交双向水位、未确认载荷、已确认未消费的队列、身份和所有者租约。
 
 ## 8. 公共 API
 
@@ -443,7 +448,7 @@ type Diagnostics interface {
 
 | v1 调用 | v2 接入方式 |
 | --- | --- |
-| `OnSession`、`Recv`、`RecvBatch` | 两端都注册 `OnOpen`、`OnMessage`、`OnClose`。服务端通过回调工厂捕获认证后的 `Principal`，客户端用 `client.WithCallbacks` 注册。 |
+| `OnSession`、`Recv`、`RecvBatch` | `server.New` 接受按认证后的 `Principal` 创建 `session.Callbacks` 的工厂，`client.New` 直接接受 `session.Callbacks`。两端均可按需填写 `OnOpen`、`OnMessage`、`OnClose`。 |
 | `session.Message{ID, Payload}`、`session.Received.ID` | 将业务消息号编码进 `[]byte`。例如两端可约定前 4 字节为大端 `uint32`，在 `OnMessage` 中先校验长度，再解出消息号与正文。 |
 | `seq, err := s.Send(...)`、`s.WaitAck(ctx, seq)` | 发送改为 `err := s.Send(ctx, payload)`。发完最后一条可直接 `s.Close(ctx)`。需要知道某次操作是否被业务处理时，由应用在请求和响应中携带请求 ID。 |
 | `s.SendBatch(ctx, []session.Message{...})` | 通过 `session.BatchSender` 提交 `[][]byte`，返回 `error`。 |
@@ -461,6 +466,7 @@ type Principal struct {
 }
 
 type Authenticator func(ctx context.Context, credential []byte) (Principal, error)
+type CallbackFactory func(Principal) session.Callbacks
 
 type Handler interface {
     OnBoot(s *Server)
@@ -487,17 +493,19 @@ type Stats struct {
     Duplicates         uint64 `json:"duplicates"`
 }
 
-func New(opts ...Option) (*Server, error)
-func WithCallbacks(factory func(Principal) session.Callbacks) Option
+func New(listen []string, newCallbacks CallbackFactory, opts ...Option) (*Server, error)
+func WithAuthenticator(fn Authenticator) Option
+func WithServerKey(key *ecdh.PrivateKey) Option
+func WithPlaintext() Option
 func WithCompression(enabled bool) Option
 func (s *Server) Serve(ctx context.Context) error
 func (s *Server) Shutdown(ctx context.Context) error
 func (s *Server) Stats() Stats
 ```
 
-`New` 接受 `WithListen(...)`、`WithDriver(...)`、`WithHandler(h)`、`WithCallbacks(factory)`、`WithAuthenticator(fn)`、`WithServerKey(key)`、`WithGracePeriod(d)`、`WithLimits(limits)`、`WithCompression(enabled)`、`WithLogger(l)`。`WithLimits` 包含本端接收上限、各项预算及握手和控制帧限制。
+`New` 要求至少一个监听端点和会话回调工厂。`WithAuthenticator(fn)` 开启玩家认证，`WithCompression(true)` 允许协商 DEFLATE，`WithServerKey(key)` 使用 X25519 私钥开启 Noise。三项默认关闭。`WithPlaintext()` 可显式选择默认的明文模式，与密钥选项互斥。其他配置包括 `WithDriver(...)`、`WithHandler(h)`、`WithGracePeriod(d)`、`WithLimits(limits)`、`WithLogger(l)`。生命周期通知默认使用 `BuiltinHandler`。`WithLimits` 包含本端接收上限、各项预算及握手和控制帧限制。
 
-`Serve` 打开所有监听器后调用一次 `OnBoot`，随后开始接入。部分监听失败则回收已打开的监听器并返回错误。首次 READY 提交并完成 `OnStateChange(..., Active)` 通知后，服务端用认证得到的 `Principal` 创建该会话的回调，随后调用 `OnOpen` 并开始派发 `OnMessage`。首条 DATA 可以提前在预算内入队。恢复成功时再次通知 Active，后续消息沿用原回调与身份。
+`Serve` 打开所有监听器后调用一次 `OnBoot`，随后开始接入。部分监听失败则回收已打开的监听器并返回错误。首次 READY 提交并完成 `OnStateChange(..., Active)` 通知后，服务端调用回调工厂。匿名会话传入 `Principal{}`，启用认证时传入校验函数返回的身份。随后调用 `OnOpen` 并开始派发 `OnMessage`。首条 DATA 可以提前在预算内入队。恢复成功时再次通知 Active，后续消息沿用原回调与身份。
 
 `Shutdown(ctx)` 停止监听、候选绑定和新的发送入队，撤销恢复资格并回收挂起会话。活动绑定继续发送已入队消息、接收确认，直到 `txAck == txLast` 或 ctx 到期。对仍可写的绑定尽力发 `CLOSE(Shutdown)` 后关闭，终止会话等待和业务 ctx。完成回收并等待业务回调结束后，同一次成功启动的服务调用一次 `OnShutdown`，并发停服共用此次关闭。客户端动作见第 7.3 节。
 
@@ -506,8 +514,8 @@ func (s *Server) Stats() Stats
 ### 8.3 server 内部流程
 
 - 每个监听端点一个 accept 循环。按远端 IP 限制同时打开的连接（默认 128）和未完成的握手（默认 8），每进程最多 256 个并发握手。开始高成本操作前取得额度，超限立即关闭。失败、超时和正常退出均归还对应额度。
-- 自接入起，Noise、OPEN/RESUME、认证到 READY 的候选握手共享 5 s 截止时间。`Authenticator` 接受派生 ctx，默认最多 2 s 且受握手剩余时间限制，数据库等后端调用须遵守取消。OPEN 保存返回的租户/玩家，RESUME 校验令牌并要求重新认证返回相同身份。
-- 每条链路对认证后的入站控制帧使用令牌桶，默认 256 帧/s、突发 512 帧，超限终止该链路。出站合并相同状态的 ACK，心跳与必需的流控通告使用控制额度。日志、错误和跟踪对 `token`、`credential` 脱敏，不记录原值、原始认证帧或带凭据的错误正文。
+- 自接入起，链路模式握手、OPEN/RESUME 到 READY 的候选握手共享 5 s 截止时间。开启认证时，`Authenticator` 接受派生 ctx，默认最多 2 s 且受握手剩余时间限制。OPEN 保存返回的租户/玩家，RESUME 再次校验身份。匿名和认证会话均需校验恢复令牌。
+- 每条链路对握手后的入站控制帧使用令牌桶，默认 256 帧/s、突发 512 帧，超限终止该链路。出站合并相同状态的 ACK，心跳与必需的流控通告使用控制额度。日志、错误和跟踪对 `token`、`credential` 脱敏，不记录原值、原始认证帧或带凭据的错误正文。
 - `registry` 以 `SessionID` 分片索引 `*entry`（所有者、状态、最后活跃、宽限定时器、协议引擎）。路由到同一进程的多个监听器共享该索引。
 - 协议引擎负责水位、缓冲和链路代次。每个会话的业务回调在独立 goroutine 中消费接收队列，通过 `Session` 发送。
 - 宽限期由共享时间轮管理；过期条目在注册表锁内摘除，再由引擎执行最终关闭和令牌撤销。
@@ -532,19 +540,20 @@ type Stats struct {
     RTT              time.Duration `json:"rtt"`
 }
 
-func New(opts ...Option) (*Client, error)
-func WithCallbacks(cb session.Callbacks) Option
+func New(endpoints []string, callbacks session.Callbacks, opts ...Option) (*Client, error)
+func WithServerPublicKey(key *ecdh.PublicKey) Option
+func WithPlaintext() Option
 func WithCompression(enabled bool) Option
 func (c *Client) Connect(ctx context.Context) (session.Session, error)
 func (c *Client) Close(ctx context.Context) error
 func (c *Client) Stats() Stats
 ```
 
-`New` 接受 `WithEndpoints(...)`、`WithServerPublicKey(key)`、`WithCredentials(fn)`、`WithReconnect(policy)`、`WithLimits(limits)`、`WithCompression(enabled)`、`WithTLSConfig(cfg)`、`WithCallbacks(cb)`、`WithStateHandler(fn)`、`WithLogger(l)`。
+`New` 要求至少一个接入端点和会话回调。省略密钥时使用明文。使用 `WithServerPublicKey(key)` 可固定服务端 X25519 公钥并开启 Noise。客户端按端点列表顺序首次拨号。服务端请求玩家凭据时调用 `WithCredentials(fn)` 提供的函数，省略该选项时由服务端校验空凭据。匿名服务端跳过此回调。其他配置包括 `WithDriver(...)`、`WithReconnect(policy)`、`WithLimits(limits)`、`WithCompression(enabled)`、`WithTLSConfig(cfg)`、`WithStateHandler(fn)`、`WithLogger(l)`。
 
 `Connect(ctx)` 包含首次拨号、轮换、退避以及直至 READY_OK 的握手，按第 7.3、9 节处理可重试错误。已经取得 OPEN_OK 而 READY_OK 丢失时，后续尝试使用已保存的 ID 和令牌走 RESUME。ctx 先到期则返回 `ctx.Err()` 并释放本次候选和未返回的本地会话。首次 Active 通知后，客户端为成功交给 `Connect` 的 Session 启动业务回调。调用方可直接使用返回的 Session，后台负责后续重拨。断线期间业务继续持有同一对象。
 
-`WithStateHandler` 接收每会话串行的状态事件。收到 `CLOSE(Shutdown)` 后，下一次 `Connect` 优先在其余可用端点发起新 OPEN。若原进程的整个端点组均已停服，业务可用 `WithEndpoints` 指定其他进程，创建新 Client 登录并同步旧会话的未确认消息。`Client.Close(ctx)` 取消尚未完成的登录。对于已交给应用的会话，它先按 `Session.Close(ctx)` 排空，再退出连接循环。
+`WithStateHandler` 接收每会话串行的状态事件。收到 `CLOSE(Shutdown)` 后，下一次 `Connect` 优先在其余可用端点发起新 OPEN。若原进程的整个端点组均已停服，业务可将其他进程的端点列表传给 `client.New`，创建新 Client 登录并同步旧会话的未确认消息。`Client.Close(ctx)` 取消尚未完成的登录。对于已交给应用的会话，它先按 `Session.Close(ctx)` 排空，再退出连接循环。
 
 客户端 `Stats` 的缓冲字节数和当前绑定 RTT 为瞬时值，其余为 Client 生命周期累计值。发起 RESUME 计尝试，收到有效 READY_OK 才计成功。
 
@@ -637,7 +646,7 @@ wenetbench run -endpoints tcp://127.0.0.1:7000,ws://127.0.0.1:7001/game \
 ## 14. 关键取舍
 
 - **线协议兼容性**。移除帧头的业务消息号后，双方使用 `we-net/2` Noise prologue。`we-net/1` 与 `we-net/2` 在握手阶段即互相拒绝，部署时需同时升级客户端和服务端。
-- **逐消息 DEFLATE** 允许独立重发。常见的未压缩 DATA 固定开销为 34 B（18 B 公共头和 16 B 标签），压缩 DATA 为 36 B 加压缩流，两者均另计适配器封装。
+- **逐消息 DEFLATE** 允许独立重发。启用 Noise 时，未压缩 DATA 固定开销为 34 B（18 B 公共头和 16 B 标签），压缩 DATA 为 36 B 加压缩流，两者均另计适配器封装。
 - **Noise** 在 TCP/WS/KCP 上使用同一服务身份。WSS 可额外用 TLS 保护 HTTP 层。
 - **内存恢复** 依赖原进程仍持有队列、身份和水位。宽限期或容量淘汰结束这项保证。
 - **单写者与批量 API** 保留每条消息独立的序号、ACK 提交点和压缩决策，`SendBatch` 一次提交多条业务载荷。

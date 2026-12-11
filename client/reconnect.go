@@ -63,6 +63,7 @@ func (c *Client) connectRound(ctx context.Context, l *login, published, delay bo
 			}
 		}
 		start := l.preferred
+		mismatches := 0
 		for offset := range len(c.endpoints) {
 			index := (start + offset) % len(c.endpoints)
 			attempt, stop := l.attemptContext(ctx)
@@ -89,6 +90,13 @@ func (c *Client) connectRound(ctx context.Context, l *login, published, delay bo
 			}
 			if reason := l.terminal(ctx); reason != nil {
 				err = reason
+			}
+			if errors.Is(err, session.EncryptionMismatch) {
+				mismatches++
+				if mismatches == len(c.endpoints) {
+					return err
+				}
+				continue
 			}
 			if errors.Is(err, session.Shutdown) && !published {
 				if l.id != nil {

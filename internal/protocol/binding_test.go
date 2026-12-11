@@ -25,6 +25,15 @@ func TestEncryptedBindings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	testBindings(t, key)
+}
+
+func TestPlaintextBindings(t *testing.T) {
+	testBindings(t, nil)
+}
+
+func testBindings(t *testing.T, key *ecdh.PrivateKey) {
+	t.Helper()
 	tlsFixture := httptest.NewTLSServer(nil)
 	defer tlsFixture.Close()
 	servers, err := drivers.NewRegistry(ws.NewTLS(ws.WithTLSConfig(&tls.Config{Certificates: tlsFixture.TLS.Certificates})))
@@ -66,6 +75,12 @@ func TestEncryptedBindings(t *testing.T) {
 			if err = cb.WriteControl(ctx, open); err != nil {
 				t.Fatal(err)
 			}
+			if key == nil {
+				frame, err := open.AppendFrame(nil)
+				if err != nil || string(first.hello) != "we-net/2/plain/client" || !bytes.Equal(first.candidate, frame) {
+					t.Fatal("plaintext link must send the version record followed by the raw OPEN frame")
+				}
+			}
 			offer, err := sb.ReadCandidate(ctx, wire.Open, wire.Resume)
 			if err != nil || !bytes.Equal(open.Credential, offer.Credential) {
 				t.Fatal("OPEN", err)
@@ -95,7 +110,7 @@ func TestEncryptedBindings(t *testing.T) {
 			cb.Close()
 			sb.Close()
 			cb, sb, second := connect(t, ctx, clients, ln, ep, key)
-			if bytes.Equal(first, second) {
+			if key != nil && bytes.Equal(first.hello, second.hello) {
 				t.Fatal("fresh link reused the Noise initiator handshake")
 			}
 			exchange(t, ctx, cb, sb, wire.Control{Kind: wire.Resume, SID: reply.SID, Token: reply.Token, Ack: 3, TxAck: 3, TxTried: 3})
@@ -114,7 +129,7 @@ func TestEncryptedBindings(t *testing.T) {
 			if f, err := cb.ReadCandidate(ctx, wire.ReadyOK); !errors.Is(err, wire.ErrInvalidFrame) || f.Ack != 0 {
 				t.Fatal("active frame in handshake", err)
 			}
-			// The authenticated close carries the terminal reason even on KCP, which has no FIN.
+			// CLOSE carries the terminal reason even on KCP, which has no FIN.
 			if err := sb.WriteControl(ctx, wire.Control{Kind: wire.Close, Reason: session.ProtocolError, Ack: 6}); err != nil {
 				t.Fatal(err)
 			}
@@ -126,7 +141,7 @@ func TestEncryptedBindings(t *testing.T) {
 	}
 }
 
-func connect(t *testing.T, ctx context.Context, clients *transport.Registry, ln transport.Listener, ep string, key *ecdh.PrivateKey) (*protocol.Binding, *protocol.Binding, []byte) {
+func connect(t *testing.T, ctx context.Context, clients *transport.Registry, ln transport.Listener, ep string, key *ecdh.PrivateKey) (*protocol.Binding, *protocol.Binding, *handshakeRecorder) {
 	t.Helper()
 	type accepted struct {
 		b   *protocol.Binding
@@ -139,7 +154,7 @@ func connect(t *testing.T, ctx context.Context, clients *transport.Registry, ln 
 			server <- accepted{err: err}
 			return
 		}
-		b, err := protocol.ServerBinding(ctx, l, key)
+		b, err := protocol.ServerBinding(ctx, l, key, true)
 		server <- accepted{b, err}
 	}()
 	cd, err := clients.Lookup(ep)
@@ -151,7 +166,11 @@ func connect(t *testing.T, ctx context.Context, clients *transport.Registry, ln 
 		t.Fatal(err)
 	}
 	observed := &handshakeRecorder{Link: l}
-	cb, err := protocol.ClientBinding(ctx, observed, key.PublicKey())
+	var pinned *ecdh.PublicKey
+	if key != nil {
+		pinned = key.PublicKey()
+	}
+	cb, err := protocol.ClientBinding(ctx, observed, pinned)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +181,7 @@ func connect(t *testing.T, ctx context.Context, clients *transport.Registry, ln 
 	}
 	sb := s.b
 	t.Cleanup(func() { sb.Close() })
-	return cb, sb, observed.first
+	return cb, sb, observed
 }
 
 func exchange(t *testing.T, ctx context.Context, from, to *protocol.Binding, f wire.Control) {
@@ -209,15 +228,17 @@ func transfer(t *testing.T, ctx context.Context, cb, sb *protocol.Binding, clien
 	}
 }
 
-// Capture the initiator's public handshake record at the actual transport boundary.
+// Capture just the first two client records at the transport boundary.
 type handshakeRecorder struct {
 	transport.Link
-	first []byte
+	hello, candidate []byte
 }
 
 func (r *handshakeRecorder) WriteRecord(ctx context.Context, p []byte) error {
-	if r.first == nil {
-		r.first = bytes.Clone(p)
+	if r.hello == nil {
+		r.hello = bytes.Clone(p)
+	} else if r.candidate == nil {
+		r.candidate = bytes.Clone(p)
 	}
 	return r.Link.WriteRecord(ctx, p)
 }

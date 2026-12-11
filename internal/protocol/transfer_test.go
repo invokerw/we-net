@@ -56,7 +56,7 @@ func tcpBindings(t testing.TB, ctx context.Context, key *ecdh.PrivateKey, captur
 			accepted <- result{err: err}
 			return
 		}
-		b, err := ServerBinding(ctx, link, key)
+		b, err := ServerBinding(ctx, link, key, true)
 		accepted <- result{b, err}
 	}()
 	link, err := d.Dial(ctx, "tcp://"+ln.Addr().String())

@@ -43,22 +43,28 @@ func authenticate(_ context.Context, token []byte) (server.Principal, error) {
 	return server.Principal{TenantID: "example", PlayerID: "one"}, nil
 }
 
-func run(endpoint, text string) error {
+type features struct{ auth, compress, encrypt bool }
+
+func run(endpoint, text string, enable features) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	key, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return err
-	}
 	handler := echoHandler{ready: make(chan struct{})}
-	srv, err := server.New(
-		server.WithListen(endpoint),
-		server.WithServerKey(key),
-		server.WithAuthenticator(authenticate),
-		server.WithHandler(handler),
-		server.WithCallbacks(echoCallbacks),
-	)
+	serverOpts := []server.Option{server.WithHandler(handler), server.WithCompression(enable.compress)}
+	var clientOpts []client.Option
+	if enable.auth {
+		serverOpts = append(serverOpts, server.WithAuthenticator(authenticate))
+		clientOpts = append(clientOpts, client.WithCredentials(func(context.Context) ([]byte, error) { return []byte(credential), nil }))
+	}
+	if enable.encrypt {
+		key, err := ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			return err
+		}
+		serverOpts = append(serverOpts, server.WithServerKey(key))
+		clientOpts = append(clientOpts, client.WithServerPublicKey(key.PublicKey()))
+	}
+	srv, err := server.New([]string{endpoint}, echoCallbacks, serverOpts...)
 	if err != nil {
 		return err
 	}
@@ -71,12 +77,12 @@ func run(endpoint, text string) error {
 	case <-handler.ready:
 	}
 
-	clientErr := runClient(ctx, endpoint, key.PublicKey(), text)
+	clientErr := runClient(ctx, endpoint, text, clientOpts...)
 	shutdownErr := srv.Shutdown(ctx)
 	return errors.Join(clientErr, shutdownErr, <-serveDone)
 }
 
-func runClient(ctx context.Context, endpoint string, key *ecdh.PublicKey, text string) error {
+func runClient(ctx context.Context, endpoint, text string, opts ...client.Option) error {
 	request := []byte(text)
 	result := make(chan error, 1)
 	echoErr := errors.New("session closed before echo")
@@ -101,12 +107,7 @@ func runClient(ctx context.Context, endpoint string, key *ecdh.PublicKey, text s
 			result <- cause
 		},
 	}
-	c, err := client.New(
-		client.WithEndpoints(endpoint),
-		client.WithCallbacks(callbacks),
-		client.WithServerPublicKey(key),
-		client.WithCredentials(func(context.Context) ([]byte, error) { return []byte(credential), nil }),
-	)
+	c, err := client.New([]string{endpoint}, callbacks, opts...)
 	if err != nil {
 		return err
 	}
@@ -126,8 +127,17 @@ func runClient(ctx context.Context, endpoint string, key *ecdh.PublicKey, text s
 func Main() {
 	endpoint := flag.String("endpoint", "tcp://127.0.0.1:7111", "server and client endpoint")
 	text := flag.String("message", "hello, we-net", "message to echo")
+	var enable features
+	flag.BoolVar(&enable.auth, "auth", false, "verify player credentials")
+	flag.BoolVar(&enable.compress, "compress", false, "enable negotiated DEFLATE compression")
+	flag.BoolVar(&enable.encrypt, "encrypt", false, "enable Noise encryption on both endpoints")
+	plaintext := flag.Bool("plaintext", false, "explicitly select the default plaintext mode")
 	flag.Parse()
-	if err := run(*endpoint, *text); err != nil {
+	if *plaintext && enable.encrypt {
+		fmt.Fprintln(os.Stderr, "-plaintext conflicts with -encrypt")
+		os.Exit(2)
+	}
+	if err := run(*endpoint, *text, enable); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

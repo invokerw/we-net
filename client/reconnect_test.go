@@ -66,6 +66,56 @@ func (d scriptDriver) Dial(ctx context.Context, ep string) (transport.Link, erro
 	return d.dial(ctx, ep)
 }
 
+func TestSecurityModeMismatchBeforeCredentials(t *testing.T) {
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		pinned *ecdh.PublicKey
+		server *ecdh.PrivateKey
+	}{
+		{"missing public key", nil, key},
+		{"plaintext server", key.PublicKey(), nil},
+		{"wrong public key", wrong.PublicKey(), key},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			local, remote := pair()
+			defer local.Close()
+			driver := scriptDriver{tcp.New(), func(context.Context, string) (transport.Link, error) { return local, nil }}
+			opts := []Option{WithDriver(driver), WithCredentials(func(context.Context) ([]byte, error) {
+				t.Error("requested credentials after a mode mismatch")
+				return nil, nil
+			})}
+			if tc.pinned != nil {
+				opts = append(opts, WithServerPublicKey(tc.pinned))
+			}
+			c, err := New([]string{"tcp://test:1"}, session.Callbacks{}, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close(ctx)
+			done := make(chan error, 1)
+			go func() {
+				_, err := protocol.ServerBinding(ctx, remote, tc.server, true)
+				remote.Close()
+				done <- err
+			}()
+			_, clientErr := c.Connect(ctx)
+			if serverErr := <-done; !errors.Is(clientErr, session.EncryptionMismatch) || serverErr == nil || c.Stats().DialAttempts != 1 {
+				t.Fatalf("mode mismatch: client %v, server %v, context %v", clientErr, serverErr, ctx.Err())
+			}
+		})
+	}
+}
+
 func TestRetryTiming(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		key, err := ecdh.X25519().GenerateKey(rand.Reader)
@@ -74,7 +124,7 @@ func TestRetryTiming(t *testing.T) {
 		}
 		endpoints := []string{"tcp://first:1", "tcp://second:2"}
 		states := make(chan session.State, 32)
-		c, err := New(WithEndpoints(endpoints...), WithServerPublicKey(key.PublicKey()), WithStateHandler(func(_ session.Session, _, to session.State, _ error) { states <- to }))
+		c, err := New(endpoints, session.Callbacks{}, WithServerPublicKey(key.PublicKey()), WithStateHandler(func(_ session.Session, _, to session.State, _ error) { states <- to }))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -94,7 +144,7 @@ func TestRetryTiming(t *testing.T) {
 			trace <- attempt{ep, time.Now(), local}
 			go func() {
 				defer remote.Close()
-				b, err := protocol.ServerBinding(ctx, remote, key)
+				b, err := protocol.ServerBinding(ctx, remote, key, true)
 				if err != nil {
 					return
 				}
@@ -188,7 +238,7 @@ func TestRetryTiming(t *testing.T) {
 func TestCanceledConnectStopsSingleDialWorker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		key, _ := ecdh.X25519().GenerateKey(rand.Reader)
-		c, _ := New(WithEndpoints("tcp://first:1"), WithServerPublicKey(key.PublicKey()))
+		c, _ := New([]string{"tcp://first:1"}, session.Callbacks{}, WithServerPublicKey(key.PublicKey()))
 		defer c.Close(t.Context())
 		c.registry, _ = drivers.NewRegistry(scriptDriver{tcp.New(), func(ctx context.Context, ep string) (transport.Link, error) { <-ctx.Done(); return nil, ctx.Err() }})
 		ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)

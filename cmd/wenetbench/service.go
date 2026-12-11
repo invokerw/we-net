@@ -217,8 +217,9 @@ func serve(ctx context.Context, c serveConfig, ready func([]string), output io.W
 			seen[d.Scheme()] = true
 		}
 	}
-	opts = append(opts, server.WithListen(c.listen...), server.WithServerKey(key), server.WithHandler(h), server.WithCallbacks(h.callbacks), server.WithAuthenticator(benchAuth), server.WithLimits(c.limits))
-	h.srv, err = server.New(opts...)
+	opts = append(opts, server.WithServerKey(key), server.WithAuthenticator(benchAuth),
+		server.WithCompression(true), server.WithHandler(h), server.WithLimits(c.limits))
+	h.srv, err = server.New(c.listen, h.callbacks, opts...)
 	if err != nil {
 		return err
 	}

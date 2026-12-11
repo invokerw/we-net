@@ -66,11 +66,7 @@ func (s *Server) register(e *entry) {
 		if tr.To == session.StateActive && !started {
 			started = true
 			s.callbacks.Go(func() {
-				var cb session.Callbacks
-				if s.newCallbacks != nil {
-					cb = s.newCallbacks(e.principal)
-				}
-				e.engine.RunCallbacks(cb)
+				e.engine.RunCallbacks(s.newCallbacks(e.principal))
 			})
 		}
 		if tr.To == session.StateClosed {

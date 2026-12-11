@@ -1,11 +1,12 @@
-// Package secure authenticates a fresh physical link using Noise NK and binds
-// the two directional cipher states to that link for their entire lifetime.
+// Package secure performs plaintext and Noise NK link handshakes and binds
+// Noise's two directional cipher states to the link for their entire lifetime.
 package secure
 
 import (
 	"context"
 	"crypto/ecdh"
 	"errors"
+	"fmt"
 	"net"
 	"sync/atomic"
 
@@ -18,7 +19,7 @@ const prologue = "we-net/2"
 const tagSize = 16
 const maxRecordSize = 1<<16 - 1
 
-// RecordLink is the ordered record I/O required by the cipher states.
+// RecordLink carries ordered records, one complete record per read or write.
 // ReadRecord transfers ownership of the record to the reader.
 type RecordLink interface {
 	ReadRecord(context.Context) ([]byte, error)
@@ -34,9 +35,10 @@ var (
 )
 
 type Conn struct {
-	link   RecordLink
-	tx, rx *noise.CipherState
-	closed atomic.Bool
+	link                RecordLink
+	tx, rx              *noise.CipherState
+	closed              atomic.Bool
+	RequestsCredentials bool
 }
 
 // Client takes ownership of link and authenticates the peer's pinned X25519 key.
@@ -45,18 +47,18 @@ func Client(ctx context.Context, link RecordLink, pinned *ecdh.PublicKey) (*Conn
 		link.Close()
 		return nil, ErrHandshake
 	}
-	return handshake(ctx, link, noise.Config{Initiator: true, PeerStatic: pinned.Bytes()})
+	return handshake(ctx, link, noise.Config{Initiator: true, PeerStatic: pinned.Bytes()}, false)
 }
 
-func Server(ctx context.Context, link RecordLink, key *ecdh.PrivateKey) (*Conn, error) {
+func Server(ctx context.Context, link RecordLink, key *ecdh.PrivateKey, requestCredentials bool) (*Conn, error) {
 	if key == nil || key.Curve() != ecdh.X25519() {
 		link.Close()
 		return nil, ErrHandshake
 	}
-	return handshake(ctx, link, noise.Config{StaticKeypair: noise.DHKey{Private: key.Bytes(), Public: key.PublicKey().Bytes()}})
+	return handshake(ctx, link, noise.Config{StaticKeypair: noise.DHKey{Private: key.Bytes(), Public: key.PublicKey().Bytes()}}, requestCredentials)
 }
 
-func handshake(ctx context.Context, link RecordLink, cfg noise.Config) (_ *Conn, err error) {
+func handshake(ctx context.Context, link RecordLink, cfg noise.Config, requestCredentials bool) (_ *Conn, err error) {
 	defer func() {
 		if err != nil {
 			link.Close()
@@ -69,42 +71,77 @@ func handshake(ctx context.Context, link RecordLink, cfg noise.Config) (_ *Conn,
 	if err != nil {
 		return nil, ErrHandshake
 	}
-	var c2s, s2c *noise.CipherState
-	for step := 0; step < 2; step++ {
-		if cfg.Initiator == (step == 0) {
-			var msg []byte
-			msg, c2s, s2c, err = hs.WriteMessage(nil, nil)
-			if err != nil {
-				return nil, ErrHandshake
-			}
-			if err = link.WriteRecord(ctx, msg); err != nil {
-				return nil, err
-			}
-		} else {
-			msg, err := link.ReadRecord(ctx)
-			if err != nil {
-				return nil, err
-			}
-			if len(msg) != 32+tagSize {
-				return nil, ErrHandshake
-			}
-			var payload []byte
-			payload, c2s, s2c, err = hs.ReadMessage(nil, msg)
-			if err != nil || len(payload) != 0 {
-				return nil, ErrHandshake
-			}
-		}
-	}
 	if cfg.Initiator {
-		return &Conn{link: link, tx: c2s, rx: s2c}, nil
+		return initiateNoise(ctx, link, hs)
 	}
-	return &Conn{link: link, tx: s2c, rx: c2s}, nil
+	return respondNoise(ctx, link, hs, requestCredentials)
+}
+
+func initiateNoise(ctx context.Context, link RecordLink, hs *noise.HandshakeState) (*Conn, error) {
+	hello, _, _, err := hs.WriteMessage(nil, nil)
+	if err != nil {
+		return nil, ErrHandshake
+	}
+	if err := link.WriteRecord(ctx, hello); err != nil {
+		return nil, err
+	}
+	reply, err := link.ReadRecord(ctx)
+	if err != nil {
+		return nil, err
+	}
+	switch string(reply) {
+	case plaintextOnly:
+		return nil, fmt.Errorf("%w: server uses plaintext", session.EncryptionMismatch)
+	case noiseRequired:
+		return nil, fmt.Errorf("%w: Noise handshake rejected with the configured public key", session.EncryptionMismatch)
+	}
+	if len(reply) != noiseHelloSize && len(reply) != noiseHelloSize+1 {
+		return nil, ErrHandshake
+	}
+	payload, tx, rx, err := hs.ReadMessage(nil, reply)
+	if err != nil {
+		return nil, ErrHandshake
+	}
+	if len(payload) == 1 && payload[0] != 0 {
+		return nil, session.ProtocolError
+	}
+	return &Conn{link: link, tx: tx, rx: rx, RequestsCredentials: len(payload) == 0}, nil
+}
+
+func respondNoise(ctx context.Context, link RecordLink, hs *noise.HandshakeState, requestCredentials bool) (*Conn, error) {
+	hello, err := link.ReadRecord(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if string(hello) == plaintextClientHello {
+		RejectRecord(ctx, link, []byte(noiseRequired))
+		return nil, session.EncryptionMismatch
+	}
+	if len(hello) != noiseHelloSize {
+		return nil, ErrHandshake
+	}
+	if _, _, _, err := hs.ReadMessage(nil, hello); err != nil {
+		RejectRecord(ctx, link, []byte(noiseRequired))
+		return nil, ErrHandshake
+	}
+	var payload []byte
+	if !requestCredentials {
+		payload = []byte{0}
+	}
+	reply, rx, tx, err := hs.WriteMessage(nil, payload)
+	if err != nil {
+		return nil, ErrHandshake
+	}
+	if err := link.WriteRecord(ctx, reply); err != nil {
+		return nil, err
+	}
+	return &Conn{link: link, tx: tx, rx: rx}, nil
 }
 
 func (c *Conn) Close() error { c.closed.Store(true); return c.link.Close() }
 
-// WriteFrame consumes one nonce. Any subsequent uncertainty terminates the binding.
-func (c *Conn) WriteFrame(ctx context.Context, frame []byte) error {
+// WriteRecord encrypts a frame and consumes one nonce. Any subsequent uncertainty terminates the binding.
+func (c *Conn) WriteRecord(ctx context.Context, frame []byte) error {
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
@@ -129,7 +166,7 @@ func (c *Conn) WriteFrame(ctx context.Context, frame []byte) error {
 	return err
 }
 
-func (c *Conn) ReadFrame(ctx context.Context) ([]byte, error) {
+func (c *Conn) ReadRecord(ctx context.Context) ([]byte, error) {
 	if c.closed.Load() {
 		return nil, net.ErrClosed
 	}

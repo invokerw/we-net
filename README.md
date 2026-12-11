@@ -6,19 +6,34 @@ we-net 是面向多人游戏的 Go 长连接网络库，提供客户端和服务
 
 ## 快速体验
 
-使用 Go 1.27.4 或更高版本，在仓库根目录运行回显示例。它在同一进程中启动服务端和客户端，默认通过 `tcp://127.0.0.1:7111` 连接。客户端完成认证后发送一条消息，逐字节校验回包，打印回显后退出。[示例源码](cmd/echo/demo/echo.go)
+使用 Go 1.27.4 或更高版本，在仓库根目录运行回显示例。它在同一进程中启动服务端和客户端，默认通过 `tcp://127.0.0.1:7111` 连接。客户端发送一条消息，逐字节校验回包，打印回显后退出。[示例源码](cmd/echo/demo/echo.go)
 
 ```sh
 go run ./cmd/echo
 ```
 
-默认输出为 `hello, we-net`。可用 `-message` 指定消息内容，用 `-endpoint` 指定两端使用的地址。
+默认匿名连接，明文传输，关闭压缩，输出 `hello, we-net`。`-auth`、`-compress`、`-encrypt` 可以单独使用，也可以组合，例如 `go run ./cmd/echo -auth -compress -encrypt`。可用 `-message` 指定消息内容，用 `-endpoint` 指定两端使用的地址。
 
 ## 接入游戏
 
-Go 模块路径为 `github.com/invokerw/we-net`。服务端用 `server.New` 配置监听地址、X25519 私钥和玩家凭据校验函数，用 `server.WithCallbacks(func(server.Principal) session.Callbacks)` 为每个通过认证的会话创建回调。客户端用 `client.New` 配置接入地址、服务端公钥和玩家凭据，用 `client.WithCallbacks` 注册 `session.Callbacks`，再调用 `Connect(ctx)` 取得会话。每次建立新链路时，客户端通过 Noise NK 握手验证服务端身份，后续消息加密传输。[服务端配置](server/options.go) · [客户端配置](client/options.go)
+Go 模块路径为 `github.com/invokerw/we-net`。两端的地址参数都是 `[]string`，至少传入一个端点。
 
-服务端回显只需实现 `OnMessage`。把 `echoCallbacks` 传给 `server.WithCallbacks` 即可。
+```go
+srv, err := server.New(listen, echoCallbacks)
+c, err := client.New(endpoints, callbacks)
+```
+
+调用 `srv.Serve(ctx)` 接受连接，调用 `c.Connect(ctx)` 取得会话。三项服务端选项可以独立启用。[服务端选项](server/options.go) · [客户端选项](client/options.go)
+
+| 功能 | 服务端启用方式 | 客户端行为 |
+| --- | --- | --- |
+| 玩家认证 | `server.WithAuthenticator(authenticate)` | 配置 `client.WithCredentials(fn)` 后，首次连接和恢复时按服务端请求取凭据。省略时由校验函数决定是否接受空凭据。拒绝时返回 `session.AuthDenied`。匿名连接跳过客户端凭据回调，服务端回调工厂收到 `server.Principal{}`。 |
+| DATA 压缩 | `server.WithCompression(true)` | 自动协商 DEFLATE。`client.WithCompression(false)` 可要求双向都使用未压缩 DATA。 |
+| Noise 加密 | `server.WithServerKey(privateKey)` | 配置匹配的 `client.WithServerPublicKey(publicKey)`。模式或公钥不匹配时尝试备用端点，本轮全部不匹配时报告 `session.EncryptionMismatch`。 |
+
+可以用 `errors.Is` 判断上述错误。明文模式下，TCP、WS 和 KCP 直接传输恢复令牌、业务消息及启用认证时的凭据。WSS 仍由 TLS 保护。匿名会话恢复时也要校验令牌。
+
+服务端回显只需实现 `OnMessage`。
 
 ```go
 func echoCallbacks(_ server.Principal) session.Callbacks {
@@ -34,7 +49,7 @@ func echoCallbacks(_ server.Principal) session.Callbacks {
 - `OnOpen` 在每个逻辑会话开始时调用一次。`OnMessage` 按发送顺序收到完整、已解压的 `[]byte`，业务可以保留或修改它。链路恢复后继续交付，最终关闭时调用一次 `OnClose`。
 - `Send(ctx, payload)` 成功表示本地已入队。发送最后一条消息后可以直接调用 `Close(ctx)`，它等待对端确认已入队。若等待超时，返回 `ctx.Err()` 并结束会话。技能是否命中等业务结果由游戏另发消息返回。
 - 客户端和服务端的 `WithLimits` 均可设置 `ReplayMessages`。默认配置每方向保留最近 16 个已编号的发送包，含已确认的包。编号超过容量会淘汰最老的包。收到跳号 DATA 时立即关闭物理链路，保留会话进度。恢复检查发现历史不足时，双方都不补发，客户端以 `CursorMismatch` 结束旧会话。
-- 收发队列都有容量上限。发送缓冲已满时，`Send` 等待空间或上下文取消，`TrySend` 可立即返回 `ErrWouldBlock`。两端默认协商 DEFLATE，任一端配置 `WithCompression(false)` 即可为整个会话关闭压缩。`session.Diagnostics` 提供单个会话的只读统计。[会话接口](session/session.go) · [诊断字段](session/stats.go)
+- 收发队列都有容量上限。发送缓冲已满时，`Send` 等待空间或上下文取消，`TrySend` 可立即返回 `ErrWouldBlock`。`session.Diagnostics` 提供单个会话的只读统计。[会话接口](session/session.go) · [诊断字段](session/stats.go)
 
 当前线协议为 `we-net/2`。从 `we-net/1` 升级时，客户端和服务端需要配套发布，并重新建立会话。[旧接口迁移对照](docs/design.md#从-v1-迁移)
 

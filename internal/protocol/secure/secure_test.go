@@ -90,7 +90,7 @@ func vectorSide(t *testing.T, v vector, initiator bool) (*Conn, *script) {
 		cfg.Random = bytes.NewReader(unhex(t, v.ServerE))
 	}
 	s := &script{reads: [][]byte{unhex(t, incoming)}}
-	c, err := handshake(t.Context(), s, cfg)
+	c, err := handshake(t.Context(), s, cfg, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,11 +112,11 @@ func TestNoiseInterop(t *testing.T) {
 			out, in = in, out
 		}
 		for n := range 2 {
-			if err := c.WriteFrame(t.Context(), unhex(t, v.Plaintext)); err != nil || !bytes.Equal(s.writes[n+1], unhex(t, out[n])) {
+			if err := c.WriteRecord(t.Context(), unhex(t, v.Plaintext)); err != nil || !bytes.Equal(s.writes[n+1], unhex(t, out[n])) {
 				t.Fatalf("write nonce %d: %v", n, err)
 			}
 			s.reads = append(s.reads, unhex(t, in[n]))
-			b, err := c.ReadFrame(t.Context())
+			b, err := c.ReadRecord(t.Context())
 			if err != nil || !bytes.Equal(b, unhex(t, v.Plaintext)) {
 				t.Fatalf("read nonce %d: %v", n, err)
 			}
@@ -135,18 +135,18 @@ func TestTerminalRecordFailures(t *testing.T) {
 			case "write failure":
 				s.writeErr = context.Canceled
 				want = context.Canceled
-				err = c.WriteFrame(t.Context(), []byte{1})
+				err = c.WriteRecord(t.Context(), []byte{1})
 				if c.tx.Nonce() != 1 {
 					t.Fatal("missing consumed nonce")
 				}
 			case "counter limit":
 				c.tx.SetNonce(noise.MaxNonce - 1)
 				want = ErrRekey
-				err = c.WriteFrame(t.Context(), []byte{1})
+				err = c.WriteRecord(t.Context(), []byte{1})
 			case "read counter limit":
 				c.rx.SetNonce(noise.MaxNonce - 1)
 				want = ErrRekey
-				_, err = c.ReadFrame(t.Context())
+				_, err = c.ReadRecord(t.Context())
 			default:
 				b := unhex(t, v.ServerRecords[0])
 				switch name {
@@ -158,13 +158,13 @@ func TestTerminalRecordFailures(t *testing.T) {
 					b = b[:1]
 				case "replayed":
 					s.reads = append(s.reads, b)
-					if _, err := c.ReadFrame(t.Context()); err != nil {
+					if _, err := c.ReadRecord(t.Context()); err != nil {
 						t.Fatal(err)
 					}
 				}
 				s.reads = append(s.reads, b)
 				var p []byte
-				p, err = c.ReadFrame(t.Context())
+				p, err = c.ReadRecord(t.Context())
 				if p != nil {
 					t.Fatal("unauthenticated plaintext returned")
 				}
@@ -172,7 +172,7 @@ func TestTerminalRecordFailures(t *testing.T) {
 			if !errors.Is(err, want) || !s.closed {
 				t.Fatalf("terminal error = %v, closed=%t", err, s.closed)
 			}
-			if err := c.WriteFrame(t.Context(), []byte{1}); !errors.Is(err, net.ErrClosed) {
+			if err := c.WriteRecord(t.Context(), []byte{1}); !errors.Is(err, net.ErrClosed) {
 				t.Fatal("binding survived failure")
 			}
 		})
@@ -187,7 +187,7 @@ func TestHandshakeRejectsInvalidInput(t *testing.T) {
 	}
 	for _, hello := range [][]byte{nil, append(unhex(t, v.ClientHello), 0), make([]byte, 48)} {
 		s := &script{reads: [][]byte{hello}}
-		if c, err := Server(t.Context(), s, key); c != nil || !errors.Is(err, ErrHandshake) || !s.closed {
+		if c, err := Server(t.Context(), s, key, true); c != nil || !errors.Is(err, ErrHandshake) || !s.closed {
 			t.Fatalf("invalid handshake: %v", err)
 		}
 	}
@@ -196,17 +196,17 @@ func TestHandshakeRejectsInvalidInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &script{reads: [][]byte{unhex(t, v.ClientHello)}}
-	if _, err := Server(t.Context(), s, wrong); !errors.Is(err, ErrHandshake) {
+	if _, err := Server(t.Context(), s, wrong, true); !errors.Is(err, ErrHandshake) {
 		t.Fatalf("wrong identity: %v", err)
 	}
 	legacy := fixture(t, "v1")
 	s = &script{reads: [][]byte{unhex(t, legacy.ClientHello)}}
-	if _, err := Server(t.Context(), s, key); !errors.Is(err, ErrHandshake) || !s.closed {
+	if _, err := Server(t.Context(), s, key, true); !errors.Is(err, ErrHandshake) || !s.closed {
 		t.Fatalf("accepted v1 client handshake: %v", err)
 	}
 	cfg := noise.Config{Initiator: true, PeerStatic: key.PublicKey().Bytes(), Random: bytes.NewReader(unhex(t, legacy.ClientE))}
 	s = &script{reads: [][]byte{unhex(t, legacy.ServerHello)}}
-	if _, err := handshake(t.Context(), s, cfg); !errors.Is(err, ErrHandshake) || !s.closed {
+	if _, err := handshake(t.Context(), s, cfg, true); !errors.Is(err, ErrHandshake) || !s.closed {
 		t.Fatalf("accepted v1 server handshake: %v", err)
 	}
 }

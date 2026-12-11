@@ -5,26 +5,32 @@ import (
 	"crypto/tls"
 	"errors"
 	"log/slog"
-	"slices"
 
-	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 )
 
-func WithEndpoints(endpoints ...string) Option {
-	return func(c *Client) error { c.endpoints = slices.Clone(endpoints); return nil }
-}
-
-func WithServerPublicKey(k *ecdh.PublicKey) Option {
+// WithServerPublicKey enables Noise and pins the server's X25519 public key.
+func WithServerPublicKey(key *ecdh.PublicKey) Option {
 	return func(c *Client) error {
-		if k == nil || k.Curve() != ecdh.X25519() {
+		if key == nil || key.Curve() != ecdh.X25519() {
 			return errors.New("client: expected X25519 public key")
 		}
-		c.key = k
+		c.key = key
 		return nil
 	}
 }
 
+// WithPlaintext explicitly selects the default mode and conflicts with WithServerPublicKey.
+// WSS still uses TLS.
+func WithPlaintext() Option {
+	return func(c *Client) error {
+		c.explicitPlaintext = true
+		return nil
+	}
+}
+
+// WithCredentials supplies player credentials when the server requests them
+// during login or recovery. Without a provider the server receives an empty credential.
 func WithCredentials(fn Credentials) Option {
 	return func(c *Client) error {
 		if fn == nil {
@@ -70,14 +76,6 @@ func WithTLSConfig(cfg *tls.Config) Option {
 			return errors.New("client: nil TLS config")
 		}
 		c.tls = cfg.Clone()
-		return nil
-	}
-}
-
-// WithCallbacks sets the application callbacks for each logical session.
-func WithCallbacks(cb session.Callbacks) Option {
-	return func(c *Client) error {
-		c.callbacks = cb
 		return nil
 	}
 }

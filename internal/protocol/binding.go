@@ -1,9 +1,11 @@
-// Package protocol exchanges authenticated we-net frames on one physical link.
+// Package protocol exchanges we-net frames on ordered physical links.
 package protocol
 
 import (
 	"context"
 	"crypto/ecdh"
+	"errors"
+	"fmt"
 
 	"github.com/invokerw/we-net/internal/protocol/secure"
 	"github.com/invokerw/we-net/internal/protocol/wire"
@@ -11,23 +13,44 @@ import (
 	"github.com/invokerw/we-net/transport"
 )
 
-// Binding owns a freshly authenticated link. It allows one reader and one writer.
-type Binding struct{ channel *secure.Conn }
-
-func ClientBinding(ctx context.Context, link transport.Link, key *ecdh.PublicKey) (*Binding, error) {
-	c, err := secure.Client(ctx, link, key)
-	if err != nil {
-		return nil, err
-	}
-	return &Binding{c}, nil
+// Binding owns a link after its Noise or plaintext handshake. It allows one reader and one writer.
+type Binding struct {
+	channel             secure.RecordLink
+	RequestsCredentials bool // from the server hello, used by the client before OPEN or RESUME
 }
 
-func ServerBinding(ctx context.Context, link transport.Link, key *ecdh.PrivateKey) (*Binding, error) {
-	c, err := secure.Server(ctx, link, key)
+func ClientBinding(ctx context.Context, link transport.Link, key *ecdh.PublicKey) (*Binding, error) {
+	if key == nil {
+		auth, err := secure.PlaintextClient(ctx, link)
+		if err != nil {
+			link.Close()
+			return nil, err
+		}
+		return &Binding{channel: link, RequestsCredentials: auth}, nil
+	}
+	c, err := secure.Client(ctx, link, key)
+	if errors.Is(err, secure.ErrHandshake) {
+		return nil, fmt.Errorf("%w: could not verify the Noise handshake with the pinned server key", session.EncryptionMismatch)
+	}
 	if err != nil {
 		return nil, err
 	}
-	return &Binding{c}, nil
+	return &Binding{channel: c, RequestsCredentials: c.RequestsCredentials}, nil
+}
+
+func ServerBinding(ctx context.Context, link transport.Link, key *ecdh.PrivateKey, requestCredentials bool) (*Binding, error) {
+	if key == nil {
+		if err := secure.PlaintextServer(ctx, link, requestCredentials); err != nil {
+			link.Close()
+			return nil, err
+		}
+		return &Binding{channel: link}, nil
+	}
+	c, err := secure.Server(ctx, link, key, requestCredentials)
+	if err != nil {
+		return nil, err
+	}
+	return &Binding{channel: c}, nil
 }
 
 func (b *Binding) Close() error { return b.channel.Close() }
@@ -36,18 +59,15 @@ func (b *Binding) WriteControl(ctx context.Context, f wire.Control) error {
 	if err != nil {
 		return err
 	}
-	return b.channel.WriteFrame(ctx, p)
+	return b.channel.WriteRecord(ctx, p)
 }
 
-// Reject finishes the candidate exchange. Queued transports need time to put
-// the terminal record on the wire. Stream peers normally close immediately.
+// Reject finishes the candidate exchange.
 func (b *Binding) Reject(ctx context.Context, reason session.Reason) {
-	if err := b.WriteControl(ctx, wire.Control{Kind: wire.Reject, Reason: reason}); err != nil {
-		return
+	record, err := (wire.Control{Kind: wire.Reject, Reason: reason}).AppendFrame(nil)
+	if err == nil {
+		secure.RejectRecord(ctx, b.channel, record)
 	}
-	drain, cancel := context.WithTimeout(ctx, closeGrace)
-	defer cancel()
-	_, _ = b.channel.ReadFrame(drain)
 }
 
 func (b *Binding) WriteData(ctx context.Context, body wire.DataBody, seq, ack uint64) error {
@@ -55,13 +75,13 @@ func (b *Binding) WriteData(ctx context.Context, body wire.DataBody, seq, ack ui
 	if err != nil {
 		return err
 	}
-	return b.channel.WriteFrame(ctx, p)
+	return b.channel.WriteRecord(ctx, p)
 }
 
 // ReadCandidate accepts only the listed handshake kinds. The client can include REJECT.
 // The first server read can allow both OPEN and RESUME. No watermarks are published on error.
 func (b *Binding) ReadCandidate(ctx context.Context, expected ...wire.Kind) (wire.Control, error) {
-	p, err := b.channel.ReadFrame(ctx)
+	p, err := b.channel.ReadRecord(ctx)
 	if err != nil {
 		return wire.Control{}, err
 	}
@@ -86,7 +106,7 @@ type ActiveFrame struct {
 }
 
 func (b *Binding) ReadActive(ctx context.Context, c *wire.DataCodec) (ActiveFrame, error) {
-	p, err := b.channel.ReadFrame(ctx)
+	p, err := b.channel.ReadRecord(ctx)
 	if err != nil {
 		return ActiveFrame{}, err
 	}

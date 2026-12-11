@@ -70,11 +70,11 @@ func (r *frameRelay) bridge(parent context.Context, index int, local transport.L
 	r.mu.Lock()
 	r.cuts[index] = cancel
 	r.mu.Unlock()
-	clientSide, err := secure.Server(ctx, local, key)
+	serverSide, err := secure.Client(ctx, remote, key.PublicKey())
 	if err != nil {
 		return
 	}
-	serverSide, err := secure.Client(ctx, remote, key.PublicKey())
+	clientSide, err := secure.Server(ctx, local, key, serverSide.RequestsCredentials)
 	if err != nil {
 		return
 	}
@@ -82,7 +82,7 @@ func (r *frameRelay) bridge(parent context.Context, index int, local transport.L
 	pump := func(from, to *secure.Conn, up bool) {
 		defer cancel()
 		for {
-			p, err := from.ReadFrame(ctx)
+			p, err := from.ReadRecord(ctx)
 			if err != nil || len(p) < 18 {
 				return
 			}
@@ -100,7 +100,7 @@ func (r *frameRelay) bridge(parent context.Context, index int, local transport.L
 			if r.filter != nil && !r.filter(ctx, f, p) {
 				continue
 			}
-			if err := to.WriteFrame(ctx, p); err != nil {
+			if err := to.WriteRecord(ctx, p); err != nil {
 				return
 			}
 		}

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"math"
-	"slices"
 	"time"
 
 	"github.com/invokerw/we-net/session"
@@ -38,8 +37,36 @@ func DefaultLimits() Limits {
 	}
 }
 
-func WithListen(endpoints ...string) Option {
-	return func(s *Server) error { s.endpoints = slices.Clone(endpoints); return nil }
+// WithServerKey enables Noise using the server's static X25519 private key.
+func WithServerKey(key *ecdh.PrivateKey) Option {
+	return func(s *Server) error {
+		if key == nil || key.Curve() != ecdh.X25519() {
+			return errors.New("server: expected X25519 private key")
+		}
+		s.key = key
+		return nil
+	}
+}
+
+// WithPlaintext explicitly selects the default mode and conflicts with WithServerKey.
+// WSS still uses TLS.
+func WithPlaintext() Option {
+	return func(s *Server) error {
+		s.explicitPlaintext = true
+		return nil
+	}
+}
+
+// WithAuthenticator enables player authentication on OPEN and RESUME. The
+// verifier decides which credentials to accept, including an empty credential.
+func WithAuthenticator(fn Authenticator) Option {
+	return func(s *Server) error {
+		if fn == nil {
+			return errors.New("server: nil authenticator")
+		}
+		s.authenticate = fn
+		return nil
+	}
 }
 
 func WithDriver(d transport.Driver) Option {
@@ -56,38 +83,6 @@ func WithHandler(h Handler) Option {
 	}
 }
 
-// WithCallbacks creates the application callbacks once for each authenticated
-// logical session, including sessions that later resume on a different link.
-func WithCallbacks(factory func(Principal) session.Callbacks) Option {
-	return func(s *Server) error {
-		if factory == nil {
-			return errors.New("server: nil callback factory")
-		}
-		s.newCallbacks = factory
-		return nil
-	}
-}
-
-func WithAuthenticator(a Authenticator) Option {
-	return func(s *Server) error {
-		if a == nil {
-			return errors.New("server: nil authenticator")
-		}
-		s.authenticate = a
-		return nil
-	}
-}
-
-func WithServerKey(k *ecdh.PrivateKey) Option {
-	return func(s *Server) error {
-		if k == nil || k.Curve() != ecdh.X25519() {
-			return errors.New("server: expected X25519 private key")
-		}
-		s.key = k
-		return nil
-	}
-}
-
 func WithGracePeriod(d time.Duration) Option {
 	return func(s *Server) error {
 		if d < 0 || d > math.MaxUint32*time.Millisecond {
@@ -98,8 +93,7 @@ func WithGracePeriod(d time.Duration) Option {
 	}
 }
 
-// WithCompression allows DEFLATE during session negotiation. The default is true.
-// Disabling it at either endpoint selects uncompressed DATA in both directions.
+// WithCompression enables DEFLATE for clients that offer it. The default is false.
 func WithCompression(enabled bool) Option {
 	return func(s *Server) error {
 		s.compression = enabled

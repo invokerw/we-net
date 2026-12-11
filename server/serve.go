@@ -24,9 +24,9 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.mu.Unlock()
 		return errors.New("server: already serving")
 	}
-	if len(s.endpoints) == 0 || s.key == nil || s.authenticate == nil {
+	if s.registry == nil {
 		s.mu.Unlock()
-		return errors.New("server: listener, server key and authenticator required")
+		return errors.New("server: call New before Serve")
 	}
 	s.serving = true
 	s.mu.Unlock()

@@ -12,9 +12,10 @@ const (
 	Shutdown
 	Normal
 	ProtocolError
+	EncryptionMismatch
 )
 
-func (r Reason) Valid() bool { return r >= AuthDenied && r <= ProtocolError }
+func (r Reason) Valid() bool { return r >= AuthDenied && r <= EncryptionMismatch }
 func (r Reason) Error() string {
 	switch r {
 	case AuthDenied:
@@ -33,6 +34,8 @@ func (r Reason) Error() string {
 		return "session closed"
 	case ProtocolError:
 		return "protocol error"
+	case EncryptionMismatch:
+		return "incompatible encryption settings"
 	default:
 		return "unknown session reason"
 	}

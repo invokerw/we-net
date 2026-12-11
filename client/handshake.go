@@ -58,7 +58,7 @@ func (c *Client) attempt(ctx context.Context, l *login, index int) (err error) {
 		return err
 	}
 	var credential []byte
-	if c.credentials != nil {
+	if b.RequestsCredentials && c.credentials != nil {
 		credential, err = c.credentials(handshake)
 		if handshake.Err() != nil {
 			return handshake.Err()

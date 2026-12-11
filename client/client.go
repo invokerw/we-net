@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -41,6 +42,7 @@ type Client struct {
 	registry            *transport.Registry
 	overrides           []transport.Driver
 	key                 *ecdh.PublicKey
+	explicitPlaintext   bool
 	credentials         Credentials
 	policy              ReconnectPolicy
 	limits              Limits
@@ -56,8 +58,21 @@ type Client struct {
 	totals              Stats
 }
 
-func New(opts ...Option) (*Client, error) {
-	c := &Client{compression: true, lastDial: -1, policy: ReconnectPolicy{100 * time.Millisecond, 5 * time.Second, 30 * time.Second}, limits: session.DefaultLimits(), logger: slog.Default()}
+// New creates a client with at least one endpoint in dial order. It uses the
+// transport directly by default. WithServerPublicKey enables pinned Noise.
+func New(endpoints []string, callbacks session.Callbacks, opts ...Option) (*Client, error) {
+	if len(endpoints) == 0 {
+		return nil, errors.New("client: at least one endpoint required")
+	}
+	c := &Client{
+		endpoints:   slices.Clone(endpoints),
+		callbacks:   callbacks,
+		compression: true,
+		lastDial:    -1,
+		policy:      ReconnectPolicy{100 * time.Millisecond, 5 * time.Second, 30 * time.Second},
+		limits:      session.DefaultLimits(),
+		logger:      slog.Default(),
+	}
 	for _, opt := range opts {
 		if opt == nil {
 			return nil, errors.New("client: nil option")
@@ -65,6 +80,9 @@ func New(opts ...Option) (*Client, error) {
 		if err := opt(c); err != nil {
 			return nil, err
 		}
+	}
+	if c.explicitPlaintext && c.key != nil {
+		return nil, errors.New("client: WithPlaintext conflicts with WithServerPublicKey")
 	}
 	overrides := c.overrides
 	if c.tls != nil {

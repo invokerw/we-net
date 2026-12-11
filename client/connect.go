@@ -32,7 +32,9 @@ type login struct {
 }
 
 // Connect waits for the first Active notification and returns the session
-// shared by subsequent reconnects. Concurrent calls join the same login.
+// shared by subsequent reconnects. Concurrent calls join the same login. If
+// every endpoint rejects the encryption settings, the error matches
+// session.EncryptionMismatch. Rejected credentials match session.AuthDenied.
 func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -43,9 +45,9 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 			c.mu.Unlock()
 			return nil, net.ErrClosed
 		}
-		if len(c.endpoints) == 0 || c.key == nil {
+		if c.registry == nil {
 			c.mu.Unlock()
-			return nil, errors.New("client: endpoint and server public key required")
+			return nil, errors.New("client: call New before Connect")
 		}
 		l := c.current
 		if l != nil && c.engine != nil && c.engine.State() == session.StateClosed {

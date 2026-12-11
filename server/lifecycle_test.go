@@ -96,16 +96,24 @@ type testServer struct {
 
 func startServer(t testing.TB, opts ...Option) *testServer {
 	t.Helper()
+	return startServerWithAuth(t, func(_ context.Context, c []byte) (Principal, error) {
+		return Principal{TenantID: "t", PlayerID: string(c)}, nil
+	}, opts...)
+}
+
+func startServerWithAuth(t testing.TB, authenticate Authenticator, opts ...Option) *testServer {
+	t.Helper()
 	k, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	d := &testDriver{Driver: tcp.New()}
 	h := &testHandler{boot: make(chan struct{}), sessions: make(chan businessSession, 1)}
-	defaults := []Option{WithListen("tcp://127.0.0.1:0"), WithDriver(d), WithHandler(h), WithCallbacks(h.callbacks), WithServerKey(k), WithAuthenticator(func(ctx context.Context, c []byte) (Principal, error) {
-		return Principal{TenantID: "t", PlayerID: string(c)}, nil
-	})}
-	s, err := New(append(defaults, opts...)...)
+	defaults := []Option{WithServerKey(k), WithDriver(d), WithHandler(h)}
+	if authenticate != nil {
+		defaults = append(defaults, WithAuthenticator(authenticate))
+	}
+	s, err := New([]string{"tcp://127.0.0.1:0"}, h.callbacks, append(defaults, opts...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,6 +222,17 @@ func until(t testing.TB, predicate func() bool) {
 			t.Fatal("condition timed out")
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestAnonymousResumeChecksToken(t *testing.T) {
+	s := startServerWithAuth(t, nil)
+	_, ok, app := s.openPeer(t)
+	req := resumeRequest(ok)
+	req.Token[0] ^= 1
+	s.reject(t, req, session.AuthDenied)
+	if app.p != (Principal{}) || app.Stats().State != session.StateActive {
+		t.Fatal("invalid token disturbed the anonymous session")
 	}
 }
 
@@ -421,10 +440,11 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 		l.HandshakeTimeout = time.Second
 		var logs bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-		s := startServer(t, WithLimits(l), WithLogger(logger), WithAuthenticator(func(ctx context.Context, _ []byte) (Principal, error) {
+		authenticate := func(ctx context.Context, _ []byte) (Principal, error) {
 			<-ctx.Done()
 			return Principal{}, errors.New("private provider error")
-		}))
+		}
+		s := startServerWithAuth(t, authenticate, WithLimits(l), WithLogger(logger))
 		s.reject(t, wire.Control{Kind: wire.Open, Mask: wire.AllowNone, MaxPlain: 8, Credential: []byte("private-credential")}, session.AuthDenied)
 		if err := s.Shutdown(s.ctx); err != nil {
 			t.Fatal(err)
@@ -449,10 +469,10 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 }
 
 func TestFailedListenRollsBack(t *testing.T) {
-	key, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	d := &testDriver{Driver: tcp.New()}
 	h := &testHandler{boot: make(chan struct{})}
-	s, err := New(WithDriver(d), WithListen("tcp://127.0.0.1:0", "tcp://127.0.0.1:0/invalid"), WithServerKey(key), WithHandler(h), WithAuthenticator(func(context.Context, []byte) (Principal, error) { return Principal{}, nil }))
+	listen := []string{"tcp://127.0.0.1:0", "tcp://127.0.0.1:0/invalid"}
+	s, err := New(listen, h.callbacks, WithDriver(d), WithHandler(h))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -80,7 +80,12 @@ func connectPlayer(ctx context.Context, c runConfig, key *ecdh.PublicKey, run ui
 	}
 	p := &player{id: id}
 	q := newInbox(0)
-	opts := []client.Option{client.WithCompression(c.Compression == "deflate"), client.WithCallbacks(q.callbacks()), client.WithEndpoints(c.Endpoints...), client.WithServerPublicKey(key), client.WithLimits(limits), client.WithCredentials(func(context.Context) ([]byte, error) { return credential(run, id), nil })}
+	opts := []client.Option{
+		client.WithServerPublicKey(key),
+		client.WithCompression(c.Compression == "deflate"),
+		client.WithLimits(limits),
+		client.WithCredentials(func(context.Context) ([]byte, error) { return credential(run, id), nil }),
+	}
 	if id != 0 && (c.Scenario == "resume" || c.Scenario == "mixed") {
 		r := &route{endpoints: c.Endpoints, events: make(chan recoveryEvent, 1)}
 		p.route = r
@@ -102,7 +107,7 @@ func connectPlayer(ctx context.Context, c runConfig, key *ecdh.PublicKey, run ui
 		}
 	}
 	var err error
-	p.c, err = client.New(opts...)
+	p.c, err = client.New(c.Endpoints, q.callbacks(), opts...)
 	if err != nil {
 		return nil, err
 	}
