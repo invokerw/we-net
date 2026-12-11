@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"time"
 	"unsafe"
@@ -17,7 +18,7 @@ type Transition struct {
 
 type lifecycle struct {
 	ctx                  context.Context
-	cancel               context.CancelFunc
+	cancel               context.CancelCauseFunc
 	activeSince, offline time.Time
 	changed              notification
 	notify               func(Transition)
@@ -53,7 +54,7 @@ func (e *Engine) transition(to session.State, cause error) {
 		l.offline = time.Time{}
 	}
 	if to == session.StateClosed && l.cancel != nil {
-		l.cancel()
+		e.cancelLifetime()
 	}
 	l.changed.wake()
 	if l.dirty != nil {
@@ -112,7 +113,7 @@ type Status struct {
 func (e *Engine) Status() Status {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	slots := int64(cap(e.tx))*int64(unsafe.Sizeof((*sendEntry)(nil))) + int64(cap(e.recv))*int64(unsafe.Sizeof(session.Received{}))
+	slots := int64(cap(e.tx))*int64(unsafe.Sizeof((*sendEntry)(nil))) + int64(cap(e.recv))*int64(unsafe.Sizeof(wire.Received{}))
 	fixed := int64(unsafe.Sizeof(*e)) + int64(unsafe.Sizeof(*e.codec))
 	held := fixed + slots + int64(e.entries)*int64(unsafe.Sizeof(sendEntry{})) + int64(e.sendBytes) + int64(e.recvBytes)
 	return Status{State: e.state, Reason: e.reason, ActiveSince: e.lifecycle.activeSince, Offline: e.lifecycle.offline, Held: held, Changed: e.lifecycle.changed.watch()}
@@ -126,7 +127,7 @@ func (e *Engine) Reserve(peer wire.Control) (Cursors, error) {
 	if e.state == session.StateClosed {
 		return Cursors{}, e.reason
 	}
-	if e.draining {
+	if e.drainReason == session.Shutdown {
 		return Cursors{}, session.Shutdown
 	}
 	if e.state == session.StateResuming {
@@ -170,7 +171,7 @@ func (e *Engine) Stop(reason session.Reason) {
 func (e *Engine) Freeze() uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.draining = true
+	e.drainReason = session.Shutdown
 	e.sendChanged.wake()
 	if e.active == nil {
 		e.terminate(session.Shutdown)
@@ -195,10 +196,39 @@ func (e *Engine) Lifetime() context.Context {
 	defer e.mu.Unlock()
 	l := &e.lifecycle
 	if l.ctx == nil {
-		l.ctx, l.cancel = context.WithCancel(context.Background())
+		l.ctx, l.cancel = context.WithCancelCause(context.Background())
 		if e.state == session.StateClosed {
-			l.cancel()
+			e.cancelLifetime()
 		}
 	}
 	return l.ctx
+}
+
+func (e *Engine) cancelLifetime() {
+	e.lifecycle.cancel(fmt.Errorf("session %x: %w", e.id, e.reason))
+}
+
+// WaitForClose joins shutdown even if the caller is an application callback
+// whose context was cancelled by this very close. Its own deadline still applies.
+func (e *Engine) WaitForClose(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+	}
+	if context.Cause(ctx) != context.Cause(e.Lifetime()) {
+		return ctx.Err()
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		select {
+		case <-done:
+			return nil
+		case <-timer.C:
+			return context.DeadlineExceeded
+		}
+	}
+	<-done
+	return nil
 }

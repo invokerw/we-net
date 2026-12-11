@@ -14,7 +14,7 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-const prologue = "we-net/1"
+const prologue = "we-net/2"
 const tagSize = 16
 const maxRecordSize = 1<<16 - 1
 

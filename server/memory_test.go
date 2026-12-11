@@ -47,20 +47,20 @@ func TestDetachedStorm(t *testing.T) {
 	defer endSamples()
 	codec, _ := wire.NewDataCodec(size, limits.MaxPlain, wire.None)
 	payload := make([]byte, size)
-	body, err := codec.Prepare(session.Message{ID: 1, Payload: payload})
+	body, err := codec.Prepare(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch := make([]session.Message, 16)
+	batch := make([][]byte, 16)
 	for i := range batch {
-		batch[i] = session.Message{ID: uint32(i + 1), Payload: payload, NoCompress: true}
+		batch[i] = payload
 	}
 	links := make([]*protocol.Binding, 0, connections)
 	for range connections {
 		b, _, app := s.openPeer(t)
 		links = append(links, b)
 		// No independent flow ACK: every outbound payload stays in its send ring.
-		if _, err := app.SendBatch(s.ctx, batch); err != nil {
+		if err := app.Session.(session.BatchSender).SendBatch(s.ctx, batch); err != nil {
 			t.Fatal(err)
 		}
 		if err := b.WriteData(s.ctx, body, 1, 0); err != nil {

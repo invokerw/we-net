@@ -163,7 +163,7 @@ func (s *Server) reserve(ctx context.Context, cand *candidate, req wire.Control,
 }
 
 func (s *Server) open(cand *candidate, req wire.Control, p Principal) (*entry, wire.Control, error) {
-	compression, err := wire.SelectCompression(req.Mask, wire.AllowNone|wire.AllowDeflate)
+	compression, err := wire.SelectCompression(req.Mask, wire.OfferedCompression(s.compression))
 	if err != nil {
 		return nil, wire.Control{}, session.Incompatible
 	}

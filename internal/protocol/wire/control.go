@@ -37,6 +37,14 @@ const (
 	AllowDeflate CompressionMask = 1 << Deflate
 )
 
+// OfferedCompression lists the algorithms this endpoint accepts in OPEN.
+func OfferedCompression(deflate bool) CompressionMask {
+	if deflate {
+		return AllowNone | AllowDeflate
+	}
+	return AllowNone
+}
+
 func (m CompressionMask) supports(c Compression) bool { return c <= Deflate && m&(1<<c) != 0 }
 
 // SelectCompression chooses an algorithm both endpoints advertised in OPEN.
@@ -108,7 +116,7 @@ func (f Control) AppendFrame(dst []byte) ([]byte, error) {
 	if !f.valid() {
 		return dst, ErrInvalidFrame
 	}
-	dst = appendHeader(dst, byte(f.Kind), f.Flags, 0, f.Ack, 0)
+	dst = appendHeader(dst, byte(f.Kind), f.Flags, 0, f.Ack)
 	be := binary.BigEndian
 	switch f.Kind {
 	case Open:
@@ -142,11 +150,10 @@ func (f Control) AppendFrame(dst []byte) ([]byte, error) {
 	return dst, nil
 }
 
-func appendHeader(dst []byte, kind, flags byte, seq, ack uint64, id uint32) []byte {
+func appendHeader(dst []byte, kind, flags byte, seq, ack uint64) []byte {
 	dst = append(dst, kind, flags)
 	dst = binary.BigEndian.AppendUint64(dst, seq)
-	dst = binary.BigEndian.AppendUint64(dst, ack)
-	return binary.BigEndian.AppendUint32(dst, id)
+	return binary.BigEndian.AppendUint64(dst, ack)
 }
 
 func credential(b []byte) ([]byte, bool) {
@@ -161,7 +168,7 @@ func credential(b []byte) ([]byte, bool) {
 
 func DecodeControl(frame []byte) (Control, error) {
 	be := binary.BigEndian
-	if len(frame) < headerSize || len(frame) > headerSize+maxControlBody || be.Uint64(frame[2:10]) != 0 || be.Uint32(frame[18:22]) != 0 {
+	if len(frame) < headerSize || len(frame) > headerSize+maxControlBody || be.Uint64(frame[2:10]) != 0 {
 		return Control{}, ErrInvalidFrame
 	}
 	f := Control{Kind: Kind(frame[0]), Flags: frame[1], Ack: be.Uint64(frame[10:18])}

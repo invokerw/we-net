@@ -27,9 +27,9 @@ type vector struct {
 	ServerRecords                 []string `json:"server_records"`
 }
 
-func fixture(t *testing.T) vector {
+func fixture(t *testing.T, version string) vector {
 	t.Helper()
-	b, err := os.ReadFile("testdata/noise-nk-v1.json")
+	b, err := os.ReadFile("testdata/noise-nk-" + version + ".json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func vectorSide(t *testing.T, v vector, initiator bool) (*Conn, *script) {
 }
 
 func TestNoiseInterop(t *testing.T) {
-	v := fixture(t)
+	v := fixture(t, "v2")
 	if v.Prologue != prologue || v.Protocol != "Noise_NK_25519_ChaChaPoly_SHA256" {
 		t.Fatal("vector protocol")
 	}
@@ -125,7 +125,7 @@ func TestNoiseInterop(t *testing.T) {
 }
 
 func TestTerminalRecordFailures(t *testing.T) {
-	v := fixture(t)
+	v := fixture(t, "v2")
 	for _, name := range []string{"modified", "skipped", "replayed", "short", "write failure", "counter limit", "read counter limit"} {
 		t.Run(name, func(t *testing.T) {
 			c, s := vectorSide(t, v, true)
@@ -180,7 +180,7 @@ func TestTerminalRecordFailures(t *testing.T) {
 }
 
 func TestHandshakeRejectsInvalidInput(t *testing.T) {
-	v := fixture(t)
+	v := fixture(t, "v2")
 	key, err := ecdh.X25519().NewPrivateKey(unhex(t, v.ServerPrivate))
 	if err != nil {
 		t.Fatal(err)
@@ -199,18 +199,15 @@ func TestHandshakeRejectsInvalidInput(t *testing.T) {
 	if _, err := Server(t.Context(), s, wrong); !errors.Is(err, ErrHandshake) {
 		t.Fatalf("wrong identity: %v", err)
 	}
-	cfg := noise.Config{CipherSuite: suite, Pattern: noise.HandshakeNK, Initiator: true, PeerStatic: key.PublicKey().Bytes(), Prologue: []byte("we-net/2")}
-	h, err := noise.NewHandshakeState(cfg)
-	if err != nil {
-		t.Fatal(err)
+	legacy := fixture(t, "v1")
+	s = &script{reads: [][]byte{unhex(t, legacy.ClientHello)}}
+	if _, err := Server(t.Context(), s, key); !errors.Is(err, ErrHandshake) || !s.closed {
+		t.Fatalf("accepted v1 client handshake: %v", err)
 	}
-	hello, _, _, err := h.WriteMessage(nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s = &script{reads: [][]byte{hello}}
-	if _, err := Server(t.Context(), s, key); !errors.Is(err, ErrHandshake) {
-		t.Fatalf("wrong prologue: %v", err)
+	cfg := noise.Config{Initiator: true, PeerStatic: key.PublicKey().Bytes(), Random: bytes.NewReader(unhex(t, legacy.ClientE))}
+	s = &script{reads: [][]byte{unhex(t, legacy.ServerHello)}}
+	if _, err := handshake(t.Context(), s, cfg); !errors.Is(err, ErrHandshake) || !s.closed {
+		t.Fatalf("accepted v1 server handshake: %v", err)
 	}
 }
 

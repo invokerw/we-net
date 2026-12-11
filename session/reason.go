@@ -1,6 +1,6 @@
 package session
 
-// Reason is the v1 reason code carried by REJECT and CLOSE.
+// Reason is the reason code carried by REJECT and CLOSE.
 type Reason uint16
 
 const (

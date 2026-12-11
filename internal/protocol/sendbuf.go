@@ -2,15 +2,18 @@ package protocol
 
 import (
 	"context"
+	"errors"
 	"math"
 
 	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 )
 
+var errInvalidSeq = errors.New("protocol: invalid sequence number")
+
 type sendEntry struct {
 	seq                 uint64 // fixed when this message is numbered
-	msg                 session.Message
+	payload             []byte
 	body                wire.DataBody
 	prepared, preparing bool
 	plain, stored       int
@@ -77,21 +80,22 @@ func (e *Engine) acknowledge(ack uint64) {
 		e.inflightBytes -= e.tx[e.txSlot(seq)].plain
 	}
 	e.txAck = ack
+	e.ackChanged.wake()
 	e.sendBudget.release(e.discardThrough(min(ack, e.historyFloor(e.txLast))))
 	e.sendChanged.wake()
 }
 
-func (e *Engine) Send(ctx context.Context, msg session.Message) (uint64, error) {
-	return e.enqueue(ctx, []session.Message{msg}, true)
+func (e *Engine) Send(ctx context.Context, payload []byte) (uint64, error) {
+	return e.enqueue(ctx, [][]byte{payload}, true)
 }
-func (e *Engine) TrySend(msg session.Message) (uint64, error) {
-	return e.enqueue(context.Background(), []session.Message{msg}, false)
+func (e *Engine) TrySend(payload []byte) (uint64, error) {
+	return e.enqueue(context.Background(), [][]byte{payload}, false)
 }
-func (e *Engine) SendBatch(ctx context.Context, msgs []session.Message) (uint64, error) {
+func (e *Engine) SendBatch(ctx context.Context, msgs [][]byte) (uint64, error) {
 	return e.enqueue(ctx, msgs, true)
 }
 
-func (e *Engine) enqueue(ctx context.Context, msgs []session.Message, wait bool) (uint64, error) {
+func (e *Engine) enqueue(ctx context.Context, msgs [][]byte, wait bool) (uint64, error) {
 	if len(msgs) == 0 {
 		return 0, nil
 	}
@@ -99,11 +103,8 @@ func (e *Engine) enqueue(ctx context.Context, msgs []session.Message, wait bool)
 		return 0, session.ErrTooLarge
 	}
 	total := 0
-	for _, m := range msgs {
-		if m.ID == 0 {
-			return 0, session.ErrInvalidMessage
-		}
-		n := len(m.Payload)
+	for _, payload := range msgs {
+		n := len(payload)
 		if n > e.codec.PeerMaxPlain() || n > e.limits.SendBytes-total {
 			return 0, session.ErrTooLarge
 		}
@@ -125,14 +126,14 @@ func (e *Engine) enqueue(ctx context.Context, msgs []session.Message, wait bool)
 		if e.state == session.StateClosed {
 			return 0, e.reason
 		}
-		if e.draining {
-			return 0, session.Shutdown
+		if e.drainReason != 0 {
+			return 0, e.drainReason
 		}
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
 		if uint64(len(msgs)) > math.MaxUint64-e.txLast {
-			return 0, session.ErrInvalidSeq
+			return 0, errInvalidSeq
 		}
 		var ok bool
 		var global <-chan struct{}
@@ -166,7 +167,7 @@ func (e *Engine) enqueue(ctx context.Context, msgs []session.Message, wait bool)
 
 // appendBatch holds the engine lock. On a detached session a large batch can
 // itself wrap the history. Only its surviving suffix needs physical storage.
-func (e *Engine) appendBatch(msgs []session.Message, total int) (bool, <-chan struct{}) {
+func (e *Engine) appendBatch(msgs [][]byte, total int) (bool, <-chan struct{}) {
 	floor := e.historyFloor(e.txLast + uint64(len(msgs)))
 	if e.state != session.StateDetached {
 		floor = min(floor, e.txAck)
@@ -174,7 +175,7 @@ func (e *Engine) appendBatch(msgs []session.Message, total int) (bool, <-chan st
 	oldEnd := min(floor, e.txLast)
 	skip := int(floor - oldEnd)
 	for _, m := range msgs[:skip] {
-		total -= len(m.Payload)
+		total -= len(m)
 	}
 	credit := 0
 	for seq := e.txFloor; seq < oldEnd; {
@@ -194,12 +195,11 @@ func (e *Engine) appendBatch(msgs []session.Message, total int) (bool, <-chan st
 	e.txFloor += uint64(skip)
 	e.txLast += uint64(skip)
 	for _, m := range msgs[skip:] {
-		n := len(m.Payload)
+		n := len(m)
 		owned := make([]byte, n)
-		copy(owned, m.Payload)
-		m.Payload = owned
+		copy(owned, m)
 		e.txLast++
-		e.tx[e.txSlot(e.txLast)] = &sendEntry{seq: e.txLast, msg: m, plain: n, stored: n, refs: 1}
+		e.tx[e.txSlot(e.txLast)] = &sendEntry{seq: e.txLast, payload: owned, plain: n, stored: n, refs: 1}
 	}
 	e.entries += len(msgs) - skip
 	e.sendBytes += total
@@ -211,7 +211,7 @@ func (e *Engine) WaitAck(ctx context.Context, seq uint64) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if seq == 0 || seq > e.txLast {
-		return session.ErrInvalidSeq
+		return errInvalidSeq
 	}
 	for seq > e.txAck {
 		if e.state == session.StateClosed {
@@ -220,7 +220,7 @@ func (e *Engine) WaitAck(ctx context.Context, seq uint64) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ch := e.sendChanged.watch()
+		ch := e.ackChanged.watch()
 		e.mu.Unlock()
 		select {
 		case <-ch:

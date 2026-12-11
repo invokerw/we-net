@@ -113,7 +113,7 @@ func (c *Client) attempt(ctx context.Context, l *login, index int) (err error) {
 }
 
 func (c *Client) open(ctx context.Context, b *protocol.Binding, l *login, credential []byte) (wire.Control, error) {
-	req := wire.Control{Kind: wire.Open, Mask: wire.AllowNone | wire.AllowDeflate, MaxPlain: uint32(c.limits.MaxPlain), Credential: credential}
+	req := wire.Control{Kind: wire.Open, Mask: wire.OfferedCompression(c.compression), MaxPlain: uint32(c.limits.MaxPlain), Credential: credential}
 	if err := b.WriteControl(ctx, req); err != nil {
 		return wire.Control{}, err
 	}
@@ -133,7 +133,7 @@ func (c *Client) open(ctx context.Context, b *protocol.Binding, l *login, creden
 	first := true
 	e.Observe(func(tr protocol.Transition) {
 		if c.state != nil {
-			c.state(e, tr.From, tr.To, tr.Cause)
+			c.state(e.Session(), tr.From, tr.To, tr.Cause)
 		}
 		if first && tr.To == session.StateActive {
 			first = false

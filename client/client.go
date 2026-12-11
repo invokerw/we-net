@@ -36,6 +36,7 @@ type Stats struct {
 }
 
 type Client struct {
+	compression         bool
 	endpoints           []string
 	registry            *transport.Registry
 	overrides           []transport.Driver
@@ -45,6 +46,7 @@ type Client struct {
 	limits              Limits
 	tls                 *tls.Config
 	state               StateHandler
+	callbacks           session.Callbacks
 	logger              *slog.Logger
 	mu                  sync.Mutex
 	closed              bool
@@ -55,7 +57,7 @@ type Client struct {
 }
 
 func New(opts ...Option) (*Client, error) {
-	c := &Client{lastDial: -1, policy: ReconnectPolicy{100 * time.Millisecond, 5 * time.Second, 30 * time.Second}, limits: session.DefaultLimits(), logger: slog.Default()}
+	c := &Client{compression: true, lastDial: -1, policy: ReconnectPolicy{100 * time.Millisecond, 5 * time.Second, 30 * time.Second}, limits: session.DefaultLimits(), logger: slog.Default()}
 	for _, opt := range opts {
 		if opt == nil {
 			return nil, errors.New("client: nil option")

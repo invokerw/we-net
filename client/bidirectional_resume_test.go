@@ -21,26 +21,26 @@ import (
 
 const clientPrefix, serverPrefix = 42, 104
 
-func sendRange(t *testing.T, ctx context.Context, s session.Session, prefix, n int, id uint32) {
+func sendRange(t *testing.T, ctx context.Context, s *observedSession, prefix, n int, id uint32) {
 	t.Helper()
 	if n == 0 {
 		return
 	}
-	msgs := make([]session.Message, n)
+	msgs := make([][]byte, n)
 	for i := range msgs {
 		seq := uint64(prefix + i + 1)
-		msgs[i] = session.Message{ID: id, Payload: binary.BigEndian.AppendUint64(nil, seq)}
+		msgs[i] = binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint32(nil, id), seq)
 	}
-	if first, err := s.SendBatch(ctx, msgs); err != nil || first != uint64(prefix+1) {
-		t.Fatalf("SendBatch at %d: %d, %v", prefix+1, first, err)
+	if err := s.SendBatch(ctx, msgs); err != nil {
+		t.Fatalf("SendBatch at %d: %v", prefix+1, err)
 	}
 }
-func recvRange(t *testing.T, ctx context.Context, s session.Session, prefix, n int, id uint32) {
+func recvRange(t *testing.T, ctx context.Context, s *observedSession, prefix, n int, id uint32) {
 	t.Helper()
 	for i := range n {
 		want := uint64(prefix + i + 1)
-		m, err := s.Recv(ctx)
-		if err != nil || m.Seq != want || m.ID != id || len(m.Payload) != 8 || binary.BigEndian.Uint64(m.Payload) != want {
+		m, err := s.receive(ctx)
+		if err != nil || len(m) != 12 || binary.BigEndian.Uint32(m) != id || binary.BigEndian.Uint64(m[4:]) != want {
 			t.Fatalf("Recv %d: %+v, %v", want, m, err)
 		}
 	}
@@ -57,7 +57,7 @@ type resumePair struct {
 	c             *Client
 	svc           *service
 	r             *frameRelay
-	local, remote session.Session
+	local, remote *observedSession
 }
 
 func newResumePair(t *testing.T, ctx context.Context, filter func(context.Context, traceFrame, []byte) bool, options ...Option) *resumePair {
@@ -70,7 +70,8 @@ func newResumePair(t *testing.T, ctx context.Context, filter func(context.Contex
 	limits.ReplayMessages = 3
 	svc := startServiceWithOptions(t, key, []server.Option{server.WithLimits(limits)}, tcp.New())
 	r := startRelay(t, svc.endpoints["tcp"], key, filter)
-	opts := []Option{WithEndpoints(r.endpoint), WithServerPublicKey(key.PublicKey()), WithLimits(limits.Limits), WithReconnect(ReconnectPolicy{time.Millisecond, 5 * time.Millisecond, time.Second})}
+	observed := new(observations)
+	opts := []Option{WithCallbacks(observed.callbacks(nil)), WithEndpoints(r.endpoint), WithServerPublicKey(key.PublicKey()), WithLimits(limits.Limits), WithReconnect(ReconnectPolicy{time.Millisecond, 5 * time.Millisecond, time.Second})}
 	c, err := New(append(opts, options...)...)
 	if err != nil {
 		t.Fatal(err)
@@ -82,10 +83,11 @@ func newResumePair(t *testing.T, ctx context.Context, filter func(context.Contex
 			t.Error(err)
 		}
 	})
-	local, err := c.Connect(ctx)
+	connected, err := c.Connect(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	local := observed.get(connected)
 	remote := receiveSession(t, ctx, svc.h)
 	if local.ID() != remote.ID() {
 		t.Fatal("initial session mismatch")
@@ -94,12 +96,8 @@ func newResumePair(t *testing.T, ctx context.Context, filter func(context.Contex
 	sendRange(t, ctx, remote, 0, serverPrefix, 2)
 	recvRange(t, ctx, remote, 0, clientPrefix, 1)
 	recvRange(t, ctx, local, 0, serverPrefix, 2)
-	if err := local.WaitAck(ctx, clientPrefix); err != nil {
-		t.Fatal(err)
-	}
-	if err := remote.WaitAck(ctx, serverPrefix); err != nil {
-		t.Fatal(err)
-	}
+	awaitAck(t, ctx, local, clientPrefix)
+	awaitAck(t, ctx, remote, serverPrefix)
 	return &resumePair{c, svc, r, local, remote}
 }
 func (p *resumePair) assertReports(t *testing.T, link, clientRx, serverRx int) {
@@ -176,8 +174,10 @@ func TestBidirectionalResume(t *testing.T) {
 				p.r.cut(1)
 			}
 			if tc.up > 3 || tc.down > 3 {
-				waitTrace(t, ctx, "candidate rejection", func() bool { return p.svc.s.Stats().ResumeFailures == 1 && p.local.State() == session.StateClosed })
-				if _, err := p.local.Recv(ctx); !errors.Is(err, session.CursorMismatch) {
+				waitTrace(t, ctx, "candidate rejection", func() bool {
+					return p.svc.s.Stats().ResumeFailures == 1 && p.local.Stats().State == session.StateClosed
+				})
+				if err := p.local.closeCause(ctx); !errors.Is(err, session.CursorMismatch) {
 					t.Fatal(err)
 				}
 				reject := p.r.observed(2, tc.up > 3, wire.Reject)
@@ -209,12 +209,8 @@ func TestBidirectionalResume(t *testing.T) {
 			p.assertReports(t, 2, serverPrefix, clientPrefix)
 			recvRange(t, ctx, p.remote, clientPrefix, tc.up+tc.newEach, 1)
 			recvRange(t, ctx, p.local, serverPrefix, tc.down+tc.newEach, 2)
-			if err := p.local.WaitAck(ctx, uint64(clientPrefix+tc.up+tc.newEach)); err != nil {
-				t.Fatal(err)
-			}
-			if err := p.remote.WaitAck(ctx, uint64(serverPrefix+tc.down+tc.newEach)); err != nil {
-				t.Fatal(err)
-			}
+			awaitAck(t, ctx, p.local, uint64(clientPrefix+tc.up+tc.newEach))
+			awaitAck(t, ctx, p.remote, uint64(serverPrefix+tc.down+tc.newEach))
 			p.assertData(t, 2, sequences(clientPrefix, tc.up+tc.newEach), sequences(serverPrefix, tc.down+tc.newEach))
 			waitTrace(t, ctx, "completed replay writes", func() bool {
 				return p.local.Stats().Retransmits == uint64(tc.up) && p.remote.Stats().Retransmits == uint64(tc.down)
@@ -255,12 +251,8 @@ func TestResumeInterruptedReplay(t *testing.T) {
 	}
 	p.r.cut(2)
 	recvRange(t, ctx, p.remote, 43, 2, 1)
-	if err := p.local.WaitAck(ctx, 45); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.remote.WaitAck(ctx, 105); err != nil {
-		t.Fatal(err)
-	}
+	awaitAck(t, ctx, p.local, 45)
+	awaitAck(t, ctx, p.remote, 105)
 	p.assertReports(t, 2, 104, 42)
 	p.assertReports(t, 3, 105, 43)
 	p.assertData(t, 3, []uint64{44, 45}, nil)
@@ -279,7 +271,7 @@ type uncertainWrite struct {
 }
 
 func (l *uncertainWrite) WriteRecord(ctx context.Context, p []byte) error {
-	const recordSize = 22 + 16 + 73
+	const recordSize = 18 + 16 + 73
 	if len(p) != recordSize {
 		return l.Link.WriteRecord(ctx, p)
 	}
@@ -311,8 +303,8 @@ func TestResumeInterruptedWrite(t *testing.T) {
 			p := newResumePair(t, ctx, nil, WithDriver(d))
 			payload := make([]byte, 73)
 			payload[0] = 43
-			if seq, err := p.local.Send(ctx, session.Message{ID: 1, Payload: payload}); err != nil || seq != 43 {
-				t.Fatal(seq, err)
+			if err := p.local.Send(ctx, payload); err != nil {
+				t.Fatal(err)
 			}
 			payload[0] = 99
 			select {
@@ -322,8 +314,8 @@ func TestResumeInterruptedWrite(t *testing.T) {
 			}
 			recv := func() {
 				t.Helper()
-				m, err := p.remote.Recv(ctx)
-				if err != nil || m.Seq != 43 || m.ID != 1 || len(m.Payload) != 73 || m.Payload[0] != 43 {
+				m, err := p.remote.receive(ctx)
+				if err != nil || len(m) != 73 || m[0] != 43 {
 					t.Fatal(m, err)
 				}
 			}
@@ -340,9 +332,7 @@ func TestResumeInterruptedWrite(t *testing.T) {
 			if !deliver {
 				recv()
 			}
-			if err := p.local.WaitAck(ctx, 43); err != nil {
-				t.Fatal(err)
-			}
+			awaitAck(t, ctx, p.local, 43)
 			p.assertReports(t, 2, 104, serverRx)
 			p.assertData(t, 2, want, nil)
 			if p.remote.Stats().Duplicates != 0 {
@@ -380,8 +370,10 @@ func TestResumeEvictionDuringOffer(t *testing.T) {
 	// Server has reserved 105. Client has not yet seen the offer; 46 evicts 43.
 	sendRange(t, ctx, p.local, 45, 1, 1)
 	close(release)
-	waitTrace(t, ctx, "declined offer", func() bool { return p.local.State() == session.StateClosed && p.svc.s.Stats().ResumeFailures == 1 })
-	if _, err := p.local.Recv(ctx); !errors.Is(err, session.CursorMismatch) {
+	waitTrace(t, ctx, "declined offer", func() bool {
+		return p.local.Stats().State == session.StateClosed && p.svc.s.Stats().ResumeFailures == 1
+	})
+	if err := p.local.closeCause(ctx); !errors.Is(err, session.CursorMismatch) {
 		t.Fatal(err)
 	}
 	reject := p.r.observed(2, true, wire.Reject)

@@ -6,22 +6,37 @@ we-net 是面向多人游戏的 Go 长连接网络库，提供客户端和服务
 
 ## 快速体验
 
-使用 Go 1.27.4 或更高版本，在仓库根目录运行回显示例。它会在本机启动 TCP 服务端和客户端，完成认证，发送一条消息并打印服务端的回显。[示例源码](examples/echo/main.go)
+使用 Go 1.27.4 或更高版本，在仓库根目录运行回显示例。它在同一进程中启动服务端和客户端，默认通过 `tcp://127.0.0.1:7111` 连接。客户端完成认证后发送一条消息，逐字节校验回包，打印回显后退出。[示例源码](cmd/echo/demo/echo.go)
 
 ```sh
-go run ./examples/echo
+go run ./cmd/echo
 ```
 
-预期输出为 `hello, we-net`。
+默认输出为 `hello, we-net`。可用 `-message` 指定消息内容，用 `-endpoint` 指定两端使用的地址。
 
 ## 接入游戏
 
-Go 模块路径为 `github.com/invokerw/we-net`。服务端用 `server.New` 配置监听地址、X25519 私钥和玩家凭据校验函数，在 `OnSession` 中处理该玩家的消息。客户端用 `client.New` 配置接入地址、服务端公钥和玩家凭据，再调用 `Connect(ctx)` 取得会话。每次建立新链路时，客户端通过 Noise NK 握手验证服务端身份，后续消息加密传输。[服务端配置](server/options.go) · [客户端配置](client/options.go)
+Go 模块路径为 `github.com/invokerw/we-net`。服务端用 `server.New` 配置监听地址、X25519 私钥和玩家凭据校验函数，用 `server.WithCallbacks(func(server.Principal) session.Callbacks)` 为每个通过认证的会话创建回调。客户端用 `client.New` 配置接入地址、服务端公钥和玩家凭据，用 `client.WithCallbacks` 注册 `session.Callbacks`，再调用 `Connect(ctx)` 取得会话。每次建立新链路时，客户端通过 Noise NK 握手验证服务端身份，后续消息加密传输。[服务端配置](server/options.go) · [客户端配置](client/options.go)
 
-- 玩家输入或技能释放可以在生成后立即调用 `Send`。同一逻辑帧内，发给同一玩家的多条更新都已就绪时，可以用 `SendBatch` 一次入队。
-- 会话在每个方向按序交付消息。`Recv` 取出下一条，`WaitAck` 可等待指定序号进入对端接收队列。技能是否命中等业务结果由游戏另发消息返回。
+服务端回显只需实现 `OnMessage`。把 `echoCallbacks` 传给 `server.WithCallbacks` 即可。
+
+```go
+func echoCallbacks(_ server.Principal) session.Callbacks {
+    return session.Callbacks{
+        OnMessage: func(ctx context.Context, s session.Session, payload []byte) error {
+            return s.Send(ctx, payload)
+        },
+    }
+}
+```
+
+- 玩家输入或技能释放可以在生成后立即调用 `Send`。同一逻辑帧内，发给同一玩家的多条更新都已就绪时，可通过可选接口 `session.BatchSender` 调用 `SendBatch` 整批入队。
+- `OnOpen` 在每个逻辑会话开始时调用一次。`OnMessage` 按发送顺序收到完整、已解压的 `[]byte`，业务可以保留或修改它。链路恢复后继续交付，最终关闭时调用一次 `OnClose`。
+- `Send(ctx, payload)` 成功表示本地已入队。发送最后一条消息后可以直接调用 `Close(ctx)`，它等待对端确认已入队。若等待超时，返回 `ctx.Err()` 并结束会话。技能是否命中等业务结果由游戏另发消息返回。
 - 客户端和服务端的 `WithLimits` 均可设置 `ReplayMessages`。默认配置每方向保留最近 16 个已编号的发送包，含已确认的包。编号超过容量会淘汰最老的包。收到跳号 DATA 时立即关闭物理链路，保留会话进度。恢复检查发现历史不足时，双方都不补发，客户端以 `CursorMismatch` 结束旧会话。
-- 收发队列都有容量上限。发送缓冲已满时，`Send` 等待空间或上下文取消，`TrySend` 可立即返回 `ErrWouldBlock`。消息支持逐条 DEFLATE 压缩，可用 `NoCompress` 为指定消息关闭压缩。[会话接口](session/session.go)
+- 收发队列都有容量上限。发送缓冲已满时，`Send` 等待空间或上下文取消，`TrySend` 可立即返回 `ErrWouldBlock`。两端默认协商 DEFLATE，任一端配置 `WithCompression(false)` 即可为整个会话关闭压缩。`session.Diagnostics` 提供单个会话的只读统计。[会话接口](session/session.go) · [诊断字段](session/stats.go)
+
+当前线协议为 `we-net/2`。从 `we-net/1` 升级时，客户端和服务端需要配套发布，并重新建立会话。[旧接口迁移对照](docs/design.md#从-v1-迁移)
 
 ## 文档与实测
 

@@ -127,11 +127,11 @@ func TestEncryptedBidirectionalFaults(t *testing.T) {
 	defer b.Close(ctx)
 	ac, bc := &faultBinding{Binding: ca}, &faultBinding{Binding: sb}
 	const count = 96
-	var sent [2][]session.Message
+	var sent [2][][]byte
 	for side, s := range []*Engine{a, b} {
 		for i := range count {
 			id := uint32(side*count + i + 1)
-			sent[side] = append(sent[side], session.Message{ID: id, Payload: bytes.Repeat([]byte{byte(id)}, 511+i%7), NoCompress: i%5 == 0})
+			sent[side] = append(sent[side], bytes.Repeat([]byte{byte(id)}, 511+i%7))
 		}
 		if seq, err := s.SendBatch(ctx, sent[side]); seq != 1 || err != nil {
 			t.Fatal(seq, err)
@@ -146,7 +146,7 @@ func TestEncryptedBidirectionalFaults(t *testing.T) {
 	drained := make(chan error, 2)
 	for side, dst := range []*Engine{b, a} {
 		go func() {
-			buf := make([]session.Received, 7)
+			buf := make([]wire.Received, 7)
 			received := 0
 			for received < count {
 				n, err := dst.RecvBatch(ctx, buf)
@@ -155,8 +155,8 @@ func TestEncryptedBidirectionalFaults(t *testing.T) {
 					return
 				}
 				for _, m := range buf[:n] {
-					if received >= count || m.Seq != uint64(received+1) || m.ID != sent[side][received].ID || !bytes.Equal(m.Payload, sent[side][received].Payload) {
-						drained <- fmt.Errorf("direction %d index %d received seq=%d id=%d", side, received, m.Seq, m.ID)
+					if received >= count || m.Seq != uint64(received+1) || !bytes.Equal(m.Payload, sent[side][received]) {
+						drained <- fmt.Errorf("direction %d index %d received seq=%d", side, received, m.Seq)
 						return
 					}
 					received++
@@ -201,7 +201,7 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 	e := testEngine(t, session.DefaultLimits(), wire.Deflate, nil, nil)
 	defer e.Close(ctx)
 	payload := bytes.Repeat([]byte("snapshot"), 256)
-	if seq, err := e.Send(ctx, session.Message{ID: 7, Payload: payload}); seq != 1 || err != nil {
+	if seq, err := e.Send(ctx, payload); seq != 1 || err != nil {
 		t.Fatal(seq, err)
 	}
 	var ciphertexts [][]byte
@@ -223,7 +223,7 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 			t.Fatal(err)
 		}
 		f, err := peer.ReadActive(ctx, e.codec)
-		if err != nil || f.Message.Seq != 1 || f.Message.ID != 7 || !bytes.Equal(payload, f.Message.Payload) {
+		if err != nil || f.Message.Seq != 1 || !bytes.Equal(payload, f.Message.Payload) {
 			t.Fatal(round, f.Control, err)
 		}
 		select {

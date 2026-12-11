@@ -56,6 +56,18 @@ func WithHandler(h Handler) Option {
 	}
 }
 
+// WithCallbacks creates the application callbacks once for each authenticated
+// logical session, including sessions that later resume on a different link.
+func WithCallbacks(factory func(Principal) session.Callbacks) Option {
+	return func(s *Server) error {
+		if factory == nil {
+			return errors.New("server: nil callback factory")
+		}
+		s.newCallbacks = factory
+		return nil
+	}
+}
+
 func WithAuthenticator(a Authenticator) Option {
 	return func(s *Server) error {
 		if a == nil {
@@ -82,6 +94,15 @@ func WithGracePeriod(d time.Duration) Option {
 			return errors.New("server: invalid grace period in milliseconds")
 		}
 		s.grace = ((d + time.Millisecond - 1) / time.Millisecond) * time.Millisecond
+		return nil
+	}
+}
+
+// WithCompression allows DEFLATE during session negotiation. The default is true.
+// Disabling it at either endpoint selects uncompressed DATA in both directions.
+func WithCompression(enabled bool) Option {
+	return func(s *Server) error {
+		s.compression = enabled
 		return nil
 	}
 }

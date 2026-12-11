@@ -42,11 +42,11 @@ func BenchmarkOrderedSession(b *testing.B) {
 				b.Fatal(err)
 			}
 			const count = 16
-			msgs := make([]session.Message, count)
+			msgs := make([][]byte, count)
 			for i := range msgs {
-				msgs[i] = session.Message{ID: uint32(i + 1), Payload: bytes.Repeat([]byte{byte(i)}, tc.size)}
+				msgs[i] = bytes.Repeat([]byte{byte(i)}, tc.size)
 			}
-			var dst [count]session.Received
+			var dst [count]wire.Received
 			transfer := func() {
 				var last uint64
 				if tc.batch {

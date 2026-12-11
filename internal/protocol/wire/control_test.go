@@ -37,7 +37,7 @@ func TestControlFrames(t *testing.T) {
 			t.Fatalf("kind %x round trip: %v", f.Kind, err)
 		}
 		bad := [][]byte{append(bytes.Clone(b), 1), b[:len(b)-1]}
-		for _, i := range []int{1, 2, 18} {
+		for _, i := range []int{0, 1, 2} {
 			x := bytes.Clone(b)
 			x[i] = 0xff
 			bad = append(bad, x)

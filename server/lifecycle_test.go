@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,13 +40,51 @@ type testHandler struct {
 }
 type businessSession struct {
 	session.Session
-	ctx context.Context
-	p   Principal
+	ctx      context.Context
+	p        Principal
+	start    func()
+	messages <-chan []byte
+	closed   <-chan error
 }
 
+func (s businessSession) Stats() session.Stats { return s.Session.(session.Diagnostics).Stats() }
+
 func (h *testHandler) OnBoot(*Server) { close(h.boot) }
-func (h *testHandler) OnSession(ctx context.Context, p Principal, s session.Session) {
-	h.sessions <- businessSession{s, ctx, p}
+func (h *testHandler) callbacks(p Principal) session.Callbacks {
+	start := make(chan struct{})
+	messages := make(chan []byte)
+	closed := make(chan error, 1)
+	return session.Callbacks{
+		OnOpen: func(ctx context.Context, s session.Session) {
+			h.sessions <- businessSession{s, ctx, p, sync.OnceFunc(func() { close(start) }), messages, closed}
+			// Some tests inspect receive quotas before the application starts consuming.
+			select {
+			case <-start:
+			case <-ctx.Done():
+			}
+		},
+		OnMessage: func(ctx context.Context, _ session.Session, payload []byte) error {
+			select {
+			case messages <- payload:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+		OnClose: func(_ session.Session, cause error) { closed <- cause },
+	}
+}
+
+func (s businessSession) receive(ctx context.Context) ([]byte, error) {
+	s.start()
+	select {
+	case payload := <-s.messages:
+		return payload, nil
+	case err := <-s.closed:
+		return nil, err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 type testServer struct {
@@ -63,7 +102,7 @@ func startServer(t testing.TB, opts ...Option) *testServer {
 	}
 	d := &testDriver{Driver: tcp.New()}
 	h := &testHandler{boot: make(chan struct{}), sessions: make(chan businessSession, 1)}
-	defaults := []Option{WithListen("tcp://127.0.0.1:0"), WithDriver(d), WithHandler(h), WithServerKey(k), WithAuthenticator(func(ctx context.Context, c []byte) (Principal, error) {
+	defaults := []Option{WithListen("tcp://127.0.0.1:0"), WithDriver(d), WithHandler(h), WithCallbacks(h.callbacks), WithServerKey(k), WithAuthenticator(func(ctx context.Context, c []byte) (Principal, error) {
 		return Principal{TenantID: "t", PlayerID: string(c)}, nil
 	})}
 	s, err := New(append(defaults, opts...)...)
@@ -195,7 +234,7 @@ func TestAuthenticatedTakeover(t *testing.T) {
 	wrong.TxAck = 1
 	wrong.TxTried = 2
 	s.reject(t, wrong, session.CursorMismatch)
-	if app.State() != session.StateActive || app.p.PlayerID != "a" {
+	if app.Stats().State != session.StateActive || app.p.PlayerID != "a" {
 		t.Fatal("rejected candidate disturbed owner")
 	}
 	repl := s.dial(t)
@@ -203,14 +242,14 @@ func TestAuthenticatedTakeover(t *testing.T) {
 	one := s.read(t, repl, wire.ResumeOK)
 	s.reject(t, req, session.Busy)
 	_ = old.WriteControl(s.ctx, wire.Control{Kind: wire.Close, Reason: session.Normal})
-	if app.State() != session.StateResuming {
+	if app.Stats().State != session.StateResuming {
 		t.Fatal("stale close changed state")
 	}
-	if n, err := app.Send(s.ctx, session.Message{ID: 9}); n != 1 || err != nil {
-		t.Fatal(n, err)
+	if err := app.Send(s.ctx, []byte{9}); err != nil {
+		t.Fatal(err)
 	}
 	repl.Close()
-	until(t, func() bool { return app.State() == session.StateDetached })
+	until(t, func() bool { return app.Stats().State == session.StateDetached })
 	if app.ctx.Err() != nil {
 		t.Fatal("lost business context")
 	}
@@ -229,7 +268,7 @@ func TestAuthenticatedTakeover(t *testing.T) {
 			t.Fatal(err)
 		}
 		if f.Control.Kind == wire.Data {
-			if f.Message.ID != 9 || f.Message.Seq != 1 {
+			if !bytes.Equal(f.Message.Payload, []byte{9}) || f.Message.Seq != 1 {
 				t.Fatal(f.Message)
 			}
 			break
@@ -256,7 +295,7 @@ func TestOfflineEvictionCompetesWithReady(t *testing.T) {
 	s.send(t, candidate, resumeRequest(oa))
 	off := s.read(t, candidate, wire.ResumeOK)
 	b.Close()
-	until(t, func() bool { return first.State() == session.StateClosed })
+	until(t, func() bool { return first.Stats().State == session.StateClosed })
 	if first.ctx.Err() == nil {
 		until(t, func() bool { return first.ctx.Err() != nil })
 	}
@@ -268,7 +307,7 @@ func TestOfflineEvictionCompetesWithReady(t *testing.T) {
 	repl := s.dial(t)
 	s.send(t, repl, resumeRequest(ob))
 	s.commit(t, repl, s.read(t, repl, wire.ResumeOK), 0)
-	if v := s.Stats(); v.DetachedEvictions != 1 || v.DetachedBytes != 0 || second.State() != session.StateActive {
+	if v := s.Stats(); v.DetachedEvictions != 1 || v.DetachedBytes != 0 || second.Stats().State != session.StateActive {
 		t.Fatal(v)
 	}
 }
@@ -286,17 +325,17 @@ func TestOfflineGrowthAndGrace(t *testing.T) {
 		until(t, func() bool { return s.Stats().DetachedSessions == 2 })
 		p := make([]byte, 8192)
 		for range 2 {
-			if _, err := second.TrySend(session.Message{ID: 1, Payload: p}); err != nil {
+			if err := second.TrySend(p); err != nil {
 				t.Fatal(err)
 			}
 		}
-		until(t, func() bool { return first.State() == session.StateClosed })
+		until(t, func() bool { return first.Stats().State == session.StateClosed })
 		s.reject(t, resumeRequest(oa), session.SessionGone)
 		st := s.Stats()
 		if st.DetachedSessions != 1 || st.DetachedBytes > uint64(l.DetachedBytes) || st.SendBufBytes != 16384 || st.DetachedEvictions != 1 {
 			t.Fatal(st)
 		}
-		_, err := first.Recv(s.ctx)
+		_, err := first.receive(s.ctx)
 		if !errors.Is(err, session.SessionGone) {
 			t.Fatal(err)
 		}
@@ -305,7 +344,7 @@ func TestOfflineGrowthAndGrace(t *testing.T) {
 		s := startServer(t, WithGracePeriod(120*time.Millisecond))
 		a, ok, app := s.openPeer(t)
 		a.Close()
-		until(t, func() bool { return app.State() == session.StateDetached })
+		until(t, func() bool { return app.Stats().State == session.StateDetached })
 		r := s.dial(t)
 		s.send(t, r, resumeRequest(ok))
 		s.read(t, r, wire.ResumeOK)
@@ -402,7 +441,7 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 		a, _, app := s.openPeer(t)
 		s.send(t, a, wire.Control{Kind: wire.ACK})
 		s.send(t, a, wire.Control{Kind: wire.ACK})
-		until(t, func() bool { return app.State() == session.StateDetached })
+		until(t, func() bool { return app.Stats().State == session.StateDetached })
 		if app.ctx.Err() != nil {
 			t.Fatal("rate limit closed logical session")
 		}
@@ -443,8 +482,8 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 			s := startServer(t, WithLimits(limits))
 			old, ok, app := s.openPeer(t)
 			codec, _ := wire.NewDataCodec(8192, limits.MaxPlain, wire.None)
-			body, _ := codec.Prepare(session.Message{ID: 11})
-			if _, err := app.SendBatch(s.ctx, []session.Message{{ID: 21}, {ID: 22}}); err != nil {
+			body, _ := codec.Prepare([]byte{11})
+			if err := app.Session.(session.BatchSender).SendBatch(s.ctx, [][]byte{{21}, {22}}); err != nil {
 				t.Fatal(err)
 			}
 			s.send(t, old, wire.Control{Kind: wire.ACK})
@@ -462,7 +501,7 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 					}
 					if f.Control.Kind == wire.Data {
 						peerRx = f.Message.Seq
-						if peerRx != 1 || f.Message.ID != 21 {
+						if peerRx != 1 || !bytes.Equal(f.Message.Payload, []byte{21}) {
 							t.Fatal(f.Message)
 						}
 					}
@@ -473,9 +512,9 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 				until(t, func() bool { return app.Stats().Acked == 1 })
 			}
 			old.Close()
-			until(t, func() bool { return app.State() == session.StateDetached })
-			if n, err := app.TrySend(session.Message{ID: 23}); n != 3 || err != nil {
-				t.Fatal(n, err)
+			until(t, func() bool { return app.Stats().State == session.StateDetached })
+			if err := app.TrySend([]byte{23}); err != nil {
+				t.Fatal(err)
 			}
 			next := s.dial(t)
 			req := resumeRequest(ok)
@@ -497,8 +536,8 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			first, err := app.Recv(s.ctx)
-			if err != nil || first.Seq != 1 || first.ID != 11 {
+			first, err := app.receive(s.ctx)
+			if err != nil || !bytes.Equal(first, []byte{11}) {
 				t.Fatal(first, err)
 			}
 			// Wait for the receiver to reopen its single slot before the next DATA.
@@ -515,7 +554,7 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 					}
 				case wire.Data:
 					peerRx++
-					if frame.Message.Seq != peerRx || frame.Message.ID != 20+uint32(peerRx) {
+					if frame.Message.Seq != peerRx || !bytes.Equal(frame.Message.Payload, []byte{20 + byte(peerRx)}) {
 						t.Fatal("duplicate or missing message", frame.Message, peerRx)
 					}
 				}
@@ -523,13 +562,11 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 			if err := next.WriteData(s.ctx, body, 2, peerRx); err != nil {
 				t.Fatal(err)
 			}
-			second, err := app.Recv(s.ctx)
-			if err != nil || second.Seq != 2 {
+			second, err := app.receive(s.ctx)
+			if err != nil || !bytes.Equal(second, []byte{11}) {
 				t.Fatal(second, err)
 			}
-			if err := app.WaitAck(s.ctx, 3); err != nil {
-				t.Fatal(err)
-			}
+			until(t, func() bool { return app.Stats().Acked == 3 })
 		})
 	}
 }
@@ -539,11 +576,11 @@ func TestShutdownDeadlineWakesSendersAndRevokes(t *testing.T) {
 	l.SendMessages = 1
 	s := startServer(t, WithLimits(l))
 	raw, _, app := s.openPeer(t)
-	if _, err := app.TrySend(session.Message{ID: 1}); err != nil {
+	if err := app.TrySend(nil); err != nil {
 		t.Fatal(err)
 	}
 	blocked := make(chan error, 1)
-	go func() { _, err := app.Send(s.ctx, session.Message{ID: 2}); blocked <- err }()
+	go func() { blocked <- app.Send(s.ctx, nil) }()
 	drain, cancel := context.WithCancel(s.ctx)
 	defer cancel()
 	first, second := make(chan error, 1), make(chan error, 1)
@@ -564,8 +601,8 @@ func TestShutdownDeadlineWakesSendersAndRevokes(t *testing.T) {
 	if err := <-second; err != nil {
 		t.Fatal(err)
 	}
-	if err := app.WaitAck(s.ctx, 1); !errors.Is(err, session.Shutdown) || app.ctx.Err() == nil {
-		t.Fatal(err)
+	if st := app.Stats(); st.Acked != 0 || st.CloseReason != session.Shutdown || app.ctx.Err() == nil {
+		t.Fatal(st, app.ctx.Err())
 	}
 	for {
 		f, err := raw.ReadActive(s.ctx, nil)

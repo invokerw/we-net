@@ -22,7 +22,7 @@ func (b *activeBinding) advertise() {
 	wake(b.writer)
 }
 
-func (e *Engine) receive(b *activeBinding, m session.Received, now time.Time) bool {
+func (e *Engine) receive(b *activeBinding, m wire.Received, now time.Time) bool {
 	if m.Seq <= e.rx {
 		e.stats.Duplicates++
 		b.advertise()
@@ -80,13 +80,13 @@ func (e *Engine) resumeReceive(b *activeBinding) <-chan struct{} {
 	return nil
 }
 
-func (e *Engine) Recv(ctx context.Context) (session.Received, error) {
-	var dst [1]session.Received
+func (e *Engine) Recv(ctx context.Context) (wire.Received, error) {
+	var dst [1]wire.Received
 	_, err := e.RecvBatch(ctx, dst[:])
 	return dst[0], err
 }
 
-func (e *Engine) RecvBatch(ctx context.Context, dst []session.Received) (int, error) {
+func (e *Engine) RecvBatch(ctx context.Context, dst []wire.Received) (int, error) {
 	if len(dst) == 0 {
 		return 0, nil
 	}
@@ -96,11 +96,11 @@ func (e *Engine) RecvBatch(ctx context.Context, dst []session.Received) (int, er
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		if e.state == session.StateClosed {
-			return 0, e.reason
-		}
 		if e.queued != 0 {
 			break
+		}
+		if e.state == session.StateClosed {
+			return 0, e.reason
 		}
 		ch := e.recvChanged.watch()
 		e.mu.Unlock()
@@ -114,23 +114,37 @@ func (e *Engine) RecvBatch(ctx context.Context, dst []session.Received) (int, er
 	released := 0
 	for i := range n {
 		slot := e.recvSlot(e.rx - uint64(e.queued) + 1)
-		m := e.recv[slot]
-		released += cap(m.Payload)
-		payload := make([]byte, len(m.Payload))
-		copy(payload, m.Payload)
-		m.Payload = payload
-		dst[i] = m
-		e.recv[slot] = session.Received{}
+		// Decode gave the queue sole ownership. Transfer the payload to the consumer.
+		dst[i] = e.recv[slot]
+		released += cap(dst[i].Payload)
+		e.recv[slot] = wire.Received{}
 		e.queued--
 	}
 	e.recvBytes -= released
 	e.storageChanged()
 	e.recvBudget.release(released)
-	if e.paused {
+	if e.state == session.StateClosed {
+		if e.queued == 0 {
+			e.recv = nil
+		}
+	} else if e.paused {
 		e.resumeReceive(e.active)
 		if e.active != nil {
 			wake(e.active.timer)
 		}
 	}
 	return n, nil
+}
+
+// ReleaseReceived gives up the receive queue when its dispatcher exits or
+// when an initial login ends before it publishes a dispatcher.
+func (e *Engine) ReleaseReceived() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.discardReceived()
+}
+
+func (e *Engine) discardReceived() {
+	e.recvBudget.release(e.recvBytes)
+	e.recv, e.recvBytes, e.queued = nil, 0, 0
 }

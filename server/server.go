@@ -21,7 +21,6 @@ type Authenticator func(context.Context, []byte) (Principal, error)
 type Handler interface {
 	OnBoot(*Server)
 	OnShutdown(*Server)
-	OnSession(context.Context, Principal, session.Session)
 	OnStateChange(session.Session, session.State, session.State, error)
 }
 
@@ -29,7 +28,6 @@ type BuiltinHandler struct{}
 
 func (BuiltinHandler) OnBoot(*Server)                                                     {}
 func (BuiltinHandler) OnShutdown(*Server)                                                 {}
-func (BuiltinHandler) OnSession(context.Context, Principal, session.Session)              {}
 func (BuiltinHandler) OnStateChange(session.Session, session.State, session.State, error) {}
 
 type Stats struct {
@@ -48,10 +46,12 @@ type Stats struct {
 }
 
 type Server struct {
+	compression            bool
 	endpoints              []string
 	overrides              []transport.Driver
 	registry               *transport.Registry
 	handler                Handler
+	newCallbacks           func(Principal) session.Callbacks
 	authenticate           Authenticator
 	key                    *ecdh.PrivateKey
 	limits                 Limits
@@ -73,7 +73,7 @@ type Server struct {
 type Option func(*Server) error
 
 func New(opts ...Option) (*Server, error) {
-	s := &Server{handler: BuiltinHandler{}, limits: DefaultLimits(), grace: 120 * time.Second, logger: slog.Default()}
+	s := &Server{compression: true, handler: BuiltinHandler{}, limits: DefaultLimits(), grace: 120 * time.Second, logger: slog.Default()}
 	for _, opt := range opts {
 		if opt == nil {
 			return nil, errors.New("server: nil option")

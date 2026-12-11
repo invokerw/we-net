@@ -22,7 +22,7 @@ func DefaultLimits() Limits {
 }
 
 func (l Limits) Validate() error {
-	if l.ReplayMessages < 0 || l.MaxPlain < 1 || l.MaxPlain > 65497 || l.SendMessages < 1 || l.SendBytes < 1 || l.InflightMessages < 1 || l.InflightBytes < 1 || l.ReceiveMessages < 1 || l.ReceiveBytes < l.MaxPlain {
+	if l.ReplayMessages < 0 || l.MaxPlain < 1 || l.MaxPlain > 65501 || l.SendMessages < 1 || l.SendBytes < 1 || l.InflightMessages < 1 || l.InflightBytes < 1 || l.ReceiveMessages < 1 || l.ReceiveBytes < l.MaxPlain {
 		return errors.New("session: invalid receive limit or queue capacity")
 	}
 	return nil

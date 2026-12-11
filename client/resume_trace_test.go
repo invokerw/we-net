@@ -83,7 +83,7 @@ func (r *frameRelay) bridge(parent context.Context, index int, local transport.L
 		defer cancel()
 		for {
 			p, err := from.ReadFrame(ctx)
-			if err != nil || len(p) < 22 {
+			if err != nil || len(p) < 18 {
 				return
 			}
 			f := traceFrame{link: index, up: up, kind: wire.Kind(p[0]), seq: binary.BigEndian.Uint64(p[2:10]), ack: binary.BigEndian.Uint64(p[10:18])}

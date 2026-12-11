@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	hiVector      = "1000000000000000002a0000000000000012000000076869"
-	deflateVector = "1001000000000000002b00000000000000120000000702004b4c1c0523190000"
+	hiVector      = "1000000000000000002a00000000000000126869"
+	deflateVector = "1001000000000000002b000000000000001202004b4c1c0523190000"
 )
 
 func mustCodec(t testing.TB, local, peer int, compression Compression) *DataCodec {
@@ -46,10 +46,10 @@ func TestDesignVectors(t *testing.T) {
 	} {
 		frame := vector(t, tt.hex)
 		msg, ack, err := c.Decode(frame)
-		if err != nil || msg.Seq != tt.seq || msg.ID != 7 || ack != 18 || !bytes.Equal(msg.Payload, tt.payload) {
-			t.Fatalf("decode seq %d: id=%d seq=%d ack=%d len=%d err=%v", tt.seq, msg.ID, msg.Seq, ack, len(msg.Payload), err)
+		if err != nil || msg.Seq != tt.seq || ack != 18 || !bytes.Equal(msg.Payload, tt.payload) {
+			t.Fatalf("decode seq %d: seq=%d ack=%d len=%d err=%v", tt.seq, msg.Seq, ack, len(msg.Payload), err)
 		}
-		body, err := c.Prepare(session.Message{ID: msg.ID, Payload: msg.Payload})
+		body, err := c.Prepare(msg.Payload)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -75,15 +75,13 @@ func TestDesignVectors(t *testing.T) {
 }
 
 func TestDirectionalLimits(t *testing.T) {
-	client := mustCodec(t, 60*1024, 8*1024, Deflate)
-	server := mustCodec(t, 8*1024, 60*1024, Deflate)
-	for _, dir := range []struct {
-		sender, receiver *DataCodec
-		max              int
-	}{{client, server, 8 * 1024}, {server, client, 60 * 1024}} {
-		for _, noCompress := range []bool{true, false} {
-			msg := session.Message{ID: 1, Payload: bytes.Repeat([]byte{1}, dir.max), NoCompress: noCompress}
-			body, err := dir.sender.Prepare(msg)
+	for _, compression := range []Compression{None, Deflate} {
+		for _, limits := range [][2]int{{60 * 1024, 8 * 1024}, {8 * 1024, 60 * 1024}} {
+			local, limit := limits[0], limits[1]
+			sender := mustCodec(t, local, limit, compression)
+			receiver := mustCodec(t, limit, local, compression)
+			payload := bytes.Repeat([]byte{1}, limit)
+			body, err := sender.Prepare(payload)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -91,17 +89,17 @@ func TestDirectionalLimits(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, _, err := dir.receiver.Decode(frame)
-			if err != nil || !bytes.Equal(got.Payload, msg.Payload) {
-				t.Fatalf("receive at limit %d = %v", dir.max, err)
+			got, _, err := receiver.Decode(frame)
+			if err != nil || !bytes.Equal(got.Payload, payload) {
+				t.Fatalf("receive at limit %d = %v", limit, err)
 			}
-			msg.Payload = append(msg.Payload, 1)
-			if _, err := dir.sender.Prepare(msg); !errors.Is(err, session.ErrTooLarge) {
-				t.Fatalf("send above peer limit %d = %v", dir.max, err)
+			payload = append(payload, 1)
+			if _, err := sender.Prepare(payload); !errors.Is(err, session.ErrTooLarge) {
+				t.Fatalf("send above peer limit %d = %v", limit, err)
 			}
-			smaller := mustCodec(t, dir.max-1, MaxPlain, Deflate)
+			smaller := mustCodec(t, limit-1, MaxPlain, Deflate)
 			if _, ack, err := smaller.Decode(frame); !errors.Is(err, ErrInvalidFrame) || ack != 0 {
-				t.Fatalf("receive above local limit %d = %v", dir.max-1, err)
+				t.Fatalf("receive above local limit %d = %v", limit-1, err)
 			}
 		}
 	}
@@ -112,21 +110,21 @@ func TestDataBoundariesAndCompressionChoice(t *testing.T) {
 	random := make([]byte, 1024)
 	rand.New(rand.NewSource(42)).Read(random)
 	for _, tt := range []struct {
-		name       string
-		payload    []byte
-		noCompress bool
-		flag       byte
+		name        string
+		payload     []byte
+		compression Compression
+		flag        byte
 	}{
-		{"empty", nil, false, 0},
-		{"below threshold", make([]byte, 511), false, 0},
-		{"at threshold", make([]byte, 512), false, compressed},
-		{"incompressible", random, false, 0},
-		{"forbidden", make([]byte, 512), true, 0},
-		{"wire maximum", make([]byte, MaxPlain), true, 0},
+		{"empty", nil, Deflate, 0},
+		{"below threshold", make([]byte, 511), Deflate, 0},
+		{"at threshold", make([]byte, 512), Deflate, compressed},
+		{"incompressible", random, Deflate, 0},
+		{"forbidden", make([]byte, 512), None, 0},
+		{"wire maximum", make([]byte, MaxPlain), None, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			msg := session.Message{ID: 1, Payload: tt.payload, NoCompress: tt.noCompress}
-			data, err := c.Prepare(msg)
+			c := mustCodec(t, MaxPlain, MaxPlain, tt.compression)
+			data, err := c.Prepare(tt.payload)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -147,10 +145,7 @@ func TestDataBoundariesAndCompressionChoice(t *testing.T) {
 			}
 		})
 	}
-	if _, err := c.Prepare(session.Message{}); !errors.Is(err, session.ErrInvalidMessage) {
-		t.Fatalf("zero ID = %v", err)
-	}
-	body, err := c.Prepare(session.Message{ID: 1})
+	body, err := c.Prepare(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,9 +164,9 @@ func TestInvalidDataDoesNotExposeACK(t *testing.T) {
 	}
 	for name, patch := range map[string]func([]byte){
 		"control frame": func(f []byte) { f[0] = 0x11 }, "reserved flag": func(f []byte) { f[1] |= 0x80 },
-		"zero sequence": func(f []byte) { clear(f[2:10]) }, "zero ID": func(f []byte) { clear(f[18:22]) },
-		"short output": func(f []byte) { binary.BigEndian.PutUint16(f[22:24], 513) },
-		"long output":  func(f []byte) { binary.BigEndian.PutUint16(f[22:24], 511) },
+		"zero sequence": func(f []byte) { clear(f[2:10]) },
+		"short output":  func(f []byte) { binary.BigEndian.PutUint16(f[headerSize:headerSize+2], 513) },
+		"long output":   func(f []byte) { binary.BigEndian.PutUint16(f[headerSize:headerSize+2], 511) },
 	} {
 		f := bytes.Clone(zipped)
 		patch(f)
@@ -204,7 +199,7 @@ func FuzzDecodeData(f *testing.F) {
 			}
 			return
 		}
-		if msg.Seq == 0 || msg.ID == 0 || len(msg.Payload) > DefaultMaxPlain {
+		if msg.Seq == 0 || len(msg.Payload) > DefaultMaxPlain {
 			t.Fatal("accepted invalid DATA")
 		}
 	})

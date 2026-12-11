@@ -179,7 +179,7 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 			wake(b.timer)
 		}
 	case wire.Close:
-		e.terminate(f.Reason)
+		e.finish(f.Reason, f.Reason == session.Normal)
 		e.unbind(b, f.Reason)
 		e.mu.Unlock()
 		b.stop()
@@ -372,7 +372,7 @@ func (e *Engine) nextSequence(b *activeBinding) uint64 {
 
 func (e *Engine) prepare(b *activeBinding, job outbound) {
 	item := job.item
-	body, err := e.codec.Prepare(item.msg)
+	body, err := e.codec.Prepare(item.payload)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	item.preparing = false
@@ -382,7 +382,7 @@ func (e *Engine) prepare(b *activeBinding, job outbound) {
 		} else {
 			saved := item.stored - body.StoredBytes()
 			item.body, item.stored, item.prepared = body, body.StoredBytes(), true
-			item.msg = session.Message{}
+			item.payload = nil
 			e.releaseBytes(saved)
 		}
 	}

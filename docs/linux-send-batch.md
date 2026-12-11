@@ -16,7 +16,7 @@
 
 ## 游戏消息的时效性
 
-玩家输入、技能释放等消息生成后即可调用 `Send`。同一逻辑帧内，发给同一玩家的多条状态更新都已就绪时，可以把现有条目一次交给 `SendBatch`。`SendBatch` 按调用方传入的条数整批入队，容量不足时会等待整批所需的空间。本次对照中，等待第 16 条到期发生在压测器的发送调度阶段。[发送队列](../internal/protocol/sendbuf.go) · [压测调度](../cmd/wenetbench/traffic.go)
+玩家输入、技能释放等消息生成后即可调用 `Send`。同一逻辑帧内，发给同一玩家的多条状态更新都已就绪时，可以通过可选接口 `session.BatchSender` 将这些更新一次交给 `SendBatch`。`SendBatch` 按调用方传入的条数整批入队，容量不足时会等待整批所需的空间。本次对照中，等待第 16 条到期发生在压测器的发送调度阶段。[发送队列](../internal/protocol/sendbuf.go) · [压测调度](../cmd/wenetbench/traffic.go)
 
 待评审的 TCP 合并写方案只取同一连接上已就绪的记录。队列中只有一条就立即写出，有多条时按序合并，并限制单次写入的字节数。评估时以现有逐条写为基线，分别测量空闲后首条输入的回显 p99，以及同一发送方向已有突发流量时一条关键消息的回显 p99。两组都从关键消息生成时计时，同时记录每条业务消息的 `write` 次数。[协议写循环](../internal/protocol/active.go) · [TCP 记录写入](../transport/internal/stream/link.go)
 

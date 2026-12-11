@@ -4,75 +4,42 @@ package session
 import (
 	"context"
 	"errors"
-	"time"
 )
 
 type ID [16]byte
 
-type Message struct {
-	ID         uint32 // Nonzero application message ID.
-	Payload    []byte
-	NoCompress bool
+// Callbacks run serially for one logical session, independently of protocol I/O.
+// OnOpen runs once. Its context lives through link recovery and is cancelled
+// at logical close. OnMessage receives one decoded payload in order, which
+// the application may retain or modify. Returning an error ends this session
+// and passes the error to OnClose. OnClose receives nil on a normal close.
+// Callbacks may be left nil.
+type Callbacks struct {
+	OnOpen    func(context.Context, Session)
+	OnMessage func(context.Context, Session, []byte) error
+	OnClose   func(Session, error)
 }
-
-// Received owns its payload. The caller may retain and modify it across reads.
-type Received struct {
-	Seq     uint64
-	ID      uint32
-	Payload []byte
-}
-
-type Codec interface {
-	Marshal(msg Message) ([]byte, error)
-	Unmarshal(id uint32, payload []byte) (any, error)
-}
-
-type State uint8
-
-const (
-	StateOpening State = iota + 1
-	StateActive
-	StateDetached
-	StateResuming
-	StateClosed
-)
 
 var (
-	ErrInvalidMessage = errors.New("session: invalid message ID")
-	ErrTooLarge       = errors.New("session: message or batch exceeds capacity")
-	ErrWouldBlock     = errors.New("session: no send capacity available")
-	ErrInvalidSeq     = errors.New("session: invalid sequence number")
+	ErrTooLarge   = errors.New("session: message or batch exceeds capacity")
+	ErrWouldBlock = errors.New("session: no send capacity available")
 )
 
-type Stats struct {
-	Sent         uint64        `json:"sent"`
-	Acked        uint64        `json:"acked"`
-	Retransmits  uint64        `json:"retransmits"`
-	Received     uint64        `json:"received"`
-	Duplicates   uint64        `json:"duplicates"`
-	Inflight     uint64        `json:"inflight"`
-	SendBufBytes uint64        `json:"send_buf_bytes"`
-	RecvBufBytes uint64        `json:"recv_buf_bytes"`
-	RTT          time.Duration `json:"rtt"`
-}
-
 // Session survives changes of the underlying link. Sends may be concurrent.
-// Recv and RecvBatch share one FIFO consumer.
+// Incoming messages are delivered through OnMessage.
 type Session interface {
 	ID() ID
-	State() State
-	// Send copies the payload into the send buffer and returns its sequence number.
-	Send(ctx context.Context, msg Message) (uint64, error)
-	// SendBatch commits the entire batch in order or consumes no sequence numbers.
-	SendBatch(ctx context.Context, msgs []Message) (firstSeq uint64, err error)
-	// TrySend returns ErrWouldBlock when waiting for capacity would be necessary.
-	TrySend(msg Message) (uint64, error)
-	// WaitAck waits until the peer has enqueued the message.
-	WaitAck(ctx context.Context, seq uint64) error
-	Recv(ctx context.Context) (Received, error)
-	// RecvBatch waits for one message, then fills dst with available messages.
-	// An empty dst returns immediately.
-	RecvBatch(ctx context.Context, dst []Received) (n int, err error)
+	// Send copies one payload into the local queue, waiting for capacity or ctx.
+	Send(ctx context.Context, payload []byte) error
+	// TrySend returns ErrWouldBlock immediately when sending would wait for capacity.
+	TrySend(payload []byte) error
+	// Close stops new sends and waits for the peer to admit queued messages.
+	// If ctx expires during the drain, Close ends the session and returns ctx.Err().
 	Close(ctx context.Context) error
-	Stats() Stats
+}
+
+// BatchSender is an optional Session capability. SendBatch copies the whole
+// batch into the queue in order, or returns an error without enqueuing any of it.
+type BatchSender interface {
+	SendBatch(ctx context.Context, payloads [][]byte) error
 }

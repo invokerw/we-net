@@ -6,14 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/invokerw/we-net/session"
 )
 
 // Control and measurement records are application messages, carried by the
 // same authenticated session as the traffic under test.
 const (
-	startMsg uint32 = iota + 1
+	startMsg byte = iota + 1
 	readyMsg
 	uploadMsg
 	echoMsg
@@ -23,7 +21,7 @@ const (
 	probeMsg
 	sampleMsg
 )
-const benchVersion = 1
+const benchVersion = 2
 const headerBytes = 21
 const maxPayload = 60 * 1024
 
@@ -85,11 +83,14 @@ func mix(x uint64) uint64 {
 	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
 	return x ^ (x >> 31)
 }
-func (w workload) fill(dst []byte, seq uint64, kind uint32) {
-	binary.BigEndian.PutUint64(dst, w.Run)
-	binary.BigEndian.PutUint32(dst[8:], w.Player)
-	binary.BigEndian.PutUint64(dst[12:], seq)
-	dst[20] = byte(kind)
+func (w workload) fill(dst []byte, seq uint64, kind byte) {
+	dst[0] = kind
+	binary.BigEndian.PutUint64(dst[1:], w.Run)
+	binary.BigEndian.PutUint32(dst[9:], w.Player)
+	binary.BigEndian.PutUint64(dst[13:], seq)
+	if kind == echoMsg {
+		kind = uploadMsg // Echo retains the upload payload and changes only its type.
+	}
 	body := dst[headerBytes:]
 	state := mix(w.Seed ^ uint64(w.Player)<<32 ^ seq ^ uint64(kind)<<56)
 	if w.Pattern == "repeated" || (w.Pattern == "mixed" && seq%2 == 0) {
@@ -109,10 +110,10 @@ func (w workload) fill(dst []byte, seq uint64, kind uint32) {
 		v >>= 8
 	}
 }
-func (w workload) message(seq uint64, kind uint32) session.Message {
+func (w workload) message(seq uint64, kind byte) []byte {
 	b := make([]byte, w.Payload)
 	w.fill(b, seq, kind)
-	return session.Message{ID: kind, Payload: b, NoCompress: w.Compression == "none"}
+	return b
 }
 
 // Normal streams retain just a contiguous prefix. Only misordered sequences
@@ -134,7 +135,7 @@ type issue struct {
 	Detail    string `json:"detail"`
 }
 
-func (a *audit) check(w workload, payload, scratch []byte, kind uint32, dir string) *issue {
+func (a *audit) check(w workload, payload, scratch []byte, kind byte, dir string) *issue {
 	a.Received++
 	seq := a.prefix + 1
 	bad := func(detail string) *issue { return &issue{w.Player, dir, seq, detail} }
@@ -142,7 +143,7 @@ func (a *audit) check(w workload, payload, scratch []byte, kind uint32, dir stri
 		a.Corrupt++
 		return bad("payload length")
 	}
-	seq = binary.BigEndian.Uint64(payload[12:])
+	seq = binary.BigEndian.Uint64(payload[13:])
 	if seq == 0 || seq > w.count() {
 		a.Corrupt++
 		return bad("sequence outside planned range")

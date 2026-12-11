@@ -91,7 +91,8 @@ func (c *Client) run(initial context.Context, l *login) {
 		err = initial.Err()
 	}
 	if err == nil {
-		l.result = l.id.engine
+		l.result = l.id.engine.Session()
+		go l.id.engine.RunCallbacks(c.callbacks)
 		close(l.ready)
 	}
 	c.mu.Unlock()
@@ -147,6 +148,9 @@ func (c *Client) run(initial context.Context, l *login) {
 
 func (c *Client) forgetLocked(l *login) {
 	if l.id != nil {
+		if l.result == nil {
+			l.id.engine.ReleaseReceived()
+		}
 		s := l.id.engine.Stats()
 		c.totals.Retransmits += s.Retransmits
 		c.totals.Duplicates += s.Duplicates
@@ -160,14 +164,18 @@ func (c *Client) Close(ctx context.Context) error {
 	c.mu.Lock()
 	c.closed = true
 	l, e := c.current, c.engine
-	if l != nil {
+	published := l != nil && l.result != nil
+	if l != nil && !published {
 		l.cancel()
 	}
 	c.mu.Unlock()
-	if e != nil {
-		if err := e.Close(ctx); err != nil {
-			return err
+	if published {
+		drainErr := e.Session().Close(ctx)
+		joinErr := e.WaitForClose(ctx, l.done)
+		if drainErr != nil {
+			return drainErr
 		}
+		return joinErr
 	}
 	if l != nil {
 		select {

@@ -82,7 +82,7 @@ func (b *Binding) ReadCandidate(ctx context.Context, expected ...wire.Kind) (wir
 // ActiveFrame uses Control.Kind and Control.Ack for all kinds. DATA also owns Message.
 type ActiveFrame struct {
 	Control wire.Control
-	Message session.Received
+	Message wire.Received
 }
 
 func (b *Binding) ReadActive(ctx context.Context, c *wire.DataCodec) (ActiveFrame, error) {

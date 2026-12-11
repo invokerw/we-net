@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 
+	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 )
 
@@ -44,6 +45,15 @@ func WithReconnect(p ReconnectPolicy) Option {
 	}
 }
 
+// WithCompression allows DEFLATE during session negotiation. The default is true.
+// Disabling it at either endpoint selects uncompressed DATA in both directions.
+func WithCompression(enabled bool) Option {
+	return func(c *Client) error {
+		c.compression = enabled
+		return nil
+	}
+}
+
 func WithLimits(l Limits) Option {
 	return func(c *Client) error {
 		if err := l.Validate(); err != nil {
@@ -60,6 +70,14 @@ func WithTLSConfig(cfg *tls.Config) Option {
 			return errors.New("client: nil TLS config")
 		}
 		c.tls = cfg.Clone()
+		return nil
+	}
+}
+
+// WithCallbacks sets the application callbacks for each logical session.
+func WithCallbacks(cb session.Callbacks) Option {
+	return func(c *Client) error {
+		c.callbacks = cb
 		return nil
 	}
 }

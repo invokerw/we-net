@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -26,14 +27,14 @@ func TestAudit(t *testing.T) {
 	a := audit{}
 	scratch := make([]byte, w.Payload)
 	check := func(seq uint64) *issue {
-		return a.check(w, w.message(seq, uploadMsg).Payload, scratch, uploadMsg, "upload")
+		return a.check(w, w.message(seq, uploadMsg), scratch, uploadMsg, "upload")
 	}
 	if check(1) != nil || check(3).Sequence != 2 || check(2).Detail != "out of order" || check(2).Detail != "duplicate" || check(4) != nil {
 		t.Fatal(a)
 	}
 	wrong := w
 	wrong.Player++
-	if p := a.check(w, wrong.message(4, uploadMsg).Payload, scratch, uploadMsg, "upload"); p == nil || p.Detail != "payload content or identity" {
+	if p := a.check(w, wrong.message(4, uploadMsg), scratch, uploadMsg, "upload"); p == nil || p.Detail != "payload content or identity" {
 		t.Fatal(p)
 	}
 	if a.Unique != 4 || a.Duplicates != 1 || a.Reordered != 1 || a.Gaps != 1 || a.Corrupt != 1 || a.prefix != 4 {
@@ -44,23 +45,25 @@ func TestAudit(t *testing.T) {
 // Track which public send method the benchmark exercises for each burst.
 type recordedSends struct {
 	session.Session
-	tail    uint64
+	tail    atomic.Uint64
 	singles int
 	batches []int
 }
 
-func (s *recordedSends) Send(context.Context, session.Message) (uint64, error) {
+func (s *recordedSends) Send(context.Context, []byte) error {
 	s.singles++
-	s.tail++
-	return s.tail, nil
+	s.tail.Add(1)
+	return nil
 }
-func (s *recordedSends) SendBatch(_ context.Context, msgs []session.Message) (uint64, error) {
-	first := s.tail + 1
+func (s *recordedSends) SendBatch(_ context.Context, msgs [][]byte) error {
 	s.batches = append(s.batches, len(msgs))
-	s.tail += uint64(len(msgs))
-	return first, nil
+	s.tail.Add(uint64(len(msgs)))
+	return nil
 }
-func (*recordedSends) WaitAck(context.Context, uint64) error { return nil }
+func (s *recordedSends) Stats() session.Stats {
+	n := s.tail.Load()
+	return session.Stats{Enqueued: n, Acked: n}
+}
 
 func TestUploadBurst(t *testing.T) {
 	for _, batch := range []int{1, 16} {
@@ -68,7 +71,7 @@ func TestUploadBurst(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				w := workload{Duration: 2125 * time.Millisecond, Rate: 8, Payload: 64, Batch: batch, UploadBurst: 16}
 				s := &recordedSends{}
-				f := newSender(t.Context(), s)
+				f := newSender(t.Context(), newBenchSession(s, nil))
 				start := time.Now()
 				err := generate(t.Context(), w, f, start, uploadMsg, func(tail uint64) {
 					due := w.offset(16)

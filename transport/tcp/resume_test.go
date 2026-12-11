@@ -54,7 +54,7 @@ type truncateConn struct {
 }
 
 func (c *truncateConn) Write(p []byte) (int, error) {
-	const record = 22 + 16 + 73 // DATA header, Noise tag, test payload
+	const record = 18 + 16 + 73 // DATA header, Noise tag, test payload
 	if len(p) == record+2 && int(binary.BigEndian.Uint16(p)) == record {
 		n, err := c.Conn.Write(p[:len(p)/2])
 		c.written <- n
@@ -67,15 +67,6 @@ func (c *truncateConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
-type truncateHandler struct {
-	server.BuiltinHandler
-	session chan session.Session
-}
-
-func (h truncateHandler) OnSession(_ context.Context, _ server.Principal, s session.Session) {
-	h.session <- s
-}
-
 func TestResumePartialTCPWrite(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -84,8 +75,15 @@ func TestResumePartialTCPWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := &truncateDriver{Driver: tcp.New(), listening: make(chan string, 1), written: make(chan int, 1)}
-	h := truncateHandler{session: make(chan session.Session, 1)}
-	s, err := server.New(server.WithDriver(d), server.WithListen("tcp://127.0.0.1:0"), server.WithServerKey(key), server.WithHandler(h), server.WithAuthenticator(func(context.Context, []byte) (server.Principal, error) {
+	opened := make(chan session.Session, 1)
+	messages := make(chan []byte, 1)
+	callbacks := func(server.Principal) session.Callbacks {
+		return session.Callbacks{
+			OnOpen:    func(_ context.Context, s session.Session) { opened <- s },
+			OnMessage: func(_ context.Context, _ session.Session, payload []byte) error { messages <- payload; return nil },
+		}
+	}
+	s, err := server.New(server.WithDriver(d), server.WithListen("tcp://127.0.0.1:0"), server.WithServerKey(key), server.WithCallbacks(callbacks), server.WithAuthenticator(func(context.Context, []byte) (server.Principal, error) {
 		return server.Principal{PlayerID: "player"}, nil
 	}))
 	if err != nil {
@@ -123,13 +121,13 @@ func TestResumePartialTCPWrite(t *testing.T) {
 	}
 	var remote session.Session
 	select {
-	case remote = <-h.session:
+	case remote = <-opened:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
 	payload := bytes.Repeat([]byte{7}, 73)
-	if seq, err := local.Send(ctx, session.Message{ID: 7, Payload: payload}); seq != 1 || err != nil {
-		t.Fatal(seq, err)
+	if err := local.Send(ctx, payload); err != nil {
+		t.Fatal(err)
 	}
 	var n int
 	select {
@@ -137,22 +135,25 @@ func TestResumePartialTCPWrite(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	m, err := remote.Recv(ctx)
-	if err != nil || m.Seq != 1 || m.ID != 7 || !bytes.Equal(m.Payload, payload) {
-		t.Fatal(m, err)
+	select {
+	case m := <-messages:
+		if !bytes.Equal(m, payload) {
+			t.Fatal(m)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
-	if err := local.WaitAck(ctx, 1); err != nil {
-		t.Fatal(err)
-	}
-	for local.Stats().Retransmits == 0 {
+	sent := local.(session.Diagnostics)
+	received := remote.(session.Diagnostics)
+	for sent.Stats().Retransmits == 0 || sent.Stats().Acked != 1 {
 		select {
 		case <-time.After(time.Millisecond):
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
 	}
-	if n != 56 || c.Stats().ResumeSuccesses != 1 || s.Stats().ResumeSuccesses != 1 || local.Stats().Retransmits != 1 || remote.Stats().Duplicates != 0 || local.ID() != remote.ID() {
-		t.Fatal(n, c.Stats(), remote.Stats())
+	if n != 54 || c.Stats().ResumeSuccesses != 1 || s.Stats().ResumeSuccesses != 1 || sent.Stats().Retransmits != 1 || received.Stats().Duplicates != 0 || local.ID() != remote.ID() {
+		t.Fatal(n, c.Stats(), received.Stats())
 	}
-	t.Logf("original TCP write=%d/113 bytes, C->S delivered=[%d] replay writes=%d, S->C replay writes=%d", n, m.Seq, local.Stats().Retransmits, remote.Stats().Retransmits)
+	t.Logf("original TCP write=%d/109 bytes, C->S delivered=[%d] replay writes=%d, S->C replay writes=%d", n, received.Stats().Received, sent.Stats().Retransmits, received.Stats().Retransmits)
 }

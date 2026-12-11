@@ -69,7 +69,7 @@ func (c runConfig) validate() error {
 type player struct {
 	id    uint32
 	c     *client.Client
-	s     session.Session
+	s     *benchSession
 	route *route
 }
 
@@ -79,7 +79,8 @@ func connectPlayer(ctx context.Context, c runConfig, key *ecdh.PublicKey, run ui
 		limits.ReceiveMessages = c.ReceiveSlots
 	}
 	p := &player{id: id}
-	opts := []client.Option{client.WithEndpoints(c.Endpoints...), client.WithServerPublicKey(key), client.WithLimits(limits), client.WithCredentials(func(context.Context) ([]byte, error) { return credential(run, id), nil })}
+	q := newInbox(0)
+	opts := []client.Option{client.WithCompression(c.Compression == "deflate"), client.WithCallbacks(q.callbacks()), client.WithEndpoints(c.Endpoints...), client.WithServerPublicKey(key), client.WithLimits(limits), client.WithCredentials(func(context.Context) ([]byte, error) { return credential(run, id), nil })}
 	if id != 0 && (c.Scenario == "resume" || c.Scenario == "mixed") {
 		r := &route{endpoints: c.Endpoints, events: make(chan recoveryEvent, 1)}
 		p.route = r
@@ -107,11 +108,12 @@ func connectPlayer(ctx context.Context, c runConfig, key *ecdh.PublicKey, run ui
 	}
 	dial, cancel := context.WithTimeout(ctx, c.ConnectTimeout)
 	defer cancel()
-	p.s, err = p.c.Connect(dial)
+	s, err := p.c.Connect(dial)
 	if err != nil {
 		p.close()
 		return nil, err
 	}
+	p.s = newBenchSession(s, q)
 	return p, nil
 }
 func (p *player) close() {
@@ -142,9 +144,9 @@ func (p *player) consume(ctx context.Context, w workload, start time.Time, pause
 		r.pausedBytes = p.s.Stats().RecvBufBytes
 	}
 	scratch := make([]byte, w.Payload)
-	buf := make([]session.Received, max(16, w.Batch))
+	buf := make([][]byte, max(16, w.Batch))
 	for {
-		n, err := p.s.RecvBatch(ctx, buf)
+		n, err := p.s.readBatch(ctx, buf)
 		if err != nil {
 			r.err = err
 			return
@@ -152,15 +154,15 @@ func (p *player) consume(ctx context.Context, w workload, start time.Time, pause
 		now := time.Now()
 		for i, m := range buf[:n] {
 			var bad *issue
-			switch m.ID {
+			switch m[0] {
 			case echoMsg:
 				if !w.hasUpload() {
 					r.err = errors.New("unexpected echo")
 					return
 				}
-				bad = r.echo.check(w, m.Payload, scratch, uploadMsg, "echo")
+				bad = r.echo.check(w, m, scratch, echoMsg, "echo")
 				if bad == nil {
-					seq := binary.BigEndian.Uint64(m.Payload[12:])
+					seq := binary.BigEndian.Uint64(m[13:])
 					r.echoLatency.add(now.Sub(start.Add(w.offset(seq))))
 				}
 			case pushMsg:
@@ -168,16 +170,16 @@ func (p *player) consume(ctx context.Context, w workload, start time.Time, pause
 					r.err = errors.New("unexpected push")
 					return
 				}
-				bad = r.push.check(w, m.Payload, scratch, pushMsg, "push")
+				bad = r.push.check(w, m, scratch, pushMsg, "push")
 			case resultMsg:
-				r.err = json.Unmarshal(m.Payload, &r.receipt)
+				r.err = json.Unmarshal(m[1:], &r.receipt)
 				r.gotReceipt = r.err == nil
 				if i != n-1 {
 					r.err = errors.New("records after final receipt")
 				}
 				return
 			default:
-				r.err = fmt.Errorf("unexpected message %d", m.ID)
+				r.err = fmt.Errorf("unexpected message %d", m[0])
 				return
 			}
 			if r.first == nil {
@@ -244,7 +246,7 @@ func (p *player) cycle(ctx context.Context, w workload, start time.Time, every t
 		// Snapshot the send tail at Active, so messages enqueued while detached
 		// are included and new traffic cannot move the drain target.
 		if seq := tail.Load(); seq > 0 {
-			if err := p.s.WaitAck(ctx, seq); err != nil {
+			if err := p.s.waitAcknowledged(ctx, seq); err != nil {
 				r.err = err
 				return
 			}
@@ -334,7 +336,7 @@ func (p *player) play(parent context.Context, c runConfig, w workload) (o outcom
 	if o.rec.err != nil {
 		o.fail("resume", tail.Load(), o.rec.err)
 	}
-	_, finishErr := p.s.Send(ctx, session.Message{ID: finishMsg})
+	finishErr := p.s.Send(ctx, []byte{finishMsg})
 	if finishErr != nil {
 		cancel()
 	}

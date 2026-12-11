@@ -189,7 +189,7 @@ func transfer(t *testing.T, ctx context.Context, cb, sb *protocol.Binding, clien
 		tx, rx   *wire.DataCodec
 		max      int
 	}{{cb, sb, clientData, serverData, 8192}, {sb, cb, serverData, clientData, 61440}} {
-		for i, msg := range []session.Message{{ID: 1}, {ID: 2, Payload: bytes.Repeat([]byte{'a'}, dir.max)}, {ID: 3, Payload: bytes.Repeat([]byte{'b'}, dir.max), NoCompress: true}} {
+		for i, msg := range [][]byte{nil, bytes.Repeat([]byte{'a'}, dir.max), bytes.Repeat([]byte{'b'}, dir.max)} {
 			seq := firstSeq + uint64(i)
 			data, err := dir.tx.Prepare(msg)
 			if err != nil {
@@ -199,11 +199,11 @@ func transfer(t *testing.T, ctx context.Context, cb, sb *protocol.Binding, clien
 				t.Fatal(err)
 			}
 			got, err := dir.to.ReadActive(ctx, dir.rx)
-			if err != nil || got.Control.Ack != firstSeq-1 || got.Message.Seq != seq || got.Message.ID != msg.ID || !bytes.Equal(got.Message.Payload, msg.Payload) {
+			if err != nil || got.Control.Ack != firstSeq-1 || got.Message.Seq != seq || !bytes.Equal(got.Message.Payload, msg) {
 				t.Fatalf("DATA %d: %v", seq, err)
 			}
 		}
-		if _, err := dir.tx.Prepare(session.Message{ID: 3, Payload: make([]byte, dir.max+1)}); !errors.Is(err, session.ErrTooLarge) {
+		if _, err := dir.tx.Prepare(make([]byte, dir.max+1)); !errors.Is(err, session.ErrTooLarge) {
 			t.Fatal("send limit", err)
 		}
 	}

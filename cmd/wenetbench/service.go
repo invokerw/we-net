@@ -64,12 +64,34 @@ type receipt struct {
 	First         *issue    `json:"first_error,omitempty"`
 }
 
-func (h *service) OnSession(ctx context.Context, p server.Principal, s session.Session) {
-	defer s.Close(context.Background())
+func (h *service) callbacks(p server.Principal) session.Callbacks {
+	q := newInbox(16) // one maximum echo batch
+	cb := q.callbacks()
+	done := make(chan struct{})
+	cb.OnOpen = func(ctx context.Context, s session.Session) {
+		go func() {
+			defer close(done)
+			h.runSession(ctx, p, newBenchSession(s, q))
+		}()
+	}
+	closeInbox := cb.OnClose
+	cb.OnClose = func(s session.Session, cause error) {
+		closeInbox(s, cause)
+		<-done
+	}
+	return cb
+}
+
+func (h *service) runSession(ctx context.Context, p server.Principal, s *benchSession) {
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		_ = s.Close(closeCtx)
+	}()
 	if p.PlayerID == "0" {
 		for {
-			req, err := s.Recv(ctx)
-			if err != nil || req.ID != probeMsg {
+			req, err := s.read(ctx)
+			if err != nil || req[0] != probeMsg {
 				return
 			}
 			if sendJSON(ctx, s, sampleMsg, h.sample()) != nil {
@@ -111,26 +133,27 @@ func (h *service) OnSession(ctx context.Context, p server.Principal, s session.S
 	if echoBatch == 0 {
 		echoBatch = w.Batch
 	}
-	buf := make([]session.Received, echoBatch)
+	buf := make([][]byte, echoBatch)
 	for {
-		n, err := s.RecvBatch(play, buf)
+		n, err := s.readBatch(play, buf)
 		if err != nil {
 			return
 		}
-		var replies []session.Message
+		var replies [][]byte
 		finished := false
 		for _, m := range buf[:n] {
-			if m.ID == finishMsg && !finished {
+			if m[0] == finishMsg && !finished {
 				finished = true
 				continue
 			}
-			if finished || m.ID != uploadMsg || !w.hasUpload() {
+			if finished || m[0] != uploadMsg || !w.hasUpload() {
 				return
 			}
-			if problem := r.Upload.check(w, m.Payload, scratch, uploadMsg, "upload"); r.First == nil {
+			if problem := r.Upload.check(w, m, scratch, uploadMsg, "upload"); r.First == nil {
 				r.First = problem
 			}
-			replies = append(replies, session.Message{ID: echoMsg, Payload: m.Payload, NoCompress: w.Compression == "none"})
+			m[0] = echoMsg
+			replies = append(replies, m)
 		}
 		if len(replies) > 0 {
 			echo.totals.Planned += uint64(len(replies))
@@ -142,13 +165,8 @@ func (h *service) OnSession(ctx context.Context, p server.Principal, s session.S
 			break
 		}
 	}
-	// Echo and push producers have stopped before the receipt is emitted. Their
-	// last WaitAck proves the receiver admitted every preceding outbound record.
+	// Join the cumulative ACK observers before publishing the receipt.
 	<-pushDone
-	if echo.last != 0 && s.WaitAck(play, echo.last) != nil {
-		return
-	}
-	// Close and join the ACK observer before reading its histogram and totals.
 	echo.finish()
 	r.UploadThrough = r.Upload.prefix
 	r.Echo = echo.totals
@@ -157,13 +175,9 @@ func (h *service) OnSession(ctx context.Context, p server.Principal, s session.S
 	if err != nil {
 		return
 	}
-	seq, err := s.Send(play, session.Message{ID: resultMsg, Payload: data})
-	if err == nil {
-		_ = s.WaitAck(play, seq)
-	}
-	// The client consumes the queued receipt before closing its session.
-	if err == nil {
-		_, _ = s.Recv(play)
+	// The client closes the session after consuming the receipt.
+	if err := s.Send(play, append([]byte{resultMsg}, data...)); err == nil {
+		_, _ = s.read(play)
 	}
 }
 
@@ -203,7 +217,7 @@ func serve(ctx context.Context, c serveConfig, ready func([]string), output io.W
 			seen[d.Scheme()] = true
 		}
 	}
-	opts = append(opts, server.WithListen(c.listen...), server.WithServerKey(key), server.WithHandler(h), server.WithAuthenticator(benchAuth), server.WithLimits(c.limits))
+	opts = append(opts, server.WithListen(c.listen...), server.WithServerKey(key), server.WithHandler(h), server.WithCallbacks(h.callbacks), server.WithAuthenticator(benchAuth), server.WithLimits(c.limits))
 	h.srv, err = server.New(opts...)
 	if err != nil {
 		return err

@@ -11,12 +11,11 @@ import (
 
 	"github.com/invokerw/we-net/client"
 	"github.com/invokerw/we-net/server"
-	"github.com/invokerw/we-net/session"
 )
 
 // The monitor has its own session so slow business consumers cannot stall it.
-func probe(ctx context.Context, s session.Session) (v snapshot, err error) {
-	if _, err = s.Send(ctx, session.Message{ID: probeMsg}); err == nil {
+func probe(ctx context.Context, s *benchSession) (v snapshot, err error) {
+	if err = s.Send(ctx, []byte{probeMsg}); err == nil {
 		err = receiveJSON(ctx, s, sampleMsg, &v)
 	}
 	if err == nil && v.Version != benchVersion {
@@ -57,7 +56,7 @@ type observation struct {
 	err    error
 }
 
-func monitor(ctx context.Context, s session.Session, timeout time.Duration, done <-chan struct{}, out chan<- observation) {
+func monitor(ctx context.Context, s *benchSession, timeout time.Duration, done <-chan struct{}, out chan<- observation) {
 	defer close(out)
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()

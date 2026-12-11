@@ -21,7 +21,6 @@ type ActiveLink interface {
 }
 
 var _ ActiveLink = (*Binding)(nil)
-var _ session.Session = (*Engine)(nil)
 
 // Engine owns one endpoint of both ordered streams. The mutex is the commit
 // point for enqueue, acknowledgement, quota accounting and binding changes.
@@ -37,7 +36,7 @@ type Engine struct {
 	running                int // includes retired bindings finishing I/O
 	idle                   notification
 	lifecycle              lifecycle
-	draining               bool
+	drainReason            session.Reason
 
 	tx                       []*sendEntry
 	txLast, txTried, txAck   uint64
@@ -46,8 +45,9 @@ type Engine struct {
 	sendBytes, inflightBytes int
 	entries                  int // includes ring entries pinned by retiring writers
 	sendChanged              notification
+	ackChanged               notification
 
-	recv              []session.Received
+	recv              []wire.Received
 	rx                uint64
 	queued, recvBytes int
 	paused            bool
@@ -80,7 +80,7 @@ func NewEngine(id session.ID, limits session.Limits, codec *wire.DataCodec, send
 		id: id, limits: limits, codec: codec, state: session.StateOpening,
 		sendBudget: sendBudget, recvBudget: recvBudget,
 		tx:   make([]*sendEntry, max(limits.SendMessages, limits.ReplayMessages)),
-		recv: make([]session.Received, limits.ReceiveMessages),
+		recv: make([]wire.Received, limits.ReceiveMessages),
 	}, nil
 }
 
@@ -103,7 +103,12 @@ func (e *Engine) Cursors() Cursors {
 func (e *Engine) Stats() session.Stats {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.statsLocked()
+}
+
+func (e *Engine) statsLocked() session.Stats {
 	s := e.stats
+	s.State, s.CloseReason, s.Enqueued = e.state, e.reason, e.txLast
 	s.Acked, s.Received = e.txAck, e.rx
 	s.SendBufBytes, s.RecvBufBytes = uint64(e.sendBytes), uint64(e.recvBytes)
 	if e.state != session.StateClosed {
@@ -179,7 +184,7 @@ func (e *Engine) Detach() {
 func (e *Engine) unbind(b *activeBinding, cause error) {
 	if e.active == b {
 		e.active = nil
-		if e.draining {
+		if e.drainReason == session.Shutdown {
 			e.terminate(session.Shutdown)
 		} else if e.state != session.StateClosed {
 			e.detach(cause)
@@ -197,6 +202,12 @@ func (e *Engine) disconnect(b *activeBinding, cause error) {
 // terminate wakes business callers immediately. The writer and timer own the
 // bounded best-effort CLOSE exchange, independently of the application queues.
 func (e *Engine) terminate(reason session.Reason) {
+	e.finish(reason, false)
+}
+
+// An orderly peer CLOSE follows the last inbound DATA on the same link.
+// Leave that backlog with the receiver until its callbacks have consumed it.
+func (e *Engine) finish(reason session.Reason, deliverReceived bool) {
 	if e.state == session.StateClosed {
 		return
 	}
@@ -207,11 +218,13 @@ func (e *Engine) terminate(reason session.Reason) {
 			e.releaseEntry(item)
 		}
 	}
-	e.tx, e.recv = nil, nil
-	e.recvBudget.release(e.recvBytes)
-	e.recvBytes, e.queued, e.inflightBytes = 0, 0, 0
+	e.tx, e.inflightBytes = nil, 0
+	if !deliverReceived || e.queued == 0 {
+		e.discardReceived()
+	}
 	e.sendChanged.wake()
 	e.recvChanged.wake()
+	e.ackChanged.wake()
 	if b := e.active; b != nil {
 		b.closeBy = time.Now().Add(closeGrace)
 		wake(b.writer)
@@ -219,12 +232,18 @@ func (e *Engine) terminate(reason session.Reason) {
 	}
 }
 
+// Close also releases unread inbound DATA when disposing of a raw engine.
 func (e *Engine) Close(ctx context.Context) error {
-	return e.End(ctx, session.Normal)
+	err := e.End(ctx, session.Normal)
+	e.ReleaseReceived()
+	return err
 }
 
 func (e *Engine) End(ctx context.Context, reason session.Reason) error {
 	e.mu.Lock()
+	if reason == session.Normal && e.drainReason == session.Shutdown {
+		reason = session.Shutdown
+	}
 	e.terminate(reason)
 	if e.running == 0 {
 		e.mu.Unlock()
@@ -232,13 +251,9 @@ func (e *Engine) End(ctx context.Context, reason session.Reason) error {
 	}
 	b, idle := e.active, e.idle.watch()
 	e.mu.Unlock()
-	select {
-	case <-idle:
-		return nil
-	case <-ctx.Done():
-		if b != nil {
-			e.disconnect(b, ctx.Err())
-		}
-		return ctx.Err()
+	err := e.WaitForClose(ctx, idle)
+	if err != nil && b != nil {
+		e.disconnect(b, err)
 	}
+	return err
 }

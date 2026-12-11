@@ -43,7 +43,7 @@ func (d *listenDriver) Listen(ctx context.Context, ep string) (transport.Listene
 type callbacks struct {
 	server.BuiltinHandler
 	boot, shutdown chan struct{}
-	sessions       chan session.Session
+	sessions       chan *observedSession
 	mu             sync.Mutex
 	events         map[session.ID][]session.State
 	calls          atomic.Int32
@@ -56,9 +56,75 @@ func (h *callbacks) OnStateChange(s session.Session, from, to session.State, cau
 	h.events[s.ID()] = append(h.events[s.ID()], to)
 	h.mu.Unlock()
 }
-func (h *callbacks) OnSession(ctx context.Context, p server.Principal, s session.Session) {
-	h.calls.Add(1)
-	h.sessions <- s
+
+type observedSession struct {
+	session.Session
+	messages chan []byte
+	closed   chan error
+}
+
+func (s *observedSession) Stats() session.Stats { return s.Session.(session.Diagnostics).Stats() }
+func (s *observedSession) SendBatch(ctx context.Context, msgs [][]byte) error {
+	return s.Session.(session.BatchSender).SendBatch(ctx, msgs)
+}
+
+func awaitAck(t *testing.T, ctx context.Context, s session.Diagnostics, count uint64) {
+	t.Helper()
+	waitTrace(t, ctx, "cumulative ACK", func() bool { return s.Stats().Acked >= count })
+}
+
+type observations struct{ sessions sync.Map }
+
+func (o *observations) get(s session.Session) *observedSession {
+	if v, ok := o.sessions.Load(s); ok {
+		return v.(*observedSession)
+	}
+	v, _ := o.sessions.LoadOrStore(s, &observedSession{s, make(chan []byte), make(chan error, 1)})
+	return v.(*observedSession)
+}
+
+func (o *observations) callbacks(open func(*observedSession)) session.Callbacks {
+	return session.Callbacks{
+		OnOpen: func(_ context.Context, s session.Session) {
+			if open != nil {
+				open(o.get(s))
+			}
+		},
+		OnMessage: func(ctx context.Context, s session.Session, payload []byte) error {
+			select {
+			case o.get(s).messages <- payload:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+		OnClose: func(s session.Session, cause error) { o.get(s).closed <- cause },
+	}
+}
+
+func (s *observedSession) receive(ctx context.Context) ([]byte, error) {
+	select {
+	case m := <-s.messages:
+		return m, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *observedSession) closeCause(ctx context.Context) error {
+	select {
+	case err := <-s.closed:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (h *callbacks) factory(server.Principal) session.Callbacks {
+	return new(observations).callbacks(func(s *observedSession) {
+		h.calls.Add(1)
+		h.sessions <- s
+	})
 }
 
 type service struct {
@@ -84,9 +150,9 @@ func startKeyedService(t *testing.T, key *ecdh.PrivateKey, ds ...transport.Drive
 func startServiceWithOptions(t *testing.T, key *ecdh.PrivateKey, options []server.Option, ds ...transport.Driver) *service {
 	t.Helper()
 	var err error
-	h := &callbacks{boot: make(chan struct{}), shutdown: make(chan struct{}), sessions: make(chan session.Session, 16), events: make(map[session.ID][]session.State)}
+	h := &callbacks{boot: make(chan struct{}), shutdown: make(chan struct{}), sessions: make(chan *observedSession, 16), events: make(map[session.ID][]session.State)}
 	svc := &service{h: h, pub: key.PublicKey(), endpoints: make(map[string]string)}
-	opts := []server.Option{server.WithHandler(h), server.WithServerKey(key), server.WithAuthenticator(func(ctx context.Context, c []byte) (server.Principal, error) {
+	opts := []server.Option{server.WithHandler(h), server.WithCallbacks(h.factory), server.WithServerKey(key), server.WithAuthenticator(func(ctx context.Context, c []byte) (server.Principal, error) {
 		svc.auth.Add(1)
 		return server.Principal{PlayerID: string(c)}, nil
 	})}
@@ -171,7 +237,7 @@ func (d *dialDriver) cut() {
 	l.Close()
 }
 
-func newPeer(t *testing.T, svc *service, ds ...*dialDriver) (*Client, chan session.State) {
+func newPeer(t *testing.T, svc *service, ds ...*dialDriver) (*Client, chan session.State, *observations) {
 	t.Helper()
 	var eps []string
 	var overrides []transport.Driver
@@ -180,7 +246,8 @@ func newPeer(t *testing.T, svc *service, ds ...*dialDriver) (*Client, chan sessi
 		overrides = append(overrides, d)
 	}
 	events := make(chan session.State, 64)
-	c, err := New(WithEndpoints(eps...), WithServerPublicKey(svc.pub), WithCredentials(func(context.Context) ([]byte, error) { return []byte("player"), nil }), WithStateHandler(func(_ session.Session, _, to session.State, _ error) { events <- to }), WithReconnect(ReconnectPolicy{time.Millisecond, 8 * time.Millisecond, time.Second}))
+	observed := new(observations)
+	c, err := New(WithCallbacks(observed.callbacks(nil)), WithEndpoints(eps...), WithServerPublicKey(svc.pub), WithCredentials(func(context.Context) ([]byte, error) { return []byte("player"), nil }), WithStateHandler(func(_ session.Session, _, to session.State, _ error) { events <- to }), WithReconnect(ReconnectPolicy{time.Millisecond, 8 * time.Millisecond, time.Second}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +262,7 @@ func newPeer(t *testing.T, svc *service, ds ...*dialDriver) (*Client, chan sessi
 			t.Error(err)
 		}
 	})
-	return c, events
+	return c, events, observed
 }
 
 func waitEvent(t *testing.T, ctx context.Context, events <-chan session.State, want session.State) {
@@ -209,7 +276,7 @@ func waitEvent(t *testing.T, ctx context.Context, events <-chan session.State, w
 		t.Fatal(ctx.Err())
 	}
 }
-func receiveSession(t *testing.T, ctx context.Context, h *callbacks) session.Session {
+func receiveSession(t *testing.T, ctx context.Context, h *callbacks) *observedSession {
 	t.Helper()
 	select {
 	case s := <-h.sessions:
@@ -219,19 +286,111 @@ func receiveSession(t *testing.T, ctx context.Context, h *callbacks) session.Ses
 		return nil
 	}
 }
-func exchange(t *testing.T, ctx context.Context, from, to session.Session, seq uint64) {
+func exchange(t *testing.T, ctx context.Context, from session.Session, to *observedSession, seq uint64) {
 	t.Helper()
 	p := bytes.Repeat([]byte{byte(seq)}, 96)
-	n, err := from.Send(ctx, session.Message{ID: 8, Payload: p})
-	if err != nil || n != seq {
-		t.Fatalf("send %d: %d %v", seq, n, err)
+	if err := from.Send(ctx, p); err != nil {
+		t.Fatalf("send %d: %v", seq, err)
 	}
-	msg, err := to.Recv(ctx)
-	if err != nil || msg.Seq != seq || msg.ID != 8 || !bytes.Equal(msg.Payload, p) {
+	msg, err := to.receive(ctx)
+	if err != nil || !bytes.Equal(msg, p) {
 		t.Fatalf("recv %d: %+v %v", seq, msg, err)
 	}
-	if err = from.WaitAck(ctx, n); err != nil {
+	awaitAck(t, ctx, from.(session.Diagnostics), seq)
+}
+
+func TestApplicationMessageCallbacks(t *testing.T) {
+	svc := startService(t, tcp.New())
+	c, _, _ := newPeer(t, svc, &dialDriver{Driver: tcp.New()})
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	want := [][]byte{nil, {0, 0xff, 7}, bytes.Repeat([]byte{0, 0xfe}, 512)}
+	rejected := errors.New("application rejected final payload")
+	closed := make(chan error, 1)
+	var opened session.Session
+	var lifetime context.Context
+	var received [][]byte
+	c.callbacks = session.Callbacks{
+		OnOpen: func(ctx context.Context, s session.Session) { opened, lifetime = s, ctx },
+		OnMessage: func(ctx context.Context, s session.Session, payload []byte) error {
+			if s != opened || ctx != lifetime {
+				return errors.New("message outside the opened session")
+			}
+			received = append(received, payload)
+			if len(received) == len(want) {
+				return rejected
+			}
+			return nil
+		},
+		OnClose: func(_ session.Session, cause error) { closed <- cause },
+	}
+	s, err := c.Connect(ctx)
+	if err != nil {
 		t.Fatal(err)
+	}
+	peer := receiveSession(t, ctx, svc.h)
+	if err := peer.SendBatch(ctx, want); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case cause := <-closed:
+		if cause != rejected || opened != s || lifetime.Err() != context.Canceled {
+			t.Fatalf("OnClose cause %v for session %v", cause, s.ID())
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if !slices.EqualFunc(received, want, bytes.Equal) {
+		t.Fatal("retained callback payloads differ from the sent batch")
+	}
+	if err := peer.closeCause(ctx); err != nil {
+		t.Fatal("peer close", err)
+	}
+}
+
+func TestCloseFromCallback(t *testing.T) {
+	svc := startService(t, tcp.New())
+	for _, name := range []string{"session", "client"} {
+		t.Run(name, func(t *testing.T) {
+			c, _, observed := newPeer(t, svc, &dialDriver{Driver: tcp.New()})
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			returned := make(chan error, 1)
+			c.callbacks.OnMessage = func(ctx context.Context, s session.Session, _ []byte) error {
+				var err error
+				if name == "client" {
+					child, stop := context.WithTimeout(ctx, time.Second)
+					defer stop()
+					err = c.Close(child)
+				} else {
+					err = s.Close(ctx)
+				}
+				returned <- err
+				return err
+			}
+			s, err := c.Connect(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			peer := receiveSession(t, ctx, svc.h)
+			if err := peer.Send(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-returned:
+				if err != nil {
+					t.Fatal("close from callback", err)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if err := observed.get(s).closeCause(ctx); err != nil {
+				t.Fatal("client close", err)
+			}
+			if err := peer.closeCause(ctx); err != nil {
+				t.Fatal("peer close", err)
+			}
+		})
 	}
 }
 
@@ -247,7 +406,9 @@ func TestTransportRecoveryMatrix(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 				defer cancel()
 				a, b := &dialDriver{Driver: from}, &dialDriver{Driver: to}
-				c, events := newPeer(t, svc, a, b)
+				c, events, observed := newPeer(t, svc, a, b)
+				var opens atomic.Int32
+				c.callbacks.OnOpen = func(context.Context, session.Session) { opens.Add(1) }
 				originalCalls := svc.h.calls.Load()
 				s, err := c.Connect(ctx)
 				if err != nil {
@@ -259,7 +420,7 @@ func TestTransportRecoveryMatrix(t *testing.T) {
 					t.Fatal("different session IDs")
 				}
 				exchange(t, ctx, s, peer, 1)
-				exchange(t, ctx, peer, s, 1)
+				exchange(t, ctx, peer, observed.get(s), 1)
 				a.off.Store(true)
 				a.cut()
 				waitEvent(t, ctx, events, session.StateDetached)
@@ -270,16 +431,19 @@ func TestTransportRecoveryMatrix(t *testing.T) {
 					t.Fatal(st)
 				}
 				exchange(t, ctx, s, peer, 2)
-				exchange(t, ctx, peer, s, 2)
+				exchange(t, ctx, peer, observed.get(s), 2)
 				again, err := c.Connect(ctx)
-				if err != nil || again != s || svc.h.calls.Load() != originalCalls+1 {
+				if err != nil || again != s || opens.Load() != 1 || svc.h.calls.Load() != originalCalls+1 {
 					t.Fatal("logical session replaced", err)
 				}
 				if err := s.Close(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if _, err = peer.Recv(ctx); !errors.Is(err, session.Normal) {
+				if err = peer.closeCause(ctx); err != nil {
 					t.Fatal("peer close", err)
+				}
+				if err = observed.get(s).closeCause(ctx); err != nil {
+					t.Fatal("client close", err)
 				}
 			})
 		}
@@ -357,7 +521,7 @@ func TestCandidateDisconnects(t *testing.T) {
 						}
 						return l
 					}
-					c, _ := newPeer(t, svc, d)
+					c, _, observed := newPeer(t, svc, d)
 					n := svc.h.calls.Load()
 					s, err := c.Connect(ctx)
 					if err != nil {
@@ -371,7 +535,7 @@ func TestCandidateDisconnects(t *testing.T) {
 						d.cut()
 					}
 					exchange(t, ctx, s, peer, 1)
-					exchange(t, ctx, peer, s, 1)
+					exchange(t, ctx, peer, observed.get(s), 1)
 					st := c.Stats()
 					minDials := uint64(2)
 					if !opening {
@@ -400,7 +564,7 @@ func TestLifecycleShutdownAndNewLogin(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 		defer cancel()
 		d := &dialDriver{Driver: tcp.New()}
-		c, ev := newPeer(t, a, d)
+		c, ev, observed := newPeer(t, a, d)
 		c.endpoints = append(c.endpoints, b.endpoints["tcp"])
 		s, err := c.Connect(ctx)
 		if err != nil {
@@ -408,21 +572,18 @@ func TestLifecycleShutdownAndNewLogin(t *testing.T) {
 		}
 		peer := receiveSession(t, ctx, a.h)
 		waitEvent(t, ctx, ev, session.StateActive)
-		msgs := make([]session.Message, 30)
-		for i := range msgs {
-			msgs[i] = session.Message{ID: uint32(i + 1)}
-		}
-		if _, err := peer.SendBatch(ctx, msgs); err != nil {
+		msgs := make([][]byte, 30)
+		if err := peer.SendBatch(ctx, msgs); err != nil {
 			t.Fatal(err)
 		}
 		if err = a.s.Shutdown(ctx); err != nil {
 			t.Fatal(err)
 		}
 		waitEvent(t, ctx, ev, session.StateClosed)
-		if s.Stats().Received != 30 {
-			t.Fatal("shutdown lost messages", s.Stats())
+		if stats := s.(session.Diagnostics).Stats(); stats.Received != 30 {
+			t.Fatal("shutdown lost messages", stats)
 		}
-		if _, err := s.Recv(ctx); !errors.Is(err, session.Shutdown) {
+		if err := observed.get(s).closeCause(ctx); !errors.Is(err, session.Shutdown) {
 			t.Fatal(err)
 		}
 		select {
@@ -446,7 +607,7 @@ func TestLifecycleShutdownAndNewLogin(t *testing.T) {
 		if err = fresh.Close(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if _, err = other.Recv(ctx); !errors.Is(err, session.Normal) {
+		if err = other.closeCause(ctx); err != nil {
 			t.Fatal(err)
 		}
 		if c.Stats().ResumeAttempts != 0 {
@@ -461,7 +622,7 @@ func TestReplacedServerEndsOldSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	d := &dialDriver{Driver: tcp.New()}
-	c, events := newPeer(t, a, d)
+	c, events, observed := newPeer(t, a, d)
 	c.endpoints = append(c.endpoints, b.endpoints["tcp"])
 	// Keep recovery paused until the original in-memory registry is gone.
 	c.policy = ReconnectPolicy{200 * time.Millisecond, 200 * time.Millisecond, time.Second}
@@ -476,7 +637,7 @@ func TestReplacedServerEndsOldSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitEvent(t, ctx, events, session.StateClosed)
-	if _, err := old.Recv(ctx); !errors.Is(err, session.SessionGone) {
+	if err := observed.get(old).closeCause(ctx); !errors.Is(err, session.SessionGone) {
 		t.Fatal(err)
 	}
 	if b.h.calls.Load() != 0 {
@@ -498,8 +659,10 @@ func TestShutdownBeforeConnectReturns(t *testing.T) {
 	a, b := startKeyedService(t, key, tcp.New()), startKeyedService(t, key, tcp.New())
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
-	c, _ := newPeer(t, a, &dialDriver{Driver: tcp.New()})
+	c, _, _ := newPeer(t, a, &dialDriver{Driver: tcp.New()})
 	c.endpoints = append(c.endpoints, b.endpoints["tcp"])
+	opened := make(chan session.Session, 2)
+	c.callbacks.OnOpen = func(_ context.Context, s session.Session) { opened <- s }
 	entered, release := make(chan session.Session, 1), make(chan struct{})
 	var first sync.Once
 	c.state = func(s session.Session, _, to session.State, _ error) {
@@ -543,6 +706,14 @@ func TestShutdownBeforeConnectReturns(t *testing.T) {
 		if r.s.ID() == original.ID() || r.s.ID() != remote.ID() || c.Stats().ResumeAttempts != 0 {
 			t.Fatal("shutdown before publication did not start a fresh OPEN")
 		}
+		select {
+		case got := <-opened:
+			if got != r.s {
+				t.Fatal("OnOpen delivered an unpublished session")
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
@@ -567,5 +738,116 @@ func TestKCPDeliversCandidateRejection(t *testing.T) {
 	reply, err := b.ReadCandidate(ctx, wire.Reject)
 	if err != nil || reply.Reason != session.SessionGone {
 		t.Fatal(reply.Reason, err)
+	}
+}
+
+func TestCloseDeliversQueuedCallbacks(t *testing.T) {
+	for _, entry := range []string{"Session.Close", "Client.Close"} {
+		t.Run(entry, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			closed := make(chan error, 1)
+			var received [][]byte
+			key, err := ecdh.X25519().GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc := startServiceWithOptions(t, key, []server.Option{server.WithCallbacks(func(server.Principal) session.Callbacks {
+				return session.Callbacks{
+					OnOpen: func(context.Context, session.Session) { <-release },
+					OnMessage: func(_ context.Context, _ session.Session, payload []byte) error {
+						received = append(received, payload)
+						return nil
+					},
+					OnClose: func(_ session.Session, cause error) { closed <- cause },
+				}
+			})}, tcp.New())
+			c, _, _ := newPeer(t, svc, &dialDriver{Driver: tcp.New()})
+			s, err := c.Connect(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := [][]byte{[]byte("one"), {}, []byte("last")}
+			for _, msg := range want {
+				if err := s.Send(ctx, msg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			closeSession := s.Close
+			if entry == "Client.Close" {
+				closeSession = c.Close
+			}
+			if err := closeSession(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if n := svc.s.Stats().RecvBufBytes; n == 0 {
+				t.Fatal("peer released pending callbacks")
+			}
+			unblock()
+			select {
+			case cause := <-closed:
+				if cause != nil || !slices.EqualFunc(want, received, bytes.Equal) {
+					t.Fatalf("OnClose %v after messages %q", cause, received)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if n := svc.s.Stats().RecvBufBytes; n != 0 {
+				t.Fatalf("peer kept %d bytes after OnClose", n)
+			}
+		})
+	}
+}
+
+func TestEndpointCompressionNegotiation(t *testing.T) {
+	for _, mode := range []string{"defaults", "client off", "server off"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			key, err := ecdh.X25519().GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var serverOpts []server.Option
+			if mode == "server off" {
+				serverOpts = append(serverOpts, server.WithCompression(false))
+			}
+			svc := startServiceWithOptions(t, key, serverOpts, tcp.New())
+			o := new(observations)
+			opts := []Option{WithEndpoints(svc.endpoints["tcp"]), WithServerPublicKey(key.PublicKey()), WithCallbacks(o.callbacks(nil))}
+			if mode == "client off" {
+				opts = append(opts, WithCompression(false))
+			}
+			c, err := New(opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close(ctx)
+			handle, err := c.Connect(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			local, remote := o.get(handle), receiveSession(t, ctx, svc.h)
+			payload := bytes.Repeat([]byte{'x'}, 1024)
+			for _, endpoints := range [][2]*observedSession{{local, remote}, {remote, local}} {
+				from, to := endpoints[0], endpoints[1]
+				if err := from.Send(ctx, payload); err != nil {
+					t.Fatal(err)
+				}
+				got, err := to.receive(ctx)
+				if err != nil || !bytes.Equal(got, payload) {
+					t.Fatalf("OnMessage length %d, error %v", len(got), err)
+				}
+				awaitAck(t, ctx, from, 1)
+				// Replay history retains the exact DATA body transmitted on this binding.
+				n := from.Stats().SendBufBytes
+				if n == 0 || n > uint64(len(payload)) || (n < uint64(len(payload))) != (mode == "defaults") {
+					t.Fatalf("retained DATA body has %d bytes for %d-byte payload", n, len(payload))
+				}
+			}
+		})
 	}
 }
