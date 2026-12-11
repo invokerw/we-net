@@ -43,36 +43,36 @@ type businessSession struct {
 	ctx      context.Context
 	p        Principal
 	start    func()
-	messages <-chan []byte
-	closed   <-chan error
+	messages chan []byte
+	closed   chan error
 }
 
 func (s businessSession) Stats() session.Stats { return s.Session.(session.Diagnostics).Stats() }
 
 func (h *testHandler) OnBoot(*Server) { close(h.boot) }
-func (h *testHandler) callbacks(p Principal) session.Callbacks {
+func (h *testHandler) OnOpen(ctx context.Context, s session.Session, p Principal) {
 	start := make(chan struct{})
-	messages := make(chan []byte)
-	closed := make(chan error, 1)
-	return session.Callbacks{
-		OnOpen: func(ctx context.Context, s session.Session) {
-			h.sessions <- businessSession{s, ctx, p, sync.OnceFunc(func() { close(start) }), messages, closed}
-			// Some tests inspect receive quotas before the application starts consuming.
-			select {
-			case <-start:
-			case <-ctx.Done():
-			}
-		},
-		OnMessage: func(ctx context.Context, _ session.Session, payload []byte) error {
-			select {
-			case messages <- payload:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		},
-		OnClose: func(_ session.Session, cause error) { closed <- cause },
+	app := businessSession{s, ctx, p, sync.OnceFunc(func() { close(start) }), make(chan []byte), make(chan error, 1)}
+	s.SetContext(app)
+	h.sessions <- app
+	// Some tests inspect receive quotas before the application starts consuming.
+	select {
+	case <-start:
+	case <-ctx.Done():
 	}
+}
+
+func (*testHandler) OnMessage(ctx context.Context, s session.Session, payload []byte) error {
+	select {
+	case s.Context().(businessSession).messages <- payload:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (*testHandler) OnClose(s session.Session, cause error) {
+	s.Context().(businessSession).closed <- cause
 }
 
 func (s businessSession) receive(ctx context.Context) ([]byte, error) {
@@ -109,11 +109,11 @@ func startServerWithAuth(t testing.TB, authenticate Authenticator, opts ...Optio
 	}
 	d := &testDriver{Driver: tcp.New()}
 	h := &testHandler{boot: make(chan struct{}), sessions: make(chan businessSession, 1)}
-	defaults := []Option{WithServerKey(k), WithDriver(d), WithHandler(h)}
+	defaults := []Option{WithServerKey(k), WithDriver(d)}
 	if authenticate != nil {
 		defaults = append(defaults, WithAuthenticator(authenticate))
 	}
-	s, err := New([]string{"tcp://127.0.0.1:0"}, h.callbacks, append(defaults, opts...)...)
+	s, err := New([]string{"tcp://127.0.0.1:0"}, h, append(defaults, opts...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,7 +472,7 @@ func TestFailedListenRollsBack(t *testing.T) {
 	d := &testDriver{Driver: tcp.New()}
 	h := &testHandler{boot: make(chan struct{})}
 	listen := []string{"tcp://127.0.0.1:0", "tcp://127.0.0.1:0/invalid"}
-	s, err := New(listen, h.callbacks, WithDriver(d), WithHandler(h))
+	s, err := New(listen, h, WithDriver(d))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -31,8 +31,8 @@ type login struct {
 	base        time.Duration
 }
 
-// Connect waits for the first Active notification and returns the session
-// shared by subsequent reconnects. Concurrent calls join the same login. If
+// Connect waits for the initial handshake and returns the session shared by
+// subsequent reconnects. Concurrent calls join the same login. If
 // every endpoint rejects the encryption settings, the error matches
 // session.EncryptionMismatch. Rejected credentials match session.AuthDenied.
 func (c *Client) Connect(ctx context.Context) (session.Session, error) {
@@ -94,7 +94,7 @@ func (c *Client) run(initial context.Context, l *login) {
 	}
 	if err == nil {
 		l.result = l.id.engine.Session()
-		go l.id.engine.RunCallbacks(c.callbacks)
+		go l.id.engine.RunHandler(c.handler, c.handler.OnOpen)
 		close(l.ready)
 	}
 	c.mu.Unlock()
@@ -151,7 +151,7 @@ func (c *Client) run(initial context.Context, l *login) {
 func (c *Client) forgetLocked(l *login) {
 	if l.id != nil {
 		if l.result == nil {
-			l.id.engine.ReleaseReceived()
+			l.id.engine.DiscardHandler()
 		}
 		s := l.id.engine.Stats()
 		c.totals.Retransmits += s.Retransmits

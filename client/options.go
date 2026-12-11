@@ -80,16 +80,6 @@ func WithTLSConfig(cfg *tls.Config) Option {
 	}
 }
 
-func WithStateHandler(fn StateHandler) Option {
-	return func(c *Client) error {
-		if fn == nil {
-			return errors.New("client: nil state handler")
-		}
-		c.state = fn
-		return nil
-	}
-}
-
 func WithLogger(l *slog.Logger) Option {
 	return func(c *Client) error {
 		if l == nil {

@@ -72,7 +72,7 @@ func newResumePair(t *testing.T, ctx context.Context, filter func(context.Contex
 	r := startRelay(t, svc.endpoints["tcp"], key, filter)
 	observed := new(observations)
 	opts := []Option{WithServerPublicKey(key.PublicKey()), WithLimits(limits.Limits), WithReconnect(ReconnectPolicy{time.Millisecond, 5 * time.Millisecond, time.Second})}
-	c, err := New([]string{r.endpoint}, observed.callbacks(nil), append(opts, options...)...)
+	c, err := New([]string{r.endpoint}, observed, append(opts, options...)...)
 	if err != nil {
 		t.Fatal(err)
 	}

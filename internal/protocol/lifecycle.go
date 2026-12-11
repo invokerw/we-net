@@ -11,9 +11,9 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-type Transition struct {
-	From, To session.State
-	Cause    error
+type linkEvent struct {
+	state session.State
+	cause error
 }
 
 type lifecycle struct {
@@ -21,19 +21,46 @@ type lifecycle struct {
 	cancel               context.CancelCauseFunc
 	activeSince, offline time.Time
 	changed              notification
-	notify               func(Transition)
+	notify               func(linkEvent)
 	dirty                func()
 	checkOffline         func()
-	queue                []Transition
+	queue                []linkEvent
 	dispatching          bool
+	handlerReady         chan struct{}
+	notificationsDone    chan struct{}
+	handler              session.EventHandler // published by closing handlerReady
 }
 
-// Observe is installed before the first binding. notify runs serially outside
-// the engine lock. dirty may only signal the registry to refresh its snapshot.
-func (e *Engine) Observe(notify func(Transition), dirty, checkOffline func()) {
+// Observe is installed before the first binding. firstActive runs once and is
+// required. closed is optional. Both run outside the engine lock.
+func (e *Engine) Observe(firstActive, closed, dirty, checkOffline func()) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.lifecycle.notify, e.lifecycle.dirty, e.lifecycle.checkOffline = notify, dirty, checkOffline
+	l := &e.lifecycle
+	l.dirty, l.checkOffline = dirty, checkOffline
+	l.handlerReady = make(chan struct{})
+	l.notificationsDone = make(chan struct{})
+	s := e.Session()
+	l.notify = func(ev linkEvent) {
+		switch ev.state {
+		case session.StateActive:
+			if firstActive != nil {
+				firstActive()
+				firstActive = nil
+			} else {
+				l.handler.OnReconnect(s)
+			}
+		case session.StateDetached:
+			// OnOpen may still be setting up the player's session context.
+			<-l.handlerReady
+			l.handler.OnDisconnect(s, ev.cause)
+		case session.StateClosed:
+			close(l.notificationsDone)
+			if closed != nil {
+				closed()
+			}
+		}
+	}
 }
 
 func (e *Engine) transition(to session.State, cause error) {
@@ -63,8 +90,13 @@ func (e *Engine) transition(to session.State, cause error) {
 	if to == session.StateClosed {
 		l.dirty, l.checkOffline = nil, nil
 	}
+	// Only loss of an active link starts an outage. A failed OPEN or RESUME
+	// candidate also becomes Detached, possibly many times before a commit.
+	if to == session.StateResuming || (to == session.StateDetached && from != session.StateActive) {
+		return
+	}
 	if l.notify != nil {
-		l.queue = append(l.queue, Transition{from, to, cause})
+		l.queue = append(l.queue, linkEvent{to, cause})
 		if !l.dispatching {
 			l.dispatching = true
 			go e.dispatch()
@@ -88,8 +120,8 @@ func (e *Engine) dispatch() {
 		}
 		fn := l.notify
 		e.mu.Unlock()
-		for _, tr := range batch {
-			fn(tr)
+		for _, ev := range batch {
+			fn(ev)
 		}
 	}
 }

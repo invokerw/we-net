@@ -27,6 +27,7 @@ var _ ActiveLink = (*Binding)(nil)
 type Engine struct {
 	mu                     sync.Mutex
 	id                     session.ID
+	appContext             any
 	limits                 session.Limits
 	codec                  *wire.DataCodec
 	sendBudget, recvBudget *Budget

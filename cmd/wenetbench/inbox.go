@@ -6,12 +6,14 @@ import (
 	"io"
 	"sync"
 
+	"github.com/invokerw/we-net/client"
 	"github.com/invokerw/we-net/session"
 )
 
 // The benchmark consumer controls its own pacing. An unbuffered client inbox
 // lets a paused consumer apply backpressure to the protocol receive queue.
 type inbox struct {
+	client.BuiltinHandler
 	messages chan []byte
 	cause    error
 }
@@ -68,27 +70,24 @@ func (s *benchSession) waitAcknowledged(ctx context.Context, count uint64) error
 
 func newInbox(size int) *inbox { return &inbox{messages: make(chan []byte, size)} }
 
-func (q *inbox) callbacks() session.Callbacks {
-	return session.Callbacks{
-		OnMessage: func(ctx context.Context, _ session.Session, message []byte) error {
-			if len(message) == 0 {
-				return errors.New("empty benchmark message")
-			}
-			select {
-			case q.messages <- message:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		},
-		OnClose: func(_ session.Session, cause error) {
-			if cause == nil {
-				cause = io.EOF
-			}
-			q.cause = cause
-			close(q.messages)
-		},
+func (q *inbox) OnMessage(ctx context.Context, _ session.Session, message []byte) error {
+	if len(message) == 0 {
+		return errors.New("empty benchmark message")
 	}
+	select {
+	case q.messages <- message:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (q *inbox) OnClose(_ session.Session, cause error) {
+	if cause == nil {
+		cause = io.EOF
+	}
+	q.cause = cause
+	close(q.messages)
 }
 
 func (q *inbox) read(ctx context.Context) ([]byte, error) {

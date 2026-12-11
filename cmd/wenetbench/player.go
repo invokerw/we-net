@@ -67,10 +67,26 @@ func (c runConfig) validate() error {
 }
 
 type player struct {
+	*inbox
 	id    uint32
 	c     *client.Client
 	s     *benchSession
 	route *route
+}
+
+func (p *player) OnDisconnect(session.Session, error) {
+	if p.route != nil {
+		p.route.down = time.Now()
+	}
+}
+
+func (p *player) OnReconnect(s session.Session) {
+	if r := p.route; r != nil {
+		select {
+		case r.events <- recoveryEvent{down: r.down, up: time.Now(), id: s.ID()}:
+		default:
+		}
+	}
 }
 
 func connectPlayer(ctx context.Context, c runConfig, key *ecdh.PublicKey, run uint64, id uint32) (*player, error) {
@@ -78,8 +94,7 @@ func connectPlayer(ctx context.Context, c runConfig, key *ecdh.PublicKey, run ui
 	if id != 0 {
 		limits.ReceiveMessages = c.ReceiveSlots
 	}
-	p := &player{id: id}
-	q := newInbox(0)
+	p := &player{id: id, inbox: newInbox(0)}
 	opts := []client.Option{
 		client.WithServerPublicKey(key),
 		client.WithCompression(c.Compression == "deflate"),
@@ -89,7 +104,6 @@ func connectPlayer(ctx context.Context, c runConfig, key *ecdh.PublicKey, run ui
 	if id != 0 && (c.Scenario == "resume" || c.Scenario == "mixed") {
 		r := &route{endpoints: c.Endpoints, events: make(chan recoveryEvent, 1)}
 		p.route = r
-		opts = append(opts, client.WithStateHandler(r.state))
 		reg, err := drivers.NewRegistry()
 		if err != nil {
 			return nil, err
@@ -107,7 +121,7 @@ func connectPlayer(ctx context.Context, c runConfig, key *ecdh.PublicKey, run ui
 		}
 	}
 	var err error
-	p.c, err = client.New(c.Endpoints, q.callbacks(), opts...)
+	p.c, err = client.New(c.Endpoints, p, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +132,7 @@ func connectPlayer(ctx context.Context, c runConfig, key *ecdh.PublicKey, run ui
 		p.close()
 		return nil, err
 	}
-	p.s = newBenchSession(s, q)
+	p.s = newBenchSession(s, p.inbox)
 	return p, nil
 }
 func (p *player) close() {

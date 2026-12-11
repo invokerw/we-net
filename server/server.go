@@ -20,21 +20,22 @@ import (
 type Principal struct{ TenantID, PlayerID string }
 type Authenticator func(context.Context, []byte) (Principal, error)
 
-// CallbackFactory creates callbacks once per logical session. Anonymous sessions
-// receive the zero Principal. The callbacks are retained across reconnects.
-type CallbackFactory func(Principal) session.Callbacks
-
-type Handler interface {
+// EventHandler handles server lifecycle events and is shared by all sessions.
+type EventHandler interface {
+	session.EventHandler
 	OnBoot(*Server)
 	OnShutdown(*Server)
-	OnStateChange(session.Session, session.State, session.State, error)
+	// OnOpen runs once for the logical session. Anonymous sessions receive a
+	// zero Principal. The context survives recovery and is cancelled at close.
+	OnOpen(ctx context.Context, s session.Session, principal Principal)
 }
 
-type BuiltinHandler struct{}
+// BuiltinHandler can be embedded to implement only the events of interest.
+type BuiltinHandler struct{ session.BuiltinHandler }
 
-func (BuiltinHandler) OnBoot(*Server)                                                     {}
-func (BuiltinHandler) OnShutdown(*Server)                                                 {}
-func (BuiltinHandler) OnStateChange(session.Session, session.State, session.State, error) {}
+func (BuiltinHandler) OnBoot(*Server)                                     {}
+func (BuiltinHandler) OnShutdown(*Server)                                 {}
+func (BuiltinHandler) OnOpen(context.Context, session.Session, Principal) {}
 
 type Stats struct {
 	ActiveSessions     uint64 `json:"active_sessions"`
@@ -56,8 +57,7 @@ type Server struct {
 	endpoints              []string
 	overrides              []transport.Driver
 	registry               *transport.Registry
-	handler                Handler
-	newCallbacks           CallbackFactory
+	handler                EventHandler
 	authenticate           Authenticator
 	key                    *ecdh.PrivateKey
 	explicitPlaintext      bool
@@ -70,7 +70,7 @@ type Server struct {
 	stopAccept             context.CancelFunc
 	drainCtx               context.Context
 	done                   chan struct{}
-	workers, callbacks     sync.WaitGroup
+	workers, handlers      sync.WaitGroup
 	admission              admission
 	sessions               sessionRegistry
 	sendBudget, recvBudget *protocol.Budget
@@ -79,22 +79,21 @@ type Server struct {
 
 type Option func(*Server) error
 
-// New creates a server for one or more listen endpoints. By default it accepts
-// anonymous sessions with uncompressed DATA and uses the transport directly.
-func New(listen []string, newCallbacks CallbackFactory, opts ...Option) (*Server, error) {
+// New creates a server with one handler for all listen endpoints and sessions.
+// By default it accepts anonymous sessions with uncompressed DATA and uses the transport directly.
+func New(listen []string, handler EventHandler, opts ...Option) (*Server, error) {
 	if len(listen) == 0 {
 		return nil, errors.New("server: at least one listen endpoint required")
 	}
-	if newCallbacks == nil {
-		return nil, errors.New("server: nil callback factory")
+	if protocol.IsNilHandler(handler) {
+		return nil, errors.New("server: nil event handler")
 	}
 	s := &Server{
-		endpoints:    slices.Clone(listen),
-		newCallbacks: newCallbacks,
-		handler:      BuiltinHandler{},
-		limits:       DefaultLimits(),
-		grace:        120 * time.Second,
-		logger:       slog.Default(),
+		endpoints: slices.Clone(listen),
+		handler:   handler,
+		limits:    DefaultLimits(),
+		grace:     120 * time.Second,
+		logger:    slog.Default(),
 	}
 	for _, opt := range opts {
 		if opt == nil {

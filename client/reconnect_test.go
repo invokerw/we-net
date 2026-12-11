@@ -97,7 +97,7 @@ func TestSecurityModeMismatchBeforeCredentials(t *testing.T) {
 			if tc.pinned != nil {
 				opts = append(opts, WithServerPublicKey(tc.pinned))
 			}
-			c, err := New([]string{"tcp://test:1"}, session.Callbacks{}, opts...)
+			c, err := New([]string{"tcp://test:1"}, BuiltinHandler{}, opts...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -123,8 +123,9 @@ func TestRetryTiming(t *testing.T) {
 			t.Fatal(err)
 		}
 		endpoints := []string{"tcp://first:1", "tcp://second:2"}
-		states := make(chan session.State, 32)
-		c, err := New(endpoints, session.Callbacks{}, WithServerPublicKey(key.PublicKey()), WithStateHandler(func(_ session.Session, _, to session.State, _ error) { states <- to }))
+		events := make(chan string, 32)
+		h := &observations{events: events}
+		c, err := New(endpoints, h, WithServerPublicKey(key.PublicKey()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -197,7 +198,7 @@ func TestRetryTiming(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		waitEvent(t, ctx, states, session.StateActive)
+		waitEvent(t, ctx, events, "OnOpen")
 		first, second, last := <-trace, <-trace, <-trace
 		if first.ep != endpoints[0] || second.ep != endpoints[1] || !first.at.Equal(start) || !first.at.Equal(second.at) {
 			t.Fatal("delayed endpoint rotation")
@@ -215,11 +216,10 @@ func TestRetryTiming(t *testing.T) {
 			}
 			at := time.Now()
 			last.link.Close()
-			waitEvent(t, ctx, states, session.StateDetached)
+			waitEvent(t, ctx, events, "OnDisconnect")
 			last = <-trace
 			checkDelay(last.at.Sub(at), base)
-			waitEvent(t, ctx, states, session.StateResuming)
-			waitEvent(t, ctx, states, session.StateActive)
+			waitEvent(t, ctx, events, "OnReconnect")
 			if last.ep != endpoints[0] {
 				t.Fatal("did not prefer successful endpoint")
 			}
@@ -238,7 +238,7 @@ func TestRetryTiming(t *testing.T) {
 func TestCanceledConnectStopsSingleDialWorker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		key, _ := ecdh.X25519().GenerateKey(rand.Reader)
-		c, _ := New([]string{"tcp://first:1"}, session.Callbacks{}, WithServerPublicKey(key.PublicKey()))
+		c, _ := New([]string{"tcp://first:1"}, BuiltinHandler{}, WithServerPublicKey(key.PublicKey()))
 		defer c.Close(t.Context())
 		c.registry, _ = drivers.NewRegistry(scriptDriver{tcp.New(), func(ctx context.Context, ep string) (transport.Link, error) { <-ctx.Done(); return nil, ctx.Err() }})
 		ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)

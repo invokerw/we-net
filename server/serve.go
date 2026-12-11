@@ -77,7 +77,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		ln.Close()
 	}
 	if booted {
-		s.callbacks.Wait()
+		s.handlers.Wait()
 		s.handler.OnShutdown(s)
 	}
 	s.mu.Lock()

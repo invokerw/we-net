@@ -101,7 +101,7 @@ func (c *Client) attempt(ctx context.Context, l *login, index int) (err error) {
 	if err = handshake.Err(); err != nil {
 		return err
 	}
-	// Activate wakes application I/O and schedules the Active callback. Publish
+	// Activate wakes application I/O and schedules the link notification. Publish
 	// the outcome under the same lock that Stats uses to snapshot the binding.
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -130,16 +130,7 @@ func (c *Client) open(ctx context.Context, b *protocol.Binding, l *login, creden
 		return ok, err
 	}
 	id := &identity{engine: e, token: ok.Token, epoch: ok.Epoch, grace: time.Duration(ok.GraceMS) * time.Millisecond, notified: make(chan struct{})}
-	first := true
-	e.Observe(func(tr protocol.Transition) {
-		if c.state != nil {
-			c.state(e.Session(), tr.From, tr.To, tr.Cause)
-		}
-		if first && tr.To == session.StateActive {
-			first = false
-			close(id.notified)
-		}
-	}, nil, nil)
+	e.Observe(func() { close(id.notified) }, nil, nil, nil)
 	c.mu.Lock()
 	l.id = id
 	c.engine = e

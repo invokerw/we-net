@@ -64,22 +64,28 @@ type receipt struct {
 	First         *issue    `json:"first_error,omitempty"`
 }
 
-func (h *service) callbacks(p server.Principal) session.Callbacks {
-	q := newInbox(16) // one maximum echo batch
-	cb := q.callbacks()
-	done := make(chan struct{})
-	cb.OnOpen = func(ctx context.Context, s session.Session) {
-		go func() {
-			defer close(done)
-			h.runSession(ctx, p, newBenchSession(s, q))
-		}()
-	}
-	closeInbox := cb.OnClose
-	cb.OnClose = func(s session.Session, cause error) {
-		closeInbox(s, cause)
-		<-done
-	}
-	return cb
+type serviceSession struct {
+	*inbox
+	done chan struct{}
+}
+
+func (h *service) OnOpen(ctx context.Context, s session.Session, p server.Principal) {
+	app := &serviceSession{inbox: newInbox(16), done: make(chan struct{})} // one maximum echo batch
+	s.SetContext(app)
+	go func() {
+		defer close(app.done)
+		h.runSession(ctx, p, newBenchSession(s, app.inbox))
+	}()
+}
+
+func (*service) OnMessage(ctx context.Context, s session.Session, message []byte) error {
+	return s.Context().(*serviceSession).OnMessage(ctx, s, message)
+}
+
+func (*service) OnClose(s session.Session, cause error) {
+	app := s.Context().(*serviceSession)
+	app.OnClose(s, cause)
+	<-app.done
 }
 
 func (h *service) runSession(ctx context.Context, p server.Principal, s *benchSession) {
@@ -218,8 +224,8 @@ func serve(ctx context.Context, c serveConfig, ready func([]string), output io.W
 		}
 	}
 	opts = append(opts, server.WithServerKey(key), server.WithAuthenticator(benchAuth),
-		server.WithCompression(true), server.WithHandler(h), server.WithLimits(c.limits))
-	h.srv, err = server.New(c.listen, h.callbacks, opts...)
+		server.WithCompression(true), server.WithLimits(c.limits))
+	h.srv, err = server.New(c.listen, h, opts...)
 	if err != nil {
 		return err
 	}

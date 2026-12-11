@@ -77,7 +77,7 @@ type route struct {
 	endpoints        []string
 	link             transport.Link
 	endpoint, prefer string
-	down             time.Time
+	down             time.Time // owned by the player's ordered recovery handlers
 	events           chan recoveryEvent
 }
 type routedDriver struct {
@@ -119,21 +119,4 @@ func (r *route) cut() (string, bool) {
 		return ep, false
 	}
 	return ep, link.Close() == nil
-}
-func (r *route) state(s session.Session, _, to session.State, _ error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	switch to {
-	case session.StateDetached:
-		r.down = time.Now()
-	case session.StateActive:
-		if !r.down.IsZero() {
-			ev := recoveryEvent{r.down, time.Now(), s.ID()}
-			r.down = time.Time{}
-			select {
-			case r.events <- ev:
-			default:
-			}
-		}
-	}
 }

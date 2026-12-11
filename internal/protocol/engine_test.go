@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -122,6 +124,57 @@ func messages(n, size int) [][]byte {
 		out[i] = bytes.Repeat([]byte{byte(i + 1)}, size)
 	}
 	return out
+}
+
+type linkRecorder struct {
+	session.BuiltinHandler
+	events     []string
+	disconnect error
+	closed     error
+}
+
+func (h *linkRecorder) OnDisconnect(_ session.Session, cause error) {
+	h.events = append(h.events, "disconnect")
+	h.disconnect = cause
+}
+func (h *linkRecorder) OnReconnect(session.Session) { h.events = append(h.events, "reconnect") }
+func (h *linkRecorder) OnClose(_ session.Session, cause error) {
+	h.events = append(h.events, "close")
+	h.closed = cause
+}
+
+func TestRecoveryEventsWaitForOnOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := testEngine(t, session.DefaultLimits(), wire.None, nil, nil)
+		defer e.Close(t.Context())
+		h := new(linkRecorder)
+		ready := make(chan struct{})
+		e.Observe(func() {
+			go e.RunHandler(h, func(context.Context, session.Session) {
+				<-ready
+				h.events = append(h.events, "open")
+			})
+		}, nil, nil, nil)
+		startTap(t, e, newTap(), 0, 0, 0)
+		e.Detach()
+		for range 3 {
+			if _, err := e.Reserve(wire.Control{}); err != nil {
+				t.Fatal(err)
+			}
+			e.Abandon(io.ErrUnexpectedEOF)
+		}
+		startTap(t, e, newTap(), 0, 0, 0)
+		e.Stop(session.Shutdown)
+		synctest.Wait()
+		if len(h.events) != 0 {
+			t.Fatalf("events while OnOpen was blocked: %v", h.events)
+		}
+		close(ready)
+		synctest.Wait()
+		if !slices.Equal(h.events, []string{"open", "disconnect", "reconnect", "close"}) || h.disconnect != net.ErrClosed || h.closed != session.Shutdown {
+			t.Fatalf("events %v, disconnect cause %v, close cause %v", h.events, h.disconnect, h.closed)
+		}
+	})
 }
 
 func TestACKWindowAndFlow(t *testing.T) {

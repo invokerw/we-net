@@ -7,7 +7,7 @@ import (
 )
 
 // The application handle stays identical across bindings. Only its methods
-// and optional capabilities are visible to callbacks and Connect callers.
+// and optional capabilities are visible to event handlers and Connect callers.
 type applicationSession struct{ engine *Engine }
 
 var (
@@ -19,6 +19,18 @@ var (
 func (e *Engine) Session() session.Session { return applicationSession{e} }
 
 func (s applicationSession) ID() session.ID { return s.engine.ID() }
+
+func (s applicationSession) Context() any {
+	s.engine.mu.Lock()
+	defer s.engine.mu.Unlock()
+	return s.engine.appContext
+}
+
+func (s applicationSession) SetContext(value any) {
+	s.engine.mu.Lock()
+	defer s.engine.mu.Unlock()
+	s.engine.appContext = value
+}
 
 func (s applicationSession) Send(ctx context.Context, payload []byte) error {
 	_, err := s.engine.Send(ctx, payload)

@@ -28,12 +28,8 @@ func (h echoHandler) OnBoot(*server.Server) {
 	close(h.ready)
 }
 
-func echoCallbacks(_ server.Principal) session.Callbacks {
-	return session.Callbacks{
-		OnMessage: func(ctx context.Context, s session.Session, payload []byte) error {
-			return s.Send(ctx, payload)
-		},
-	}
+func (echoHandler) OnMessage(ctx context.Context, s session.Session, payload []byte) error {
+	return s.Send(ctx, payload)
 }
 
 func authenticate(_ context.Context, token []byte) (server.Principal, error) {
@@ -50,7 +46,7 @@ func run(endpoint, text string, enable features) error {
 	defer cancel()
 
 	handler := echoHandler{ready: make(chan struct{})}
-	serverOpts := []server.Option{server.WithHandler(handler), server.WithCompression(enable.compress)}
+	serverOpts := []server.Option{server.WithCompression(enable.compress)}
 	var clientOpts []client.Option
 	if enable.auth {
 		serverOpts = append(serverOpts, server.WithAuthenticator(authenticate))
@@ -64,7 +60,7 @@ func run(endpoint, text string, enable features) error {
 		serverOpts = append(serverOpts, server.WithServerKey(key))
 		clientOpts = append(clientOpts, client.WithServerPublicKey(key.PublicKey()))
 	}
-	srv, err := server.New([]string{endpoint}, echoCallbacks, serverOpts...)
+	srv, err := server.New([]string{endpoint}, handler, serverOpts...)
 	if err != nil {
 		return err
 	}
@@ -82,32 +78,38 @@ func run(endpoint, text string, enable features) error {
 	return errors.Join(clientErr, shutdownErr, <-serveDone)
 }
 
-func runClient(ctx context.Context, endpoint, text string, opts ...client.Option) error {
-	request := []byte(text)
-	result := make(chan error, 1)
-	echoErr := errors.New("session closed before echo")
-	callbacks := session.Callbacks{
-		OnOpen: func(ctx context.Context, s session.Session) {
-			if err := s.Send(ctx, request); err != nil {
-				echoErr = err
-				s.Close(ctx)
-			}
-		},
-		OnMessage: func(ctx context.Context, s session.Session, reply []byte) error {
-			if !bytes.Equal(reply, request) {
-				return fmt.Errorf("unexpected echo %q", reply)
-			}
-			_, echoErr = fmt.Println(string(reply))
-			return s.Close(ctx)
-		},
-		OnClose: func(_ session.Session, cause error) {
-			if cause == nil {
-				cause = echoErr
-			}
-			result <- cause
-		},
+type echoClientHandler struct {
+	client.BuiltinHandler
+	request []byte
+	result  chan error
+	echoErr error
+}
+
+func (h *echoClientHandler) OnOpen(ctx context.Context, s session.Session) {
+	if err := s.Send(ctx, h.request); err != nil {
+		h.echoErr = err
+		s.Close(ctx)
 	}
-	c, err := client.New([]string{endpoint}, callbacks, opts...)
+}
+
+func (h *echoClientHandler) OnMessage(ctx context.Context, s session.Session, reply []byte) error {
+	if !bytes.Equal(reply, h.request) {
+		return fmt.Errorf("unexpected echo %q", reply)
+	}
+	_, h.echoErr = fmt.Println(string(reply))
+	return s.Close(ctx)
+}
+
+func (h *echoClientHandler) OnClose(_ session.Session, cause error) {
+	if cause == nil {
+		cause = h.echoErr
+	}
+	h.result <- cause
+}
+
+func runClient(ctx context.Context, endpoint, text string, opts ...client.Option) error {
+	h := &echoClientHandler{request: []byte(text), result: make(chan error, 1), echoErr: errors.New("session closed before echo")}
+	c, err := client.New([]string{endpoint}, h, opts...)
 	if err != nil {
 		return err
 	}
@@ -116,7 +118,7 @@ func runClient(ctx context.Context, endpoint, text string, opts ...client.Option
 		return err
 	}
 	select {
-	case err := <-result:
+	case err := <-h.result:
 		return err
 	case <-ctx.Done():
 		return ctx.Err()

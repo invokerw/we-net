@@ -67,6 +67,21 @@ func (c *truncateConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
+type resumeHandler struct {
+	server.BuiltinHandler
+	opened   chan session.Session
+	messages chan []byte
+}
+
+func (h *resumeHandler) OnOpen(_ context.Context, s session.Session, _ server.Principal) {
+	h.opened <- s
+}
+
+func (h *resumeHandler) OnMessage(_ context.Context, _ session.Session, payload []byte) error {
+	h.messages <- payload
+	return nil
+}
+
 func TestResumePartialTCPWrite(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -75,18 +90,11 @@ func TestResumePartialTCPWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := &truncateDriver{Driver: tcp.New(), listening: make(chan string, 1), written: make(chan int, 1)}
-	opened := make(chan session.Session, 1)
-	messages := make(chan []byte, 1)
-	callbacks := func(server.Principal) session.Callbacks {
-		return session.Callbacks{
-			OnOpen:    func(_ context.Context, s session.Session) { opened <- s },
-			OnMessage: func(_ context.Context, _ session.Session, payload []byte) error { messages <- payload; return nil },
-		}
-	}
+	h := &resumeHandler{opened: make(chan session.Session, 1), messages: make(chan []byte, 1)}
 	authenticate := func(context.Context, []byte) (server.Principal, error) {
 		return server.Principal{PlayerID: "player"}, nil
 	}
-	s, err := server.New([]string{"tcp://127.0.0.1:0"}, callbacks, server.WithAuthenticator(authenticate), server.WithServerKey(key), server.WithDriver(d))
+	s, err := server.New([]string{"tcp://127.0.0.1:0"}, h, server.WithAuthenticator(authenticate), server.WithServerKey(key), server.WithDriver(d))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +119,7 @@ func TestResumePartialTCPWrite(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	c, err := client.New([]string{ep}, session.Callbacks{}, client.WithServerPublicKey(key.PublicKey()), client.WithDriver(d))
+	c, err := client.New([]string{ep}, client.BuiltinHandler{}, client.WithServerPublicKey(key.PublicKey()), client.WithDriver(d))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +130,7 @@ func TestResumePartialTCPWrite(t *testing.T) {
 	}
 	var remote session.Session
 	select {
-	case remote = <-opened:
+	case remote = <-h.opened:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
@@ -137,7 +145,7 @@ func TestResumePartialTCPWrite(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	select {
-	case m := <-messages:
+	case m := <-h.messages:
 		if !bytes.Equal(m, payload) {
 			t.Fatal(m)
 		}

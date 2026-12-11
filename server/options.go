@@ -73,16 +73,6 @@ func WithDriver(d transport.Driver) Option {
 	return func(s *Server) error { s.overrides = append(s.overrides, d); return nil }
 }
 
-func WithHandler(h Handler) Option {
-	return func(s *Server) error {
-		if h == nil {
-			return errors.New("server: nil handler")
-		}
-		s.handler = h
-		return nil
-	}
-}
-
 func WithGracePeriod(d time.Duration) Option {
 	return func(s *Server) error {
 		if d < 0 || d > math.MaxUint32*time.Millisecond {

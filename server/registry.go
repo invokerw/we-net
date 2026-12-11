@@ -59,22 +59,18 @@ func (s *Server) register(e *entry) {
 	e.index = -1
 	id := e.engine.ID()
 	s.sessions.shard(id)[id] = e
-	s.callbacks.Add(1)
-	started := false // accessed only by the serial notification dispatcher
-	e.engine.Observe(func(tr protocol.Transition) {
-		s.handler.OnStateChange(e.engine.Session(), tr.From, tr.To, tr.Cause)
-		if tr.To == session.StateActive && !started {
-			started = true
-			s.callbacks.Go(func() {
-				e.engine.RunCallbacks(s.newCallbacks(e.principal))
+	s.handlers.Add(1)
+	e.engine.Observe(func() {
+		s.handlers.Go(func() {
+			e.engine.RunHandler(s.handler, func(ctx context.Context, handle session.Session) {
+				s.handler.OnOpen(ctx, handle, e.principal)
 			})
-		}
-		if tr.To == session.StateClosed {
-			// A removed entry can still have a retiring writer holding quota. Join
-			// it before OnShutdown, including entries removed ahead of the drain.
-			_ = e.engine.End(context.Background(), session.Normal)
-			s.callbacks.Done()
-		}
+		})
+	}, func() {
+		// A removed entry can still have a retiring writer holding quota. Join
+		// it before OnShutdown, including entries removed ahead of the drain.
+		_ = e.engine.End(context.Background(), session.Normal)
+		s.handlers.Done()
 	}, func() { s.sessions.mark(e) }, s.checkOffline)
 }
 

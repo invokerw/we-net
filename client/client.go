@@ -19,7 +19,20 @@ import (
 )
 
 type Credentials func(context.Context) ([]byte, error)
-type StateHandler func(session.Session, session.State, session.State, error)
+
+// EventHandler handles events for the client's logical sessions.
+type EventHandler interface {
+	session.EventHandler
+	// OnOpen runs once when the client publishes a new session. Its context
+	// survives link recovery and is cancelled when the logical session ends.
+	OnOpen(ctx context.Context, s session.Session)
+}
+
+// BuiltinHandler can be embedded to implement only the events of interest.
+type BuiltinHandler struct{ session.BuiltinHandler }
+
+func (BuiltinHandler) OnOpen(context.Context, session.Session) {}
+
 type Limits = session.Limits
 type ReconnectPolicy struct{ Initial, Maximum, StableAfter time.Duration }
 type Option func(*Client) error
@@ -47,8 +60,7 @@ type Client struct {
 	policy              ReconnectPolicy
 	limits              Limits
 	tls                 *tls.Config
-	state               StateHandler
-	callbacks           session.Callbacks
+	handler             EventHandler
 	logger              *slog.Logger
 	mu                  sync.Mutex
 	closed              bool
@@ -58,15 +70,18 @@ type Client struct {
 	totals              Stats
 }
 
-// New creates a client with at least one endpoint in dial order. It uses the
-// transport directly by default. WithServerPublicKey enables pinned Noise.
-func New(endpoints []string, callbacks session.Callbacks, opts ...Option) (*Client, error) {
+// New creates a client with a handler and at least one endpoint in dial order.
+// It uses the transport directly by default. WithServerPublicKey enables pinned Noise.
+func New(endpoints []string, handler EventHandler, opts ...Option) (*Client, error) {
 	if len(endpoints) == 0 {
 		return nil, errors.New("client: at least one endpoint required")
 	}
+	if protocol.IsNilHandler(handler) {
+		return nil, errors.New("client: nil event handler")
+	}
 	c := &Client{
 		endpoints:   slices.Clone(endpoints),
-		callbacks:   callbacks,
+		handler:     handler,
 		compression: true,
 		lastDial:    -1,
 		policy:      ReconnectPolicy{100 * time.Millisecond, 5 * time.Second, 30 * time.Second},

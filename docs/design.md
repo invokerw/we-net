@@ -16,7 +16,7 @@
 - 断线自动重拨、指数退避、端点轮换，并用 `SessionID + token` 恢复原会话。
 - 服务端默认接受匿名会话，明文传输未压缩的消息。玩家认证、逐消息 DEFLATE 压缩和 Noise 加密可独立启用。
 - 提供压测工具 `wenetbench`，覆盖吞吐、延迟、断线恢复、弱网和慢消费场景。
-- 可观测：各层 `Stats`、会话状态回调、可接 pprof。
+- 各层通过 `Stats` 提供诊断信息，应用可订阅掉线和恢复通知，也可接入 pprof。
 
 ### 1.2 非目标
 
@@ -56,7 +56,7 @@ flowchart TD
 | --- | --- | --- |
 | `transport` | `Link`/`Listener`/`Driver` 契约、端点解析、记录读写、链路统计 | 仅标准库和协议库 |
 | `transport/tcp`、`transport/ws`、`transport/kcp` | 各协议的 `Driver` 实现 | `transport` + 原生库 |
-| `session` | 应用会话 `Session`、业务回调 `Callbacks`，以及可选的 `BatchSender` 和 `Diagnostics` | 无 |
+| `session` | 应用会话 `Session`、两端共有的 `EventHandler` 方法，以及可选的 `BatchSender` 和 `Diagnostics` | 无 |
 | `internal/protocol` | 两端共享的会话引擎：握手、帧、序号、ACK、缓冲、恢复 | `transport`、`session` |
 | `internal/protocol/wire` | 帧编解码、压缩、长度校验 | `session` |
 | `internal/protocol/secure` | 明文和 Noise 握手、记录加解密、令牌校验 | `session` |
@@ -76,7 +76,7 @@ we-net/
 │   ├── ws/
 │   └── kcp/
 ├── session/
-│   ├── session.go          # Session / Callbacks / BatchSender
+│   ├── session.go          # Session / EventHandler / BatchSender
 │   ├── stats.go            # State / Stats / Diagnostics
 │   ├── limits.go           # 会话配额
 │   └── reason.go           # 关闭与拒绝原因
@@ -93,7 +93,7 @@ we-net/
 ├── internal/protocol/
 │   ├── engine.go           # 逻辑会话和链路绑定
 │   ├── session.go          # 暴露给应用的会话句柄
-│   ├── callbacks.go        # 按序交付业务消息
+│   ├── handler.go          # 按序交付业务消息
 │   ├── active.go           # 活动链路的读写循环
 │   ├── lifecycle.go        # 状态变化、恢复与停服
 │   ├── sendbuf.go
@@ -113,8 +113,8 @@ we-net/
 | --- | --- | --- |
 | `transport.Session` / `netSession` | `transport.Link` | 一次物理连接。上层已有逻辑 `Session`，避免同名。 |
 | `transport.EndPoint` | `transport.Driver` + `server.Server` / `client.Client` | 参考里 EndPoint 同时抽象服务端与客户端；新库按职责拆开。 |
-| `EventHandler.OnBoot/OnShutdown` | `server.Handler.OnBoot/OnShutdown`（可选 `BuiltinHandler`） | 保留回调风格，空实现可匿名嵌入。 |
-| `OnOpen/OnConnect/OnClose/OnError/OnMessage` | `session.Callbacks` | 两端都按逻辑会话串行调用 `OnOpen`、`OnMessage`、`OnClose`。链路解绑和恢复由状态回调观察。 |
+| `EventHandler.OnBoot/OnShutdown` | `server.EventHandler.OnBoot/OnShutdown` | 业务可嵌入 `server.BuiltinHandler`，按需实现启动和停服事件。 |
+| `OnOpen/OnConnect/OnClose/OnError/OnMessage` | `server.EventHandler`、`client.EventHandler` | 两端都按逻辑会话串行调用 `OnOpen`、`OnMessage`、`OnClose`。`OnDisconnect` 通知掉线，`OnReconnect` 通知原会话恢复成功。 |
 | `Msg_App` | `DATA` | 每条 DATA 承载一次发送的业务字节串。握手、确认和心跳由协议引擎处理。 |
 | `Codec` / `SimpleCodec` | 业务自行编解码 | 应用可在 `Send` 前编码，在 `OnMessage` 中解析消息号、protobuf 或 JSON。 |
 | `Action(ActNone/ActClose/ActShutdown)` | `error` + `context.Context` | Go 惯例：返回错误或取消 ctx，不复制三态枚举。 |
@@ -408,14 +408,17 @@ package session
 
 type ID [16]byte
 
-type Callbacks struct {
-    OnOpen    func(context.Context, Session)
-    OnMessage func(context.Context, Session, []byte) error
-    OnClose   func(Session, error)
+type EventHandler interface {
+    OnMessage(ctx context.Context, s Session, payload []byte) error
+    OnDisconnect(s Session, cause error)
+    OnReconnect(s Session)
+    OnClose(s Session, cause error)
 }
 
 type Session interface {
     ID() ID
+    Context() any
+    SetContext(value any)
     Send(ctx context.Context, payload []byte) error
     TrySend(payload []byte) error
     Close(ctx context.Context) error
@@ -435,12 +438,15 @@ type Diagnostics interface {
 | `Send` / `TrySend` | 成功返回 `nil`，此时本地已复制载荷，调用方可复用切片。`nil` 和零长度切片都发送一条空 DATA。`Send` 在容量不足时等到有空间或 ctx 结束。`TrySend` 在暂时缺少容量时立即返回 `ErrWouldBlock`。单条载荷超过对端上限返回 `ErrTooLarge`。 |
 | `session.BatchSender` | 通过类型断言取得 `SendBatch`，一次按顺序提交整批。空批返回 `nil`，单条超长或整批超过固定容量返回 `ErrTooLarge`。其余失败也不会部分入队。 |
 | `session.Diagnostics` | `Stats()` 提供当前状态、累计入队和确认数、收发缓冲占用、重发次数及 RTT。监控可等待快照中的 `AckChanged` 观察下一次累计确认推进或会话关闭。 |
+| `Context` / `SetContext` | 读写该逻辑会话在本端关联的业务值。初值为 `nil`，断线恢复时保留。方法可并发调用，业务负责同步对值内容的并发修改。 |
 | `OnOpen` | 每个成功建立的逻辑会话调用一次，可在回调中直接发送。回调的 ctx 在逻辑会话终止时取消。 |
 | `OnMessage` | 每次交付一条完整的业务载荷。wire 已验证并按需解压，应用可修改或长期持有字节切片。返回错误会结束当前会话，并将这个错误交给本端 `OnClose`。 |
+| `OnDisconnect` | 本端检测到已建立的链路中断时调用，`cause` 给出掉线原因。每段离线期只通知一次，整个重试期间保留逻辑会话。 |
+| `OnReconnect` | 新链路成功恢复同一逻辑会话时调用一次，继续使用原来的 `Session`、业务值和 ctx。 |
 | `OnClose` | 逻辑会话结束时调用一次。正常关闭的 cause 为 `nil`，协议终止时为对应的 `session.Reason`。应用错误保留在产生错误的一端，对端收到 `CLOSE(Normal)` 时按正常关闭处理。 |
 | `Close` | 停止接受新发送，等待对端确认此前入队的数据，再发送 `CLOSE(Normal)`。断线期间允许恢复并继续排空。等待期间 ctx 取消或到期会结束本地会话并返回 `ctx.Err()`，恢复失败则返回会话原因。可以在回调内调用。 |
 
-两端都在每个逻辑会话独立的 goroutine 中依次调用 `OnOpen`、各次 `OnMessage`、`OnClose`。可按需填写回调。慢回调占满有界接收队列时，协议流控会暂停对端发送。链路解绑和恢复沿用同一组回调和 ctx。收到 `CLOSE(Normal)` 时，会话取消回调 ctx。接收端仍按序将已入队的载荷交给 `OnMessage`，直到队列耗尽或回调返回错误，然后调用 `OnClose`。因此最后几次 `OnMessage` 可能收到已取消的 ctx。
+两端都在每个逻辑会话独立的 goroutine 中依次调用 `OnOpen`、各次 `OnMessage`、`OnClose`。`OnOpen` 返回后，掉线与恢复通知在独立的 goroutine 中按序交付，可以与 `OnMessage` 并发执行。`OnClose` 在这些通知结束后调用。不同会话可以并发调用同一个 handler。慢处理占满有界接收队列时，协议流控会暂停对端发送。收到 `CLOSE(Normal)` 时，会话取消业务 ctx。接收端仍按序将已入队的载荷交给 `OnMessage`，直到队列耗尽或方法返回错误，然后调用 `OnClose`。因此最后几次 `OnMessage` 可能收到已取消的 ctx。
 
 #### 从 v1 迁移
 
@@ -448,11 +454,11 @@ type Diagnostics interface {
 
 | v1 调用 | v2 接入方式 |
 | --- | --- |
-| `OnSession`、`Recv`、`RecvBatch` | `server.New` 接受按认证后的 `Principal` 创建 `session.Callbacks` 的工厂，`client.New` 直接接受 `session.Callbacks`。两端均可按需填写 `OnOpen`、`OnMessage`、`OnClose`。 |
+| `OnSession`、`Recv`、`RecvBatch` | 给 `server.New`、`client.New` 传入各自的 `EventHandler`。嵌入对应的 `BuiltinHandler` 后可按需实现业务方法。服务端的 `OnOpen` 接收 `Principal`。 |
 | `session.Message{ID, Payload}`、`session.Received.ID` | 将业务消息号编码进 `[]byte`。例如两端可约定前 4 字节为大端 `uint32`，在 `OnMessage` 中先校验长度，再解出消息号与正文。 |
 | `seq, err := s.Send(...)`、`s.WaitAck(ctx, seq)` | 发送改为 `err := s.Send(ctx, payload)`。发完最后一条可直接 `s.Close(ctx)`。需要知道某次操作是否被业务处理时，由应用在请求和响应中携带请求 ID。 |
 | `s.SendBatch(ctx, []session.Message{...})` | 通过 `session.BatchSender` 提交 `[][]byte`，返回 `error`。 |
-| `s.State()`、`s.Stats()` | 链路状态变化通过 `client.WithStateHandler` 或 `server.Handler.OnStateChange` 订阅，单次快照通过 `session.Diagnostics` 读取。 |
+| `s.State()`、`s.Stats()` | 两端通过 `OnDisconnect` 和 `OnReconnect` 订阅掉线与恢复，通过 `session.Diagnostics` 读取当前协议状态和统计快照。 |
 | `Message.NoCompress` | 在 `client.New` 或 `server.New` 中设置 `WithCompression(false)`，关闭整个会话双向 DATA 压缩。 |
 
 ### 8.2 server
@@ -466,16 +472,15 @@ type Principal struct {
 }
 
 type Authenticator func(ctx context.Context, credential []byte) (Principal, error)
-type CallbackFactory func(Principal) session.Callbacks
 
-type Handler interface {
+type EventHandler interface {
+    session.EventHandler
     OnBoot(s *Server)
     OnShutdown(s *Server)
-    // 同一会话串行通知，回调应及时返回。
-    OnStateChange(s session.Session, from, to session.State, cause error)
+    OnOpen(ctx context.Context, s session.Session, principal Principal)
 }
 
-type BuiltinHandler struct{} // 实现 Handler 的三个空方法，可匿名嵌入
+type BuiltinHandler struct{ session.BuiltinHandler }
 type Option func(*Server) error
 
 type Stats struct {
@@ -493,7 +498,7 @@ type Stats struct {
     Duplicates         uint64 `json:"duplicates"`
 }
 
-func New(listen []string, newCallbacks CallbackFactory, opts ...Option) (*Server, error)
+func New(listen []string, handler EventHandler, opts ...Option) (*Server, error)
 func WithAuthenticator(fn Authenticator) Option
 func WithServerKey(key *ecdh.PrivateKey) Option
 func WithPlaintext() Option
@@ -503,9 +508,9 @@ func (s *Server) Shutdown(ctx context.Context) error
 func (s *Server) Stats() Stats
 ```
 
-`New` 要求至少一个监听端点和会话回调工厂。`WithAuthenticator(fn)` 开启玩家认证，`WithCompression(true)` 允许协商 DEFLATE，`WithServerKey(key)` 使用 X25519 私钥开启 Noise。三项默认关闭。`WithPlaintext()` 可显式选择默认的明文模式，与密钥选项互斥。其他配置包括 `WithDriver(...)`、`WithHandler(h)`、`WithGracePeriod(d)`、`WithLimits(limits)`、`WithLogger(l)`。生命周期通知默认使用 `BuiltinHandler`。`WithLimits` 包含本端接收上限、各项预算及握手和控制帧限制。
+`New` 要求至少一个监听端点和一个 `EventHandler`。使用 `BuiltinHandler{}` 可接受默认的空实现。`WithAuthenticator(fn)` 开启玩家认证，`WithCompression(true)` 允许协商 DEFLATE，`WithServerKey(key)` 使用 X25519 私钥开启 Noise。三项默认关闭。`WithPlaintext()` 可显式选择默认的明文模式，与密钥选项互斥。其他配置包括 `WithDriver(...)`、`WithGracePeriod(d)`、`WithLimits(limits)`、`WithLogger(l)`。`WithLimits` 包含本端接收上限、各项预算及握手和控制帧限制。
 
-`Serve` 打开所有监听器后调用一次 `OnBoot`，随后开始接入。部分监听失败则回收已打开的监听器并返回错误。首次 READY 提交并完成 `OnStateChange(..., Active)` 通知后，服务端调用回调工厂。匿名会话传入 `Principal{}`，启用认证时传入校验函数返回的身份。随后调用 `OnOpen` 并开始派发 `OnMessage`。首条 DATA 可以提前在预算内入队。恢复成功时再次通知 Active，后续消息沿用原回调与身份。
+`Serve` 打开所有监听器后调用一次 `OnBoot`，随后开始接入。部分监听失败则回收已打开的监听器并返回错误。首次 READY 提交后，服务端调用 `OnOpen(ctx, s, principal)`。匿名会话传入 `Principal{}`，启用认证时传入校验函数返回的身份。业务可用 `s.SetContext` 保存玩家数据，后续的事件方法可用 `s.Context()` 取回。首条 DATA 可以提前在预算内入队。恢复绑定提交后，服务端调用 `OnReconnect(s)`，后续消息沿用原会话和身份。
 
 `Shutdown(ctx)` 停止监听、候选绑定和新的发送入队，撤销恢复资格并回收挂起会话。活动绑定继续发送已入队消息、接收确认，直到 `txAck == txLast` 或 ctx 到期。对仍可写的绑定尽力发 `CLOSE(Shutdown)` 后关闭，终止会话等待和业务 ctx。完成回收并等待业务回调结束后，同一次成功启动的服务调用一次 `OnShutdown`，并发停服共用此次关闭。客户端动作见第 7.3 节。
 
@@ -525,6 +530,12 @@ func (s *Server) Stats() Stats
 ```go
 package client
 
+type EventHandler interface {
+    session.EventHandler
+    OnOpen(ctx context.Context, s session.Session)
+}
+
+type BuiltinHandler struct{ session.BuiltinHandler }
 type Option func(*Client) error
 
 type Stats struct {
@@ -540,7 +551,7 @@ type Stats struct {
     RTT              time.Duration `json:"rtt"`
 }
 
-func New(endpoints []string, callbacks session.Callbacks, opts ...Option) (*Client, error)
+func New(endpoints []string, handler EventHandler, opts ...Option) (*Client, error)
 func WithServerPublicKey(key *ecdh.PublicKey) Option
 func WithPlaintext() Option
 func WithCompression(enabled bool) Option
@@ -549,11 +560,11 @@ func (c *Client) Close(ctx context.Context) error
 func (c *Client) Stats() Stats
 ```
 
-`New` 要求至少一个接入端点和会话回调。省略密钥时使用明文。使用 `WithServerPublicKey(key)` 可固定服务端 X25519 公钥并开启 Noise。客户端按端点列表顺序首次拨号。服务端请求玩家凭据时调用 `WithCredentials(fn)` 提供的函数，省略该选项时由服务端校验空凭据。匿名服务端跳过此回调。其他配置包括 `WithDriver(...)`、`WithReconnect(policy)`、`WithLimits(limits)`、`WithCompression(enabled)`、`WithTLSConfig(cfg)`、`WithStateHandler(fn)`、`WithLogger(l)`。
+`New` 要求至少一个接入端点和一个 `EventHandler`。省略密钥时使用明文。使用 `WithServerPublicKey(key)` 可固定服务端 X25519 公钥并开启 Noise。客户端按端点列表顺序首次拨号。服务端请求玩家凭据时调用 `WithCredentials(fn)` 提供的函数，省略该选项时由服务端校验空凭据。匿名服务端跳过此回调。其他配置包括 `WithDriver(...)`、`WithReconnect(policy)`、`WithLimits(limits)`、`WithCompression(enabled)`、`WithTLSConfig(cfg)`、`WithLogger(l)`。
 
-`Connect(ctx)` 包含首次拨号、轮换、退避以及直至 READY_OK 的握手，按第 7.3、9 节处理可重试错误。已经取得 OPEN_OK 而 READY_OK 丢失时，后续尝试使用已保存的 ID 和令牌走 RESUME。ctx 先到期则返回 `ctx.Err()` 并释放本次候选和未返回的本地会话。首次 Active 通知后，客户端为成功交给 `Connect` 的 Session 启动业务回调。调用方可直接使用返回的 Session，后台负责后续重拨。断线期间业务继续持有同一对象。
+`Connect(ctx)` 包含首次拨号、轮换、退避以及直至 READY_OK 的握手，按第 7.3、9 节处理可重试错误。已经取得 OPEN_OK 而 READY_OK 丢失时，后续尝试使用已保存的 ID 和令牌走 RESUME。ctx 先到期则返回 `ctx.Err()` 并释放本次候选和未返回的本地会话。客户端为成功交给 `Connect` 的 Session 调用一次 `OnOpen`。调用方可直接使用返回的 Session，后台负责后续重拨。断线期间业务继续持有同一对象。
 
-`WithStateHandler` 接收每会话串行的状态事件。收到 `CLOSE(Shutdown)` 后，下一次 `Connect` 优先在其余可用端点发起新 OPEN。若原进程的整个端点组均已停服，业务可将其他进程的端点列表传给 `client.New`，创建新 Client 登录并同步旧会话的未确认消息。`Client.Close(ctx)` 取消尚未完成的登录。对于已交给应用的会话，它先按 `Session.Close(ctx)` 排空，再退出连接循环。
+首次登录失败通过 `Connect` 返回错误。已建立的会话掉线后，客户端在恢复握手完成时调用 `OnReconnect`，宽限期届满等最终失败则通过 `OnClose` 报告原因。收到 `CLOSE(Shutdown)` 后，下一次 `Connect` 优先在其余可用端点发起新 OPEN。若原进程的整个端点组均已停服，业务可将其他进程的端点列表传给 `client.New`，创建新 Client 登录并同步旧会话的未确认消息。`Client.Close(ctx)` 取消尚未完成的登录。对于已交给应用的会话，它先按 `Session.Close(ctx)` 排空，再退出连接循环。
 
 客户端 `Stats` 的缓冲字节数和当前绑定 RTT 为瞬时值，其余为 Client 生命周期累计值。发起 RESUME 计尝试，收到有效 READY_OK 才计成功。
 
@@ -566,7 +577,7 @@ func (c *Client) Stats() Stats
 3. 每次拨号和整个候选握手分别最多 5 s。首次拨号、轮换和退避均受 `Connect(ctx)` 取消约束。有待恢复的 ID 时还受原宽限截止时间约束。返回 Session 后改由 Client 关闭信号和剩余宽限期约束。等待可立即被取消。
 4. 活动链路空闲 10 s 发 PING，等待流控放行时也至少每 10 s 探测一次。读者可继续读链路时，30 s 内无有效入站帧则解绑。两端使用各自的单调时钟，服务端独立执行到期回收。
 
-会话状态事件 `Opening → Active → Detached → Resuming → Active`（或 `→ Closed`）按会话串行投递，回调在协议锁外执行。宽限期由服务端共享定时器管理。
+协议引擎跟踪 `Opening → Active → Detached → Resuming → Active` 及最终的 `Closed` 状态。应用可从 `session.Diagnostics` 读取当前状态。事件方法在协议锁外执行，宽限期由服务端共享定时器管理。
 
 ## 10. 并发模型与关闭
 
