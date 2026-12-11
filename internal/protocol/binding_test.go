@@ -71,7 +71,7 @@ func testBindings(t *testing.T, key *ecdh.PrivateKey) {
 				}
 			}
 			cb, sb, first := connect(t, ctx, clients, ln, ep, key)
-			open := wire.Control{Kind: wire.Open, Mask: wire.AllowNone | wire.AllowDeflate, MaxPlain: 60 * 1024, Credential: []byte("test-player")}
+			open := wire.Control{Kind: wire.Open, Mask: wire.AllowNone | wire.AllowLZ4, MaxPlain: 60 * 1024, Credential: []byte("test-player")}
 			if err = cb.WriteControl(ctx, open); err != nil {
 				t.Fatal(err)
 			}
@@ -85,7 +85,7 @@ func testBindings(t *testing.T, key *ecdh.PrivateKey) {
 			if err != nil || !bytes.Equal(open.Credential, offer.Credential) {
 				t.Fatal("OPEN", err)
 			}
-			compression, err := wire.SelectCompression(offer.Mask, wire.AllowNone|wire.AllowDeflate)
+			compression, err := wire.SelectCompression(offer.Mask, wire.AllowNone|wire.AllowLZ4)
 			if err != nil {
 				t.Fatal(err)
 			}

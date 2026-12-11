@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	github.com/flynn/noise v1.1.0
 	github.com/gorilla/websocket v1.5.3
+	github.com/pierrec/lz4/v4 v4.1.35
 	github.com/xtaci/kcp-go/v5 v5.7.11
 	go.uber.org/goleak v1.3.0
 )

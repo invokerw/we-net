@@ -83,7 +83,7 @@ func WithGracePeriod(d time.Duration) Option {
 	}
 }
 
-// WithCompression enables DEFLATE for clients that offer it. The default is false.
+// WithCompression enables LZ4 for clients that offer it. The default is false.
 func WithCompression(enabled bool) Option {
 	return func(s *Server) error {
 		s.compression = enabled

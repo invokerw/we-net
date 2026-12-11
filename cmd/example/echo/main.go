@@ -130,7 +130,7 @@ func main() {
 	text := flag.String("message", "hello, we-net", "message to echo")
 	var enable features
 	flag.BoolVar(&enable.auth, "auth", false, "verify player credentials")
-	flag.BoolVar(&enable.compress, "compress", false, "enable negotiated DEFLATE compression")
+	flag.BoolVar(&enable.compress, "compress", false, "enable negotiated LZ4 compression")
 	flag.BoolVar(&enable.encrypt, "encrypt", false, "enable Noise encryption on both endpoints")
 	plaintext := flag.Bool("plaintext", false, "explicitly select the default plaintext mode")
 	flag.Parse()

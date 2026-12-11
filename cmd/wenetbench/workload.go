@@ -61,8 +61,8 @@ func (w workload) validate() error {
 	if w.Pattern != "repeated" && w.Pattern != "random" && w.Pattern != "mixed" {
 		return errors.New("pattern must be repeated, random or mixed")
 	}
-	if w.Compression != "none" && w.Compression != "deflate" {
-		return errors.New("compression must be none or deflate")
+	if w.Compression != "none" && w.Compression != "lz4" {
+		return errors.New("compression must be none or lz4")
 	}
 	return nil
 }

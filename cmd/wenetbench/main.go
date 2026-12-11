@@ -78,7 +78,7 @@ func command(ctx context.Context, args []string, out, stderr io.Writer) error {
 		f.IntVar(&c.EchoBatch, "echo-batch", 0, "maximum uploads received and echoed together (1..16, 0 follows batch)")
 		f.Uint64Var(&c.Seed, "seed", c.Seed, "workload and reconnect timing seed")
 		f.StringVar(&c.Pattern, "pattern", "", "random, repeated or mixed")
-		f.StringVar(&c.Compression, "compression", "", "none or deflate")
+		f.StringVar(&c.Compression, "compression", "", "none or lz4")
 		f.DurationVar(&c.Every, "disconnect-every", c.Every, "interval between physical link cuts")
 		f.DurationVar(&c.SlowPause, "slow-pause", c.SlowPause, "initial consumer pause in slow or mixed")
 		f.IntVar(&c.ReceiveSlots, "recv-slots", c.ReceiveSlots, "player receive queue messages (slow defaults to 8)")
@@ -114,7 +114,7 @@ func command(ctx context.Context, args []string, out, stderr io.Writer) error {
 		if c.Compression == "" {
 			c.Compression = "none"
 			if c.Scenario == "compress" || c.Scenario == "mixed" {
-				c.Compression = "deflate"
+				c.Compression = "lz4"
 			}
 		}
 		if err := c.validate(); err != nil {

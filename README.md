@@ -36,7 +36,7 @@ c, err := client.New(endpoints, client.BuiltinHandler{})
 | 功能 | 服务端启用方式 | 客户端行为 |
 | --- | --- | --- |
 | 玩家认证 | `server.WithAuthenticator(authenticate)` | 配置 `client.WithCredentials(fn)` 后，首次连接和恢复时按服务端请求取凭据。省略时由校验函数决定是否接受空凭据。拒绝时返回 `session.AuthDenied`。匿名连接跳过客户端凭据回调，服务端 `OnOpen` 收到 `server.Principal{}`。 |
-| DATA 压缩 | `server.WithCompression(true)` | 自动协商 DEFLATE。`client.WithCompression(false)` 可要求双向都使用未压缩 DATA。 |
+| DATA 压缩 | `server.WithCompression(true)` | 自动协商 LZ4。`client.WithCompression(false)` 可要求双向都使用未压缩 DATA。 |
 | Noise 加密 | `server.WithServerKey(privateKey)` | 配置匹配的 `client.WithServerPublicKey(publicKey)`。模式或公钥不匹配时尝试备用端点，本轮全部不匹配时报告 `session.EncryptionMismatch`。 |
 
 可以用 `errors.Is` 判断上述错误。明文模式下，TCP、WS 和 KCP 直接传输恢复令牌、业务消息及启用认证时的凭据。WSS 仍由 TLS 保护。匿名会话恢复时也要校验令牌。

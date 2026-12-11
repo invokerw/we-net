@@ -458,7 +458,7 @@ func TestGlobalReceiveWakeAndResetOnRebind(t *testing.T) {
 }
 
 func TestNegotiatedSendCompression(t *testing.T) {
-	for _, compression := range []wire.Compression{wire.None, wire.Deflate} {
+	for _, compression := range []wire.Compression{wire.None, wire.LZ4} {
 		synctest.Test(t, func(t *testing.T) {
 			e := testEngine(t, session.DefaultLimits(), compression, nil, nil)
 			defer e.Close(t.Context())
@@ -479,7 +479,7 @@ func TestNegotiatedSendCompression(t *testing.T) {
 			for seq := uint64(1); seq <= 4; seq++ {
 				f := p.want(t, wire.Data, seq, 0, 0)
 				frame, err := f.body.AppendFrame(nil, seq, 0)
-				if err != nil || (frame[1] != 0) != (compression == wire.Deflate) {
+				if err != nil || (frame[1] != 0) != (compression == wire.LZ4) {
 					t.Fatalf("DATA %d, compression %d: flags %d, error %v", seq, compression, frame[1], err)
 				}
 			}
@@ -492,7 +492,7 @@ func TestSendStorageLifetimes(t *testing.T) {
 		l := session.DefaultLimits()
 		l.MaxPlain, l.SendBytes, l.InflightBytes = 2048, 2048, 2048
 		budget := NewBudget(2048)
-		a := testEngine(t, l, wire.Deflate, budget, nil)
+		a := testEngine(t, l, wire.LZ4, budget, nil)
 		defer a.Close(t.Context())
 		b := testEngine(t, l, wire.None, budget, nil)
 		defer b.Close(t.Context())

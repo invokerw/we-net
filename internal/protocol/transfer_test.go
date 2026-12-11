@@ -122,7 +122,7 @@ func TestEncryptedBidirectionalFaults(t *testing.T) {
 	ca, sb := tcpBindings(t, ctx, key, nil)
 	l := session.DefaultLimits()
 	l.MaxPlain, l.ReceiveMessages, l.ReceiveBytes, l.InflightMessages = 1024, 5, 4096, 12
-	a, b := testEngine(t, l, wire.Deflate, nil, nil), testEngine(t, l, wire.Deflate, nil, nil)
+	a, b := testEngine(t, l, wire.LZ4, nil, nil), testEngine(t, l, wire.LZ4, nil, nil)
 	defer a.Close(ctx)
 	defer b.Close(ctx)
 	ac, bc := &faultBinding{Binding: ca}, &faultBinding{Binding: sb}
@@ -198,7 +198,7 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := testEngine(t, session.DefaultLimits(), wire.Deflate, nil, nil)
+	e := testEngine(t, session.DefaultLimits(), wire.LZ4, nil, nil)
 	defer e.Close(ctx)
 	payload := bytes.Repeat([]byte("snapshot"), 256)
 	if seq, err := e.Send(ctx, payload); seq != 1 || err != nil {

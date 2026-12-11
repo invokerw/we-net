@@ -14,8 +14,8 @@ func controls() []Control {
 	id := session.ID{15: 1}
 	token := [32]byte{31: 99}
 	return []Control{
-		{Kind: Open, Mask: AllowNone | AllowDeflate, MaxPlain: 61440, Credential: []byte("player")},
-		{Kind: OpenOK, Epoch: 1, SID: id, Token: token, Compression: Deflate, MaxPlain: 8192, GraceMS: 120000},
+		{Kind: Open, Mask: AllowNone | AllowLZ4, MaxPlain: 61440, Credential: []byte("player")},
+		{Kind: OpenOK, Epoch: 1, SID: id, Token: token, Compression: LZ4, MaxPlain: 8192, GraceMS: 120000},
 		{Kind: Resume, Ack: 8, TxAck: 7, TxTried: 9, SID: id, Token: token, Credential: []byte("again")}, {Kind: ResumeOK, Ack: 7, Epoch: 2, TxAck: 6, TxTried: 8},
 		{Kind: Ready, Ack: 8, Epoch: 2}, {Kind: ReadyOK, Ack: 7, Epoch: 2}, {Kind: Reject, Reason: session.Busy}, {Kind: Close, Ack: 9, Reason: session.Normal},
 		{Kind: ACK, Ack: 9}, {Kind: ACK, Ack: 8, Flags: Gap}, {Kind: ACK, Ack: 8, Flags: Paused}, {Kind: Ping, Ack: 9, PingID: 55}, {Kind: Pong, Ack: 9, PingID: 55},
@@ -79,10 +79,10 @@ func TestControlFieldValidation(t *testing.T) {
 	if _, err := NegotiatedData(open, ok, true); err == nil {
 		t.Fatal("accepted unoffered algorithm")
 	}
-	if got, err := SelectCompression(AllowNone|AllowDeflate, AllowNone); err != nil || got != None {
+	if got, err := SelectCompression(AllowNone|AllowLZ4, AllowNone); err != nil || got != None {
 		t.Fatal("missing none fallback")
 	}
-	if _, err := SelectCompression(AllowDeflate, AllowDeflate); err == nil {
+	if _, err := SelectCompression(AllowLZ4, AllowLZ4); err == nil {
 		t.Fatal("accepted missing mandatory none")
 	}
 }

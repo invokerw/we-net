@@ -33,19 +33,19 @@ const (
 type CompressionMask uint8
 
 const (
-	AllowNone    CompressionMask = 1 << None
-	AllowDeflate CompressionMask = 1 << Deflate
+	AllowNone CompressionMask = 1 << None
+	AllowLZ4  CompressionMask = 1 << LZ4
 )
 
 // OfferedCompression lists the algorithms this endpoint accepts in OPEN.
-func OfferedCompression(deflate bool) CompressionMask {
-	if deflate {
-		return AllowNone | AllowDeflate
+func OfferedCompression(enabled bool) CompressionMask {
+	if enabled {
+		return AllowNone | AllowLZ4
 	}
 	return AllowNone
 }
 
-func (m CompressionMask) supports(c Compression) bool { return c <= Deflate && m&(1<<c) != 0 }
+func (m CompressionMask) supports(c Compression) bool { return c <= LZ4 && m&(1<<c) != 0 }
 
 // SelectCompression chooses an algorithm both endpoints advertised in OPEN.
 func SelectCompression(client, server CompressionMask) (Compression, error) {
@@ -53,8 +53,8 @@ func SelectCompression(client, server CompressionMask) (Compression, error) {
 	if !common.supports(None) {
 		return None, ErrInvalidFrame
 	}
-	if common.supports(Deflate) {
-		return Deflate, nil
+	if common.supports(LZ4) {
+		return LZ4, nil
 	}
 	return None, nil
 }
@@ -86,7 +86,7 @@ func (f Control) valid() bool {
 	case Open:
 		return f.Ack == 0 && f.Mask.supports(None) && validMax(f.MaxPlain) && len(f.Credential) <= MaxCredential
 	case OpenOK:
-		return f.Ack == 0 && f.Epoch != 0 && f.Compression <= Deflate && validMax(f.MaxPlain)
+		return f.Ack == 0 && f.Epoch != 0 && f.Compression <= LZ4 && validMax(f.MaxPlain)
 	case Resume:
 		return len(f.Credential) <= MaxCredential && f.TxAck <= f.TxTried
 	case ResumeOK:

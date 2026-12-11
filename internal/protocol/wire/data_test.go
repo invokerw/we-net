@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	hiVector      = "1000000000000000002a00000000000000126869"
-	deflateVector = "1001000000000000002b000000000000001202004b4c1c0523190000"
+	hiVector  = "1000000000000000002a00000000000000126869"
+	lz4Vector = "1001000000000000002b000000000000001202001f610100ffe8506161616161"
 )
 
 func mustCodec(t testing.TB, local, peer int, compression Compression) *DataCodec {
@@ -35,14 +35,14 @@ func vector(t testing.TB, src string) []byte {
 }
 
 func TestDesignVectors(t *testing.T) {
-	c := mustCodec(t, DefaultMaxPlain, DefaultMaxPlain, Deflate)
+	c := mustCodec(t, DefaultMaxPlain, DefaultMaxPlain, LZ4)
 	for _, tt := range []struct {
 		hex     string
 		seq     uint64
 		payload []byte
 	}{
 		{hiVector, 42, []byte("hi")},
-		{deflateVector, 43, bytes.Repeat([]byte{'a'}, 512)},
+		{lz4Vector, 43, bytes.Repeat([]byte{'a'}, 512)},
 	} {
 		frame := vector(t, tt.hex)
 		msg, ack, err := c.Decode(frame)
@@ -75,7 +75,7 @@ func TestDesignVectors(t *testing.T) {
 }
 
 func TestDirectionalLimits(t *testing.T) {
-	for _, compression := range []Compression{None, Deflate} {
+	for _, compression := range []Compression{None, LZ4} {
 		for _, limits := range [][2]int{{60 * 1024, 8 * 1024}, {8 * 1024, 60 * 1024}} {
 			local, limit := limits[0], limits[1]
 			sender := mustCodec(t, local, limit, compression)
@@ -97,7 +97,7 @@ func TestDirectionalLimits(t *testing.T) {
 			if _, err := sender.Prepare(payload); !errors.Is(err, session.ErrTooLarge) {
 				t.Fatalf("send above peer limit %d = %v", limit, err)
 			}
-			smaller := mustCodec(t, limit-1, MaxPlain, Deflate)
+			smaller := mustCodec(t, limit-1, MaxPlain, LZ4)
 			if _, ack, err := smaller.Decode(frame); !errors.Is(err, ErrInvalidFrame) || ack != 0 {
 				t.Fatalf("receive above local limit %d = %v", limit-1, err)
 			}
@@ -106,19 +106,27 @@ func TestDirectionalLimits(t *testing.T) {
 }
 
 func TestDataBoundariesAndCompressionChoice(t *testing.T) {
-	c := mustCodec(t, MaxPlain, MaxPlain, Deflate)
+	c := mustCodec(t, MaxPlain, MaxPlain, LZ4)
 	random := make([]byte, 1024)
 	rand.New(rand.NewSource(42)).Read(random)
+	// A nine-byte run makes a 510-byte block. The length prefix uses the two bytes saved.
+	breakEven := bytes.Clone(random[:512])
+	clear(breakEven[:9])
+	oneByteSaved := bytes.Clone(breakEven)
+	oneByteSaved[9] = 0
 	for _, tt := range []struct {
 		name        string
 		payload     []byte
 		compression Compression
 		flag        byte
 	}{
-		{"empty", nil, Deflate, 0},
-		{"below threshold", make([]byte, 511), Deflate, 0},
-		{"at threshold", make([]byte, 512), Deflate, compressed},
-		{"incompressible", random, Deflate, 0},
+		{"empty", nil, LZ4, 0},
+		{"below threshold", make([]byte, 511), LZ4, 0},
+		{"at threshold", make([]byte, 512), LZ4, compressed},
+		{"incompressible", random, LZ4, 0},
+		{"break even with length prefix", breakEven, LZ4, 0},
+		{"save one byte with length prefix", oneByteSaved, LZ4, compressed},
+		{"maximum compressed payload", make([]byte, MaxPlain), LZ4, compressed},
 		{"forbidden", make([]byte, 512), None, 0},
 		{"wire maximum", make([]byte, MaxPlain), None, 0},
 	} {
@@ -155,12 +163,13 @@ func TestDataBoundariesAndCompressionChoice(t *testing.T) {
 }
 
 func TestInvalidDataDoesNotExposeACK(t *testing.T) {
-	c := mustCodec(t, MaxPlain, MaxPlain, Deflate)
-	raw, zipped := vector(t, hiVector), vector(t, deflateVector)
+	c := mustCodec(t, MaxPlain, MaxPlain, LZ4)
+	raw, zipped := vector(t, hiVector), vector(t, lz4Vector)
 	invalid := map[string][]byte{
 		"short header": raw[:headerSize-1], "oversize record": append(bytes.Clone(raw), make([]byte, MaxPlain)...),
-		"missing plain length": zipped[:headerSize+1], "truncated stream": zipped[:len(zipped)-1],
-		"trailing bytes": append(bytes.Clone(zipped), 0), "second stream": append(bytes.Clone(zipped), zipped[headerSize+2:]...),
+		"missing plain length": zipped[:headerSize+1], "empty block": zipped[:headerSize+2],
+		"truncated block": zipped[:len(zipped)-1],
+		"trailing bytes":  append(bytes.Clone(zipped), 0), "second block": append(bytes.Clone(zipped), zipped[headerSize+2:]...),
 	}
 	for name, patch := range map[string]func([]byte){
 		"control frame": func(f []byte) { f[0] = 0x11 }, "reserved flag": func(f []byte) { f[1] |= 0x80 },
@@ -187,9 +196,9 @@ func TestInvalidDataDoesNotExposeACK(t *testing.T) {
 }
 
 func FuzzDecodeData(f *testing.F) {
-	c := mustCodec(f, DefaultMaxPlain, DefaultMaxPlain, Deflate)
+	c := mustCodec(f, DefaultMaxPlain, DefaultMaxPlain, LZ4)
 	f.Add(vector(f, hiVector))
-	f.Add(vector(f, deflateVector))
+	f.Add(vector(f, lz4Vector))
 	f.Add([]byte{})
 	f.Fuzz(func(t *testing.T, frame []byte) {
 		msg, ack, err := c.Decode(frame)

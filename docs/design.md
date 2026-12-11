@@ -14,7 +14,7 @@
 - TCP、WebSocket、KCP 共用有序可靠的 `Link` 契约。新增驱动应通过第 4.1 节的记录流契约测试。
 - 每个方向独立序号，累计 ACK + 发送缓冲区，保证有序、去重、重传、背压。
 - 断线自动重拨、指数退避、端点轮换，并用 `SessionID + token` 恢复原会话。
-- 服务端默认接受匿名会话，明文传输未压缩的消息。玩家认证、逐消息 DEFLATE 压缩和 Noise 加密可独立启用。
+- 服务端默认接受匿名会话，明文传输未压缩的消息。玩家认证、逐消息 LZ4 压缩和 Noise 加密可独立启用。
 - 提供压测工具 `wenetbench`，覆盖吞吐、延迟、断线恢复、弱网和慢消费场景。
 - 各层通过 `Stats` 提供诊断信息，应用可订阅掉线和恢复通知，也可接入 pprof。
 
@@ -223,7 +223,7 @@ type Stats struct {
 | `0x04 RESUME_OK` | `epoch:u64, txAck:u64, txTried:u64`。头部 `ack` 为服务端快照的 `rx`。 |
 | `0x05 READY` / `0x06 READY_OK` | `epoch:u64`，指向待激活的绑定。 |
 | `0x07 REJECT` / `0x0F CLOSE` | `reason:u16`。REJECT 只关闭候选链路，CLOSE 结束逻辑会话。 |
-| `0x10 DATA` | 业务帧，帧体自偏移 18 开始。无标志时直接携带一次 `Send` 的原始字节串，长度可为 0。置 `Compressed` 时携带 `plainLen:u16` 和一个完整的原始 DEFLATE 流。 |
+| `0x10 DATA` | 业务帧，帧体自偏移 18 开始。无标志时直接携带一次 `Send` 的原始字节串，长度可为 0。置 `Compressed` 时携带 `plainLen:u16` 和一个独立的原始 LZ4 块（LZ4 block，无帧头、无字典）。 |
 | `0x11 ACK` | 空帧体。`Paused` 暂停该方向的 DATA，flags 为 0 表示放行。收到有效的 `Gap` 时解绑并走 RESUME。 |
 | `0x12 PING` / `0x13 PONG` | `id:u64`，PONG 原样回显，发送端用本地单调时钟算 RTT。 |
 
@@ -231,7 +231,7 @@ type Stats struct {
 
 `maxPlain` 限制**一条 DATA 解压后的业务载荷字节数**，合法范围为 1～65,501 B（65,535 − 18 − 16），默认 60 KiB。两端各保存自己的接收上限和对端的接收上限。`Send` 按对端上限校验，读者按本端上限校验。例如 OPEN 报 60 KiB、OPEN_OK 报 8 KiB，服务端可下发 60 KiB 快照，客户端每条上行最多 8 KiB。
 
-压缩编号为 `0=none, 1=deflate`，mask 第 n 位表示支持编号 n，双方必须支持 `none`。服务端从交集中选一个编号用于双向 DATA，客户端校验 OPEN_OK 的选择。该编号和两个方向的 `maxPlain` 仅在 OPEN/OPEN_OK 确定，双方按 SessionID 保存至关闭。RESUME 和 RESUME_OK 都沿用这三个值。候选端点无法履行原参数时返回 `REJECT(Incompatible)`。
+压缩编号为 `0=none, 1=lz4`，mask 第 n 位表示支持编号 n，双方必须支持 `none`。服务端从交集中选一个编号用于双向 DATA，客户端校验 OPEN_OK 的选择。该编号和两个方向的 `maxPlain` 仅在 OPEN/OPEN_OK 确定，双方按 SessionID 保存至关闭。RESUME 和 RESUME_OK 都沿用这三个值。候选端点无法履行原参数时返回 `REJECT(Incompatible)`。
 
 `epoch` 是会话内的链路绑定代次，只出现在 OPEN_OK、RESUME_OK、READY、READY_OK 的帧体；DATA、ACK、PING、PONG 不携带。接收端按"帧来自哪条链路"的本地绑定判断代次，旧链路的迟到帧在提交前被丢弃。这样公共帧头不必为每次重连付 8 字节。
 
@@ -245,10 +245,10 @@ OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。READY 和 READY_OK 分别携带�
 10 00 000000000000002a 0000000000000012 6869
 ```
 
-同方向下一条 DATA 携带 512 个 ASCII `a` 时，以下是一种合法的压缩编码。`0200` 为大端原长，后面 8 B 是 DEFLATE 流，加密后 `recordLen=44`。
+同方向下一条 DATA 携带 512 个 ASCII `a` 时，以下是一种合法的压缩编码。`0200` 为大端原长，后面 12 B 是 LZ4 块，加密后 `recordLen=48`。
 
 ```text
-10 01 000000000000002b 0000000000000012 0200 4b4c1c0523190000
+10 01 000000000000002b 0000000000000012 0200 1f610100ffe8506161616161
 ```
 
 ### 5.2 链路握手
@@ -272,11 +272,11 @@ Noise 模式通过静态公钥验证服务端身份。启用玩家认证时，�
 
 ### 5.3 压缩
 
-- 两端在 OPEN 中协商 `deflate` 后，DATA 按载荷大小尝试编码，默认阈值 512 B。仅当 `2 + 压缩流长度 < 原始长度` 且整条记录可写入时设置 `Compressed`，其余发送原始载荷。空载荷使用未压缩格式。
-- 控制帧使用原始编码。服务端默认选择 `none`。开启 `server.WithCompression(true)` 且客户端允许时选择 `deflate`。客户端默认支持两种算法，可用 `client.WithCompression(false)` 只接受 `none`。恢复链路沿用首次握手结果。逐消息重置仍会暴露单条消息的压缩长度，业务应将秘密和不可信输入分开发送，避免进入同一压缩上下文。
-- 收到压缩 DATA 时，先检查算法、两个长度字节和 `plainLen ≤ 本端 maxPlain`，再以 `plainLen + 1` 限制解压输出。要求流正常结束、输出恰为 `plainLen` 并耗尽该帧体。未压缩 DATA 直接检查推导出的长度。
+- 两端在 OPEN 中协商 `lz4` 后，DATA 按载荷大小尝试编码，默认阈值 512 B。仅当 `2 + LZ4 块长度 < 原始长度` 且整条记录可写入时设置 `Compressed`，其余发送原始载荷。空载荷使用未压缩格式。
+- 控制帧使用原始编码。服务端默认选择 `none`。开启 `server.WithCompression(true)` 且客户端允许时选择 `lz4`。客户端默认允许 LZ4，可用 `client.WithCompression(false)` 只接受 `none`。恢复链路沿用首次握手结果。逐消息重置仍会暴露单条消息的压缩长度，业务应将秘密和不可信输入分开发送，避免进入同一压缩上下文。
+- 收到压缩 DATA 时，先检查算法、两个长度字节和 `plainLen ≤ 本端 maxPlain`，再将剩余帧体作为一个 LZ4 块解码到 `plainLen` 字节的缓冲区。解码必须成功且输出长度恰为 `plainLen`。未压缩 DATA 直接检查推导出的长度。
 - 发送缓冲入队时拥有原始载荷。首次发送完成编码时，用最终选定的帧体替换原条目，保留原长和压缩标志，并归还旧存储。未压缩时沿用原切片。每个序号长期只保留一份载荷。补发和恢复复用此帧体，写者重建带当前 `ack` 的帧头，Noise 模式下再重新加密。
-- 使用 `sync.Pool` 复用 `flate.Writer` 和实现 `flate.Resetter` 的 reader。每条消息独占实例并 `Reset` 到新的输入或输出。写者 `Close` 完成该流，使用结束清除对载荷缓冲的引用。编解码工作区另计有界配额（第 6.4 节）。
+- 进程最多并发执行 `min(GOMAXPROCS, 16)` 次 LZ4 编解码。编码器和块缓冲区按需分配并在消息间复用，池里保留的编码器数量受同一上限约束。解码直接写入接收方拥有的载荷缓冲区。
 
 ## 6. 消息顺序、累计 ACK 与重传
 
@@ -388,7 +388,7 @@ sequenceDiagram
 | `1 AuthDenied` | 凭据无效，或恢复令牌、租户、玩家身份不匹配。 | 停止本次登录或恢复，向业务返回认证错误。更新凭据后可重新登录。 |
 | `2 SessionGone` | 原进程找不到可恢复的 ID，包括到期、被淘汰或进程重启。 | 结束旧 Session。新 OPEN 登录，由业务同步状态。 |
 | `3 CursorMismatch` | 双向水位或缓冲连续性检查失败。 | 结束旧 Session，新 OPEN 后全量同步。 |
-| `4 Incompatible` | 链路握手成功后，端点不能满足合法的压缩或容量参数，例如监听器已禁用原会话选定的 deflate。 | 保留会话与凭据，换同组可用端点继续当前 OPEN 或 RESUME，适用第 9 节退避。prologue 不匹配在 Noise 阶段失败。 |
+| `4 Incompatible` | 链路握手成功后，端点不能满足合法的压缩或容量参数，例如监听器已禁用原会话选定的 LZ4。 | 保留会话与凭据，换同组可用端点继续当前 OPEN 或 RESUME，适用第 9 节退避。prologue 不匹配在 Noise 阶段失败。 |
 | `5 Busy` | 候选槽已被占用，或端点暂时无认证资源。 | 在 Connect 的 ctx 或恢复宽限期内轮换重试。临时 I/O 错误同样处理。 |
 | `6 Shutdown` | 停服端点可回 `REJECT(Shutdown)`，活动会话收到 `CLOSE(Shutdown)`。所有者撤销旧 ID 的恢复资格。 | 尚未返回 Session 的 `Connect` 在剩余 ctx 内换端点、新 OPEN。已返回的 Session 进入 Closed，业务可对可用端点重新 `Connect`，以新 ID 登录并同步。 |
 | `7 Normal` | 业务正常关闭，发送 `CLOSE(Normal)`。 | 结束当前 Session 和自动重拨，向等待者报告正常关闭。 |
@@ -508,7 +508,7 @@ func (s *Server) Shutdown(ctx context.Context) error
 func (s *Server) Stats() Stats
 ```
 
-`New` 要求至少一个监听端点和一个 `EventHandler`。使用 `BuiltinHandler{}` 可接受默认的空实现。`WithAuthenticator(fn)` 开启玩家认证，`WithCompression(true)` 允许协商 DEFLATE，`WithServerKey(key)` 使用 X25519 私钥开启 Noise。三项默认关闭。`WithPlaintext()` 可显式选择默认的明文模式，与密钥选项互斥。其他配置包括 `WithDriver(...)`、`WithGracePeriod(d)`、`WithLimits(limits)`、`WithLogger(l)`。`WithLimits` 包含本端接收上限、各项预算及握手和控制帧限制。
+`New` 要求至少一个监听端点和一个 `EventHandler`。使用 `BuiltinHandler{}` 可接受默认的空实现。`WithAuthenticator(fn)` 开启玩家认证，`WithCompression(true)` 允许协商 LZ4，`WithServerKey(key)` 使用 X25519 私钥开启 Noise。三项默认关闭。`WithPlaintext()` 可显式选择默认的明文模式，与密钥选项互斥。其他配置包括 `WithDriver(...)`、`WithGracePeriod(d)`、`WithLimits(limits)`、`WithLogger(l)`。`WithLimits` 包含本端接收上限、各项预算及握手和控制帧限制。
 
 `Serve` 打开所有监听器后调用一次 `OnBoot`，随后开始接入。部分监听失败则回收已打开的监听器并返回错误。首次 READY 提交后，服务端调用 `OnOpen(ctx, s, principal)`。匿名会话传入 `Principal{}`，启用认证时传入校验函数返回的身份。业务可用 `s.SetContext` 保存玩家数据，后续的事件方法可用 `s.Context()` 取回。首条 DATA 可以提前在预算内入队。恢复绑定提交后，服务端调用 `OnReconnect(s)`，后续消息沿用原会话和身份。
 
@@ -617,7 +617,7 @@ wenetbench run -endpoints tcp://127.0.0.1:7000,ws://127.0.0.1:7001/game \
 | 空载长连、匀速小包、固定速率突发 | 每连接内存、心跳开销、排队延迟、每秒消息数与有效载荷字节数。 |
 | 双向推送、慢消费者 | 双方队列满时 ACK、探测与流控是否继续；消费恢复后能否按序排空。 |
 | 断线风暴、跨协议恢复 | 首次失联→READY_OK、→积压排空的耗时；宽限期内恢复成功率；旧连接迟到是否影响新会话。 |
-| 压缩对照、不同消息大小 | `none`/`deflate` 对可压缩与随机数据的链路字节、CPU、分配量、p99 延迟。 |
+| 压缩对照、不同消息大小 | `none`/`lz4` 对可压缩与随机数据的链路字节、CPU、分配量、p99 延迟。 |
 | 弱网与丢 ACK | `tc netem` 作用于真实传输。会话层故障注入在认证解密后、状态机提交前操作 DATA/ACK，在指定序号上截断、跳号或阻塞。 |
 | 小包与挂起容量 | 比较单条与批量 16 条的分配数、系统调用/消息、p99 延迟。记录断线风暴下的 `DetachedBytes`、淘汰数与堆峰值。 |
 
@@ -627,7 +627,7 @@ wenetbench run -endpoints tcp://127.0.0.1:7000,ws://127.0.0.1:7001/game \
 
 | 层级 | 内容 |
 | --- | --- |
-| wire | 固定向量覆盖第 5.1 节的 `hi` 和 512 个 `a`，以及空载荷、65,501 B 上限、压缩流截断与多余字节。用 60 KiB/8 KiB 两个方向验证发送、接收和恢复后的边界。fuzz 覆盖非法标志、长度和解压超限。 |
+| wire | 固定向量覆盖第 5.1 节的 `hi` 和 512 个 `a`，以及空载荷、65,501 B 上限、LZ4 块截断与多余字节。用 60 KiB/8 KiB 两个方向验证发送、接收和恢复后的边界。fuzz 覆盖非法标志、长度和解压超限。 |
 | secure | Noise 握手向量、双端加解密、记录计数器、认证失败、令牌恒时比较。 |
 | sendbuf/ack | 假时钟覆盖零值、等值、回退、未来 ACK 和满在途窗口补发。跳号 DATA 的捎带 ACK 也被丢弃。累计 ACK 释放在途额度，已确认的最近 N 条仍占缓存。 |
 | recvbuf/流控 | 低水位暂停、跨高水位和全局额度唤醒。验证一条待入队 DATA 的背压、按序放行及解绑丢弃。PONG 推进水位时继续暂停，等值无 Paused 独立 ACK 放行，旧代次 ACK 无效。 |
@@ -642,7 +642,7 @@ wenetbench run -endpoints tcp://127.0.0.1:7000,ws://127.0.0.1:7001/game \
 
 - 正常排空后，成功 `Send` 的业务流水号与对端实收逐条相等；乱序、重复、丢失均为零。
 - 任意断点恢复后，双方按原顺序继续交付；旧链路迟到事件不改变新绑定。
-- 畸形帧、认证失败、长度越界、截断压缩流都不推进水位。
+- 畸形帧、认证失败、长度越界、截断的 LZ4 块都不推进水位。
 - 关闭后连接、定时器、队列引用和 goroutine 回到基线。
 
 ## 13. 实施顺序
@@ -657,7 +657,7 @@ wenetbench run -endpoints tcp://127.0.0.1:7000,ws://127.0.0.1:7001/game \
 ## 14. 关键取舍
 
 - **线协议兼容性**。移除帧头的业务消息号后，双方使用 `we-net/2` Noise prologue。`we-net/1` 与 `we-net/2` 在握手阶段即互相拒绝，部署时需同时升级客户端和服务端。
-- **逐消息 DEFLATE** 允许独立重发。启用 Noise 时，未压缩 DATA 固定开销为 34 B（18 B 公共头和 16 B 标签），压缩 DATA 为 36 B 加压缩流，两者均另计适配器封装。
+- **逐消息 LZ4** 允许独立重发。启用 Noise 时，未压缩 DATA 固定开销为 34 B（18 B 公共头和 16 B 标签），压缩 DATA 为 36 B 加 LZ4 块长度，两者均另计适配器封装。
 - **Noise** 在 TCP/WS/KCP 上使用同一服务身份。WSS 可额外用 TLS 保护 HTTP 层。
 - **内存恢复** 依赖原进程仍持有队列、身份和水位。宽限期或容量淘汰结束这项保证。
 - **单写者与批量 API** 保留每条消息独立的序号、ACK 提交点和压缩决策，`SendBatch` 一次提交多条业务载荷。

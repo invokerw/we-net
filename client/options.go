@@ -51,7 +51,7 @@ func WithReconnect(p ReconnectPolicy) Option {
 	}
 }
 
-// WithCompression allows DEFLATE during session negotiation. The default is true.
+// WithCompression allows LZ4 during session negotiation. The default is true.
 // Disabling it at either endpoint selects uncompressed DATA in both directions.
 func WithCompression(enabled bool) Option {
 	return func(c *Client) error {

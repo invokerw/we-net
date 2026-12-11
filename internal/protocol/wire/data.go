@@ -24,7 +24,7 @@ type Compression uint8
 
 const (
 	None Compression = iota
-	Deflate
+	LZ4
 )
 
 var ErrInvalidFrame = errors.New("wire: invalid frame")
@@ -40,7 +40,7 @@ func NewDataCodec(localMaxPlain, peerMaxPlain int, compression Compression) (*Da
 	if localMaxPlain < 1 || localMaxPlain > MaxPlain || peerMaxPlain < 1 || peerMaxPlain > MaxPlain {
 		return nil, errors.New("wire: maxPlain outside negotiated range")
 	}
-	if compression != None && compression != Deflate {
+	if compression != None && compression != LZ4 {
 		return nil, errors.New("wire: unknown compression algorithm")
 	}
 	return &DataCodec{localMaxPlain: localMaxPlain, peerMaxPlain: peerMaxPlain, compression: compression}, nil
@@ -59,14 +59,14 @@ type DataBody struct {
 func (d DataBody) StoredBytes() int { return cap(d.body) }
 
 // Prepare takes ownership of a send-buffer message on success. The raw path
-// reuses its payload. The compressed path retains only the length and stream.
+// reuses its payload. The compressed path retains only the length and LZ4 block.
 func (c *DataCodec) Prepare(payload []byte) (DataBody, error) {
 	if len(payload) > c.peerMaxPlain {
 		return DataBody{}, session.ErrTooLarge
 	}
 	data := DataBody{body: payload}
-	if c.compression == Deflate && len(payload) >= compressionThreshold {
-		body, err := deflateBody(payload)
+	if c.compression == LZ4 && len(payload) >= compressionThreshold {
+		body, err := compressLZ4(payload)
 		if err != nil {
 			return DataBody{}, err
 		}
@@ -114,7 +114,7 @@ func (c *DataCodec) Decode(frame []byte) (Received, uint64, error) {
 		payload = make([]byte, len(body))
 		copy(payload, body)
 	case compressed:
-		if c.compression != Deflate || len(body) < 2 {
+		if c.compression != LZ4 || len(body) < 2 {
 			return Received{}, 0, ErrInvalidFrame
 		}
 		plainLen := int(binary.BigEndian.Uint16(body))
@@ -122,7 +122,7 @@ func (c *DataCodec) Decode(frame []byte) (Received, uint64, error) {
 			return Received{}, 0, ErrInvalidFrame
 		}
 		var err error
-		payload, err = inflateBody(body[2:], plainLen)
+		payload, err = decompressLZ4(body[2:], plainLen)
 		if err != nil {
 			return Received{}, 0, err
 		}

@@ -97,7 +97,7 @@ func connectPlayer(ctx context.Context, c runConfig, key *ecdh.PublicKey, run ui
 	p := &player{id: id, inbox: newInbox(0)}
 	opts := []client.Option{
 		client.WithServerPublicKey(key),
-		client.WithCompression(c.Compression == "deflate"),
+		client.WithCompression(c.Compression == "lz4"),
 		client.WithLimits(limits),
 		client.WithCredentials(func(context.Context) ([]byte, error) { return credential(run, id), nil }),
 	}

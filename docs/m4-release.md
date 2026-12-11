@@ -39,7 +39,7 @@ go build -buildvcs=true -o /tmp/wenetbench ./cmd/wenetbench
 python3 scripts/m4_baseline.py /tmp/wenetbench /tmp/wenet-m4-results
 ```
 
-`-rate 0` 可以观察空载长连。`-batch 16` 按固定速率把 16 条消息集中入队。`compress` 默认发送 2 KiB 可压缩载荷，可以用相同 `-seed`、`-payload` 和 `-pattern` 分别运行 `-compression none` 与 `-compression deflate`。`resume` 会关闭玩家当前的物理链路，轮换同一服务端的配置端点，保留应用会话，并记录首次失联至再次 Active 和当时客户端发送积压得到 ACK 的时间。`mixed` 同时开启上行、推送、断链和部分玩家慢消费。
+`-rate 0` 可以观察空载长连。`-batch 16` 按固定速率把 16 条消息集中入队。`compress` 默认发送 2 KiB 可压缩载荷，可以用相同 `-seed`、`-payload` 和 `-pattern` 分别运行 `-compression none` 与 `-compression lz4`。`resume` 会关闭玩家当前的物理链路，轮换同一服务端的配置端点，保留应用会话，并记录首次失联至再次 Active 和当时客户端发送积压得到 ACK 的时间。`mixed` 同时开启上行、推送、断链和部分玩家慢消费。
 
 ## 验证
 

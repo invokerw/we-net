@@ -22,7 +22,7 @@ func BenchmarkOrderedSession(b *testing.B) {
 		{"small-single", 64, false, wire.None},
 		{"small-batch16", 64, true, wire.None},
 		{"2KiB-raw", 2048, true, wire.None},
-		{"2KiB-deflate", 2048, true, wire.Deflate},
+		{"2KiB-lz4", 2048, true, wire.LZ4},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			ctx := b.Context()
