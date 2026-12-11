@@ -6,13 +6,13 @@ we-net 是面向多人游戏的 Go 长连接网络库，提供客户端和服务
 
 ## 快速体验
 
-使用 Go 1.27.4 或更高版本，在仓库根目录运行回显示例。它在同一进程中启动服务端和客户端，默认通过 `tcp://127.0.0.1:7111` 连接。客户端发送一条消息，逐字节校验回包，打印回显后退出。[示例源码](cmd/echo/demo/echo.go)
+使用 Go 1.27.4 或更高版本，在仓库根目录运行回显示例。它在同一进程中启动服务端和客户端，默认通过 `tcp://127.0.0.1:7111` 连接。客户端发送一条消息，逐字节校验回包，打印回显后退出。[示例源码](cmd/example/echo/main.go)
 
 ```sh
-go run ./cmd/echo
+go run ./cmd/example/echo
 ```
 
-默认匿名连接，明文传输，关闭压缩，输出 `hello, we-net`。`-auth`、`-compress`、`-encrypt` 可以单独使用，也可以组合，例如 `go run ./cmd/echo -auth -compress -encrypt`。可用 `-message` 指定消息内容，用 `-endpoint` 指定两端使用的地址。
+默认匿名连接，明文传输，关闭压缩，输出 `hello, we-net`。`-auth`、`-compress`、`-encrypt` 可以单独使用，也可以组合，例如 `go run ./cmd/example/echo -auth -compress -encrypt`。可用 `-message` 指定消息内容，用 `-endpoint` 指定两端使用的地址。
 
 ## 接入游戏
 

@@ -4,7 +4,7 @@
 
 ## 交付与实测
 
-`cmd/wenetbench` 支持回显、推送、恢复、慢消费、压缩和混合场景。恢复压测用可选的 `client.WithDriver` 包装真实适配器，按玩家切断物理链路。基线版本的示例入口是 `examples/echo`，当前版本可运行 `go run ./cmd/echo`。[回显示例](../cmd/echo/demo/echo.go)
+`cmd/wenetbench` 支持回显、推送、恢复、慢消费、压缩和混合场景。恢复压测用可选的 `client.WithDriver` 包装真实适配器，按玩家切断物理链路。当前版本可运行 `go run ./cmd/example/echo`。[回显示例](../cmd/example/echo/main.go)
 
 两轮均有 1,000 个玩家完成排空。每轮的 1,200,000 条上行和 1,200,000 条回显都逐条相符，缺失、重复、乱序、内容错误和排空超时均为零。原始报告保存了两个进程的配置、采样和业务计数。[常规回显 JSON](m4-baseline/echo.json) · [慢消费 JSON](m4-baseline/slow.json)
 
@@ -49,7 +49,7 @@ python3 scripts/check_layers.py
 go test -race -count=1 ./...
 go test ./internal/protocol/wire -run '^$' -fuzz '^FuzzControl$' -fuzztime=10s -parallel=4
 go test ./internal/protocol/wire -run '^$' -fuzz '^FuzzDecodeData$' -fuzztime=10s -parallel=4
-go run ./examples/echo -message 'M4 echo'
+go run ./cmd/example/echo -message 'M4 echo'
 ```
 
 全库竞态与 goleak 检查通过。场景测试覆盖 TCP、WebSocket、KCP 之间轮换、消费者恢复、空载、压缩批量，以及超时后输出首个未交付流水号。两个 fuzz 目标分别执行 3,301,969 次和 2,616,684 次，通过。已在本机构建 darwin/arm64 并交叉构建 linux/amd64 和 windows/amd64。弱网验证覆盖 KCP 数据报丢包和解密后的固定种子 DATA/ACK 故障注入。本节千人基线使用 macOS 回环。后续在独立 Linux 环境使用 `tc netem` 验证了延迟、抖动、丢包和跨协议恢复。[Linux 弱网实测](linux-netem.md)

@@ -100,7 +100,7 @@ we-net/
 │   ├── recvbuf.go
 │   ├── wire/
 │   └── secure/
-├── cmd/echo/               # 单进程回显示例
+├── cmd/example/echo/       # 单进程回显示例
 ├── cmd/wenetbench/
 └── docs/
 ```

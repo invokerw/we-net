@@ -1,5 +1,5 @@
-// Package demo implements the single-process echo example.
-package demo
+// Command echo runs a we-net client and server in one process.
+package main
 
 import (
 	"bytes"
@@ -125,8 +125,7 @@ func runClient(ctx context.Context, endpoint, text string, opts ...client.Option
 	}
 }
 
-// Main runs the echo command with the endpoint and message given on the command line.
-func Main() {
+func main() {
 	endpoint := flag.String("endpoint", "tcp://127.0.0.1:7111", "server and client endpoint")
 	text := flag.String("message", "hello, we-net", "message to echo")
 	var enable features
