@@ -2,7 +2,7 @@ package client
 
 import (
 	"context"
-	"crypto/ecdh"
+	"crypto/ed25519"
 	"encoding/binary"
 	"sync"
 	"testing"
@@ -15,7 +15,7 @@ import (
 	"github.com/invokerw/we-net/transport/tcp"
 )
 
-// The test owns both Noise identities. This TCP relay changes only frames
+// The test owns the test signing key. This TCP relay changes only frames
 // selected by the scenario, and records no credentials or resume tokens.
 type traceFrame struct {
 	link     int
@@ -33,8 +33,12 @@ type frameRelay struct {
 	filter func(context.Context, traceFrame, []byte) bool
 }
 
-func startRelay(t *testing.T, serverEP string, key *ecdh.PrivateKey, filter func(context.Context, traceFrame, []byte) bool) *frameRelay {
+func startRelay(t *testing.T, serverEP string, key ed25519.PrivateKey, filter func(context.Context, traceFrame, []byte) bool) *frameRelay {
 	t.Helper()
+	pool, err := secure.NewKeyPool(key, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	d := tcp.New()
 	ln, err := d.Listen(ctx, "tcp://127.0.0.1:0")
@@ -50,13 +54,13 @@ func startRelay(t *testing.T, serverEP string, key *ecdh.PrivateKey, filter func
 			if err != nil {
 				return
 			}
-			loops.Go(func() { r.bridge(ctx, index, local, serverEP, key) })
+			loops.Go(func() { r.bridge(ctx, index, local, serverEP, key.Public().(ed25519.PublicKey), pool) })
 		}
 	})
 	t.Cleanup(func() { cancel(); ln.Close(); loops.Wait() })
 	return r
 }
-func (r *frameRelay) bridge(parent context.Context, index int, local transport.Link, ep string, key *ecdh.PrivateKey) {
+func (r *frameRelay) bridge(parent context.Context, index int, local transport.Link, ep string, pub ed25519.PublicKey, pool *secure.KeyPool) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	defer local.Close()
@@ -70,16 +74,17 @@ func (r *frameRelay) bridge(parent context.Context, index int, local transport.L
 	r.mu.Lock()
 	r.cuts[index] = cancel
 	r.mu.Unlock()
-	serverSide, err := secure.Client(ctx, remote, key.PublicKey())
+	policy := secure.ClientPolicy{Pinned: pub}
+	serverSide, offer, err := policy.Handshake(ctx, remote)
 	if err != nil {
 		return
 	}
-	clientSide, err := secure.Server(ctx, local, key, serverSide.RequestsCredentials)
+	clientSide, err := secure.Server(ctx, local, pool, offer)
 	if err != nil {
 		return
 	}
 	var pipes sync.WaitGroup
-	pump := func(from, to *secure.Conn, up bool) {
+	pump := func(from, to secure.RecordLink, up bool) {
 		defer cancel()
 		for {
 			p, err := from.ReadRecord(ctx)

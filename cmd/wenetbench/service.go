@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
@@ -194,7 +194,7 @@ type serveConfig struct {
 }
 
 func serve(ctx context.Context, c serveConfig, ready func([]string), output io.Writer) error {
-	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	public, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return err
 	}
@@ -234,7 +234,7 @@ func serve(ctx context.Context, c serveConfig, ready func([]string), output io.W
 	serviceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	h.ready = func(eps []string) {
-		pub := hex.EncodeToString(key.PublicKey().Bytes())
+		pub := hex.EncodeToString(public)
 		publishErr = os.WriteFile(c.publicOut, []byte(pub+"\n"), 0644)
 		if publishErr != nil {
 			cancel()

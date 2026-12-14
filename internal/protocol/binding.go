@@ -3,9 +3,6 @@ package protocol
 
 import (
 	"context"
-	"crypto/ecdh"
-	"errors"
-	"fmt"
 
 	"github.com/invokerw/we-net/internal/protocol/secure"
 	"github.com/invokerw/we-net/internal/protocol/wire"
@@ -13,44 +10,60 @@ import (
 	"github.com/invokerw/we-net/transport"
 )
 
-// Binding owns a link after its Noise or plaintext handshake. It allows one reader and one writer.
+// Binding owns a physical link and allows one reader and one writer.
 type Binding struct {
-	channel             secure.RecordLink
-	RequestsCredentials bool // from the server hello, used by the client before OPEN or RESUME
+	channel secure.RecordLink
+	Offer
 }
 
-func ClientBinding(ctx context.Context, link transport.Link, key *ecdh.PublicKey) (*Binding, error) {
-	if key == nil {
-		auth, err := secure.PlaintextClient(ctx, link)
-		if err != nil {
+// Offer is authenticated on encrypted links. The version is fixed by the
+// handshake header. WSS also binds the session to an outer TLS transport.
+type Offer struct {
+	secure.Hello
+	WSS bool
+}
+
+// CheckResume runs on both endpoints before using the old session. The data
+// codec stays fixed even if the server starts offering additional algorithms.
+func (o Offer) CheckResume(next Offer, selected wire.Compression) error {
+	if o.Encrypted != next.Encrypted || o.WSS != next.WSS || o.RequestsCredentials != next.RequestsCredentials {
+		return session.EncryptionMismatch
+	}
+	if o.MaxPlain != next.MaxPlain || o.GraceMS != next.GraceMS || next.CompressionMask&(1<<selected) == 0 {
+		return session.Incompatible
+	}
+	return nil
+}
+
+func ClientBinding(ctx context.Context, link transport.Link, scheme string, policy *secure.ClientPolicy) (*Binding, error) {
+	if scheme == transport.SchemeKCP {
+		if err := secure.WriteStart(ctx, link); err != nil {
 			link.Close()
 			return nil, err
 		}
-		return &Binding{channel: link, RequestsCredentials: auth}, nil
 	}
-	c, err := secure.Client(ctx, link, key)
-	if errors.Is(err, secure.ErrHandshake) {
-		return nil, fmt.Errorf("%w: could not verify the Noise handshake with the pinned server key", session.EncryptionMismatch)
-	}
+	channel, h, err := policy.Handshake(ctx, link)
 	if err != nil {
+		link.Close()
 		return nil, err
 	}
-	return &Binding{channel: c, RequestsCredentials: c.RequestsCredentials}, nil
+	return &Binding{channel: channel, Offer: Offer{Hello: h, WSS: scheme == transport.SchemeWSS}}, nil
 }
 
-func ServerBinding(ctx context.Context, link transport.Link, key *ecdh.PrivateKey, requestCredentials bool) (*Binding, error) {
-	if key == nil {
-		if err := secure.PlaintextServer(ctx, link, requestCredentials); err != nil {
+func ServerBinding(ctx context.Context, link transport.Link, scheme string, pool *secure.KeyPool, h secure.Hello) (*Binding, error) {
+	if scheme == transport.SchemeKCP {
+		if err := secure.ReadStart(ctx, link); err != nil {
 			link.Close()
 			return nil, err
 		}
-		return &Binding{channel: link}, nil
 	}
-	c, err := secure.Server(ctx, link, key, requestCredentials)
+	h.Encrypted = pool != nil
+	channel, err := secure.Server(ctx, link, pool, h)
 	if err != nil {
+		link.Close()
 		return nil, err
 	}
-	return &Binding{channel: c}, nil
+	return &Binding{channel: channel, Offer: Offer{Hello: h, WSS: scheme == transport.SchemeWSS}}, nil
 }
 
 func (b *Binding) Close() error { return b.channel.Close() }

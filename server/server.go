@@ -3,7 +3,6 @@ package server
 
 import (
 	"context"
-	"crypto/ecdh"
 	"errors"
 	"log/slog"
 	"math"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol"
+	"github.com/invokerw/we-net/internal/protocol/secure"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 	"github.com/invokerw/we-net/transport/drivers"
@@ -59,8 +59,8 @@ type Server struct {
 	registry               *transport.Registry
 	handler                EventHandler
 	authenticate           Authenticator
-	key                    *ecdh.PrivateKey
-	explicitPlaintext      bool
+	encryption             encryptionConfig // used only during New
+	keys                   *secure.KeyPool
 	limits                 Limits
 	grace                  time.Duration
 	logger                 *slog.Logger
@@ -103,9 +103,6 @@ func New(listen []string, handler EventHandler, opts ...Option) (*Server, error)
 			return nil, err
 		}
 	}
-	if s.explicitPlaintext && s.key != nil {
-		return nil, errors.New("server: WithPlaintext conflicts with WithServerKey")
-	}
 	registry, err := drivers.NewRegistry(s.overrides...)
 	if err != nil {
 		return nil, err
@@ -116,6 +113,11 @@ func New(listen []string, handler EventHandler, opts ...Option) (*Server, error)
 			return nil, err
 		}
 	}
+	s.keys, err = s.encryption.newKeyPool()
+	s.encryption = encryptionConfig{} // the pool owns its copy of the signing key
+	if err != nil {
+		return nil, err
+	}
 	s.acceptCtx, s.stopAccept = context.WithCancel(context.Background())
 	s.done = make(chan struct{})
 	s.sessions.init(s.grace)
@@ -123,4 +125,13 @@ func New(listen []string, handler EventHandler, opts ...Option) (*Server, error)
 	s.sendBudget = protocol.NewBudget(int(min(s.limits.GlobalSendBytes, int64(math.MaxInt))))
 	s.recvBudget = protocol.NewBudget(int(min(s.limits.GlobalReceiveBytes, int64(math.MaxInt))))
 	return s, nil
+}
+
+// RotateRSAKeys generates a new exchange pool for subsequent handshakes.
+// In-flight handshakes and active sessions keep their selected keys.
+func (s *Server) RotateRSAKeys() error {
+	if s.keys == nil {
+		return errors.New("server: encryption disabled")
+	}
+	return s.keys.Rotate()
 }

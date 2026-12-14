@@ -3,7 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol"
+	"github.com/invokerw/we-net/internal/protocol/secure"
 	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/server"
 	"github.com/invokerw/we-net/session"
@@ -166,25 +167,25 @@ type service struct {
 	s         *server.Server
 	h         *serviceHandler
 	endpoints map[string]string
-	pub       *ecdh.PublicKey
+	pub       ed25519.PublicKey
 }
 
 func startService(t *testing.T, ds ...transport.Driver) *service {
 	t.Helper()
-	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return startKeyedService(t, key, ds...)
 }
-func startKeyedService(t *testing.T, key *ecdh.PrivateKey, ds ...transport.Driver) *service {
+func startKeyedService(t *testing.T, key ed25519.PrivateKey, ds ...transport.Driver) *service {
 	t.Helper()
 	auth := server.WithAuthenticator(func(_ context.Context, credential []byte) (server.Principal, error) {
 		return server.Principal{PlayerID: string(credential)}, nil
 	})
 	return startServiceWithOptions(t, key, nil, []server.Option{auth}, ds...)
 }
-func startServiceWithOptions(t *testing.T, key *ecdh.PrivateKey, configure func(*serviceHandler), options []server.Option, ds ...transport.Driver) *service {
+func startServiceWithOptions(t *testing.T, key ed25519.PrivateKey, configure func(*serviceHandler), options []server.Option, ds ...transport.Driver) *service {
 	t.Helper()
 	var err error
 	h := &serviceHandler{
@@ -198,7 +199,7 @@ func startServiceWithOptions(t *testing.T, key *ecdh.PrivateKey, configure func(
 	}
 	var opts []server.Option
 	if key != nil {
-		svc.pub = key.PublicKey()
+		svc.pub = key.Public().(ed25519.PublicKey)
 		opts = append(opts, server.WithServerKey(key))
 	}
 	var eps []string
@@ -276,7 +277,7 @@ func (d *dialDriver) cut() {
 	l.Close()
 }
 
-func newPeer(t *testing.T, svc *service, d *dialDriver) (*Client, chan string, *observations) {
+func newPeer(t *testing.T, svc *service, d *dialDriver, extra ...Option) (*Client, chan string, *observations) {
 	t.Helper()
 	events := make(chan string, 64)
 	observed := &observations{events: events}
@@ -285,10 +286,7 @@ func newPeer(t *testing.T, svc *service, d *dialDriver) (*Client, chan string, *
 		WithCredentials(func(context.Context) ([]byte, error) { return []byte("player"), nil }),
 		WithReconnect(ReconnectPolicy{time.Millisecond, 8 * time.Millisecond, time.Second}),
 	}
-	if svc.pub != nil {
-		opts = append(opts, WithServerPublicKey(svc.pub))
-	}
-	c, err := New(svc.endpoints[d.Scheme()], observed, opts...)
+	c, err := New(svc.endpoints[d.Scheme()], observed, append(opts, extra...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -436,40 +434,52 @@ func TestTransportRecoveryMatrix(t *testing.T) {
 	roots.AddCert(cert.Certificate())
 	wss := ws.NewTLS(ws.WithTLSConfig(&tls.Config{Certificates: cert.TLS.Certificates, RootCAs: roots}))
 	ds := []transport.Driver{tcp.New(), ws.New(), wss, kcp.New()}
-	key, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
-		name string
-		key  *ecdh.PrivateKey
-	}{{"Noise", key}, {"plaintext", nil}} {
+		name          string
+		encrypt, auth bool
+	}{
+		{"AES-GCM/auth", true, true}, {"plaintext/auth", false, true},
+		{"AES-GCM/anonymous", true, false}, {"plaintext/anonymous", false, false},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
-			auth := server.WithAuthenticator(func(_ context.Context, credential []byte) (server.Principal, error) {
-				calls.Add(1)
-				if string(credential) != "player" {
-					return server.Principal{}, session.AuthDenied
-				}
-				return server.Principal{PlayerID: "player"}, nil
-			})
-			svc := startServiceWithOptions(t, tc.key, nil, []server.Option{auth}, ds...)
-			testTransportRecovery(t, svc, ds)
-			if int(calls.Load()) != 2*len(ds) {
+			options := []server.Option{server.WithEncryption(tc.encrypt), server.WithCompression(true)}
+			if tc.auth {
+				options = append(options, server.WithAuthenticator(func(_ context.Context, credential []byte) (server.Principal, error) {
+					calls.Add(1)
+					if string(credential) != "player" {
+						return server.Principal{}, session.AuthDenied
+					}
+					return server.Principal{PlayerID: "player"}, nil
+				}))
+			}
+			svc := startServiceWithOptions(t, nil, nil, options, ds...)
+			testTransportRecovery(t, svc, ds, tc.encrypt, tc.auth)
+			if tc.auth && int(calls.Load()) != 2*len(ds) {
 				t.Fatalf("authenticated %d times across %d logins and resumes", calls.Load(), len(ds))
 			}
 		})
 	}
 }
 
-func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver) {
+func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver, encrypt, auth bool) {
 	t.Helper()
+	var identity ed25519.PublicKey
 	for _, driver := range ds {
 		t.Run(driver.Scheme(), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
 			d := &dialDriver{Driver: driver}
-			c, events, observed := newPeer(t, svc, d)
+			// Exercise both LZ4 and an explicit opt-out on every transport.
+			compression := !auth
+			opts := []Option{WithCompression(compression)}
+			if !auth {
+				opts = append(opts, WithCredentials(func(context.Context) ([]byte, error) {
+					t.Error("anonymous handshake requested credentials")
+					return nil, session.AuthDenied
+				}))
+			}
+			c, events, observed := newPeer(t, svc, d, opts...)
 			var opens atomic.Int32
 			observed.onOpen = func(context.Context, session.Session) { opens.Add(1) }
 			originalCalls := svc.h.calls.Load()
@@ -477,6 +487,16 @@ func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			c.mu.Lock()
+			encrypted, pub := c.current.offer.Encrypted, c.current.security.Pinned
+			c.mu.Unlock()
+			if encrypted != encrypt || (pub != nil) != encrypt {
+				t.Fatalf("expected encryption %t, got encrypted %t, pinned %t", encrypt, encrypted, pub != nil)
+			}
+			if identity != nil && !identity.Equal(pub) {
+				t.Fatal("server identity changed across listeners")
+			}
+			identity = pub
 			peer := receiveSession(t, ctx, svc.h)
 			waitEvent(t, ctx, events, "OnOpen")
 			if peer.ID() != s.ID() {
@@ -493,6 +513,17 @@ func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver) {
 			}
 			exchange(t, ctx, s, peer, 2)
 			exchange(t, ctx, peer, observed.get(s), 2)
+			payload := bytes.Repeat([]byte("x"), 2048)
+			if err := s.Send(ctx, payload); err != nil {
+				t.Fatal(err)
+			}
+			if msg, err := peer.receive(ctx); err != nil || !bytes.Equal(msg, payload) {
+				t.Fatal("payload after recovery", err)
+			}
+			awaitAck(t, ctx, s.(session.Diagnostics), 3)
+			if retained := s.(session.Diagnostics).Stats().SendBufBytes; (retained < uint64(len(payload))) != compression {
+				t.Fatalf("compression %t after recovery, retained %d", compression, retained)
+			}
 			again, err := c.Connect(ctx)
 			if err != nil || again != s || opens.Load() != 1 || svc.h.calls.Load() != originalCalls+1 {
 				t.Fatal("logical session replaced", err)
@@ -526,8 +557,8 @@ func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver) {
 }
 
 // Drop one encrypted record at a known position on a single TCP connection.
-// The Noise handshake, OPEN/RESUME exchange and READY each consume one record
-// per direction, so the fault can be placed on either side of each commit.
+// Reads are HELLO, KEY_ACK, OPEN_OK/RESUME_OK, READY_OK.
+// Writes are KEY_REQ, OPEN/RESUME, READY.
 type cutRecord struct {
 	transport.Link
 	read, write int
@@ -570,7 +601,7 @@ func TestCandidateDisconnects(t *testing.T) {
 		for _, point := range []struct {
 			dir string
 			n   int
-		}{{"read", 2}, {"write", 3}, {"read", 3}} {
+		}{{"read", 1}, {"write", 1}, {"read", 2}, {"write", 2}, {"read", 3}, {"write", 3}, {"read", 4}} {
 			for _, after := range []bool{false, true} {
 				t.Run(fmt.Sprintf("opening=%t/%s%d/after=%t", opening, point.dir, point.n, after), func(t *testing.T) {
 					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -605,7 +636,7 @@ func TestCandidateDisconnects(t *testing.T) {
 					if st.DialAttempts < minDials || svc.h.calls.Load() != n+1 {
 						t.Fatal(st, svc.h.calls.Load(), n)
 					}
-					if !(opening && point.dir == "read" && point.n == 2) && st.ResumeSuccesses != 1 {
+					if wantResume := !opening || (point.dir == "write" && point.n == 3) || (point.dir == "read" && point.n == 4); (st.ResumeSuccesses == 1) != wantResume {
 						t.Fatal(st)
 					}
 					if err := s.Close(ctx); err != nil {
@@ -626,7 +657,7 @@ func TestCandidateDisconnects(t *testing.T) {
 func TestLifecycleShutdownAndNewLogin(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	t.Run("boot to shutdown", func(t *testing.T) {
-		key, err := ecdh.X25519().GenerateKey(rand.Reader)
+		_, key, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -687,7 +718,7 @@ func TestLifecycleShutdownAndNewLogin(t *testing.T) {
 }
 
 func TestReplacedServerEndsOldSession(t *testing.T) {
-	key, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
 	a, b := startKeyedService(t, key, tcp.New()), startKeyedService(t, key, tcp.New())
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
@@ -733,7 +764,7 @@ func TestReplacedServerEndsOldSession(t *testing.T) {
 }
 
 func TestShutdownBeforeConnectReturns(t *testing.T) {
-	key, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
 	a := startKeyedService(t, key, tcp.New())
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
@@ -750,7 +781,7 @@ func TestShutdownBeforeConnectReturns(t *testing.T) {
 		return true
 	})
 	events := make(chan string, 4)
-	c, err := New(relay.endpoint, &observations{events: events}, WithServerPublicKey(key.PublicKey()))
+	c, err := New(relay.endpoint, &observations{events: events}, WithServerPublicKey(key.Public().(ed25519.PublicKey)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -805,7 +836,7 @@ func TestKCPDeliversCandidateRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer link.Close()
-	b, err := protocol.ClientBinding(ctx, link, s.pub)
+	b, err := protocol.ClientBinding(ctx, link, transport.SchemeKCP, &secure.ClientPolicy{Pinned: s.pub})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -849,14 +880,14 @@ func TestEncryptionMismatchOnResume(t *testing.T) {
 }
 
 func TestAnonymousOpenAndResume(t *testing.T) {
-	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
 		name string
-		key  *ecdh.PrivateKey
-	}{{"plaintext", nil}, {"Noise", key}} {
+		key  ed25519.PrivateKey
+	}{{"plaintext", nil}, {"AES-GCM", key}} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
@@ -1013,7 +1044,7 @@ func TestCloseDeliversQueuedMessages(t *testing.T) {
 			defer unblock()
 			closed := make(chan error, 1)
 			var received [][]byte
-			key, err := ecdh.X25519().GenerateKey(rand.Reader)
+			_, key, err := ed25519.GenerateKey(rand.Reader)
 			if err != nil {
 				t.Fatal(err)
 			}

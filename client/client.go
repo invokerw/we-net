@@ -3,7 +3,6 @@ package client
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/tls"
 	"errors"
 	"log/slog"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol"
+	"github.com/invokerw/we-net/internal/protocol/secure"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 	"github.com/invokerw/we-net/transport/drivers"
@@ -50,18 +50,18 @@ type Stats struct {
 }
 
 type Client struct {
-	compression       bool
-	endpoint          string
-	driver            transport.Driver
-	overrides         []transport.Driver
-	key               *ecdh.PublicKey
-	explicitPlaintext bool
-	credentials       Credentials
-	policy            ReconnectPolicy
-	limits            Limits
-	tls               *tls.Config
-	handler           EventHandler
-	logger            *slog.Logger
+	compression bool
+	endpoint    string
+	driver      transport.Driver
+	overrides   []transport.Driver
+	security    secure.ClientPolicy
+	trustedWSS  bool
+	credentials Credentials
+	policy      ReconnectPolicy
+	limits      Limits
+	tls         *tls.Config
+	handler     EventHandler
+	logger      *slog.Logger
 
 	mu      sync.Mutex
 	closed  bool
@@ -70,7 +70,9 @@ type Client struct {
 }
 
 // New creates a client that always dials endpoint, including during recovery.
-// It uses the transport directly by default. WithServerPublicKey enables pinned Noise.
+// By default it follows the server's encryption offer. On an unauthenticated
+// transport the first offer can be replaced. Use WithServerPublicKey to
+// require an encrypted connection to a known gateway.
 func New(endpoint string, handler EventHandler, opts ...Option) (*Client, error) {
 	// A URL parser can otherwise treat a second endpoint as part of a WS path.
 	if strings.Count(endpoint, "://") != 1 {
@@ -95,10 +97,8 @@ func New(endpoint string, handler EventHandler, opts ...Option) (*Client, error)
 			return nil, err
 		}
 	}
-	if c.explicitPlaintext && c.key != nil {
-		return nil, errors.New("client: WithPlaintext conflicts with WithServerPublicKey")
-	}
-	if c.tls != nil && !slices.ContainsFunc(c.overrides, func(d transport.Driver) bool { return d.Scheme() == transport.SchemeWSS }) {
+	customWSS := (c.tls != nil || c.trustedWSS) && slices.ContainsFunc(c.overrides, func(d transport.Driver) bool { return d.Scheme() == transport.SchemeWSS })
+	if c.tls != nil && !customWSS {
 		c.overrides = append(c.overrides, ws.NewTLS(ws.WithTLSConfig(c.tls)))
 	}
 	registry, err := drivers.NewRegistry(c.overrides...)
@@ -108,6 +108,11 @@ func New(endpoint string, handler EventHandler, opts ...Option) (*Client, error)
 	c.driver, err = registry.Lookup(endpoint)
 	if err != nil {
 		return nil, err
+	}
+	if c.trustedWSS {
+		if c.driver.Scheme() != transport.SchemeWSS || customWSS || (c.tls != nil && c.tls.InsecureSkipVerify) {
+			return nil, errors.New("client: WithTrustedWSS requires the built-in WSS driver with certificate verification")
+		}
 	}
 	c.overrides, c.tls = nil, nil
 	return c, nil

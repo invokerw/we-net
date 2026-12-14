@@ -8,13 +8,16 @@ import (
 
 	"github.com/invokerw/we-net/internal/protocol"
 	"github.com/invokerw/we-net/internal/protocol/secure"
+	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 )
 
 type entry struct {
-	engine    *protocol.Engine
-	principal Principal
-	digest    secure.TokenDigest
+	engine      *protocol.Engine
+	principal   Principal
+	digest      secure.TokenDigest
+	offer       protocol.Offer
+	compression wire.Compression
 
 	candidate  *candidate
 	epoch      uint64

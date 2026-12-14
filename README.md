@@ -12,7 +12,7 @@ we-net 是面向多人游戏的 Go 长连接网络库，提供客户端和服务
 go run ./cmd/example/echo
 ```
 
-默认匿名连接，明文传输，关闭压缩，输出 `hello, we-net`。`-auth`、`-compress`、`-encrypt` 可以单独使用，也可以组合，例如 `go run ./cmd/example/echo -auth -compress -encrypt`。可用 `-message` 指定消息内容，用 `-endpoint` 指定两端使用的地址。
+默认匿名连接，明文传输，关闭压缩，输出 `hello, we-net`。`-encrypt` 只配置服务端，示例客户端自动跟随。`-auth`、`-compress`、`-encrypt` 可以单独使用，也可以组合，例如 `go run ./cmd/example/echo -auth -compress -encrypt`。可用 `-message` 指定消息内容，用 `-endpoint` 指定两端使用的地址。
 
 ## 接入游戏
 
@@ -43,9 +43,19 @@ c, err := client.New("tcp://127.0.0.1:7111", client.BuiltinHandler{})
 | --- | --- | --- |
 | 玩家认证 | `server.WithAuthenticator(authenticate)` | 配置 `client.WithCredentials(fn)` 后，首次连接和恢复时按服务端请求取凭据。省略时由校验函数决定是否接受空凭据。拒绝时返回 `session.AuthDenied`。匿名连接跳过客户端凭据回调，服务端 `OnOpen` 收到 `server.Principal{}`。 |
 | DATA 压缩 | `server.WithCompression(true)` | 自动协商 LZ4。`client.WithCompression(false)` 可要求双向都使用未压缩 DATA。 |
-| Noise 加密 | `server.WithServerKey(privateKey)` | 配置匹配的 `client.WithServerPublicKey(publicKey)`。明确的模式或公钥不匹配会立即报告 `session.EncryptionMismatch`。 |
+| RSA 换钥与 AES-GCM | `server.WithEncryption(true)` | 默认根据 `SERVER_HELLO` 自动换钥。传入 `client.WithServerPublicKey(publicKey)` 可启用严格模式，强制加密并校验网关身份。 |
 
-可以用 `errors.Is` 判断上述错误。明文模式下，TCP、WS 和 KCP 直接传输恢复令牌、业务消息及启用认证时的凭据。WSS 仍由 TLS 保护。匿名会话恢复时也要校验令牌。
+**服务端开启加密**只需 `server.New(listen, handler, server.WithEncryption(true))`。每个实例自动生成一对仅存于内存的 Ed25519 身份密钥，所有监听地址和重连共用这对密钥。重启后身份会改变。
+
+**固定服务端身份**时，单独传入 `server.WithServerKey(privateKey)` 即可开启加密。每次启动时传入同一把 Ed25519 私钥即可保持身份，进程重启后玩家仍需重新登录。
+
+**自动模式**直接调用 `client.New(endpoint, handler)`。服务端未启用加密时，客户端直接登录。服务端启用加密时，客户端检查首包签名并记住本次登录的 Ed25519 公钥。断线后使用新的链路密钥，沿用原会话和消息序号。网关轮换 RSA 密钥不影响恢复。如果网关身份公钥或加密模式改变，客户端在提交恢复令牌前以 `session.EncryptionMismatch` 结束旧会话。应用重新调用 `Connect` 发起新登录时，客户端会重新读取服务端配置。
+
+**严格模式**使用 `client.New(endpoint, handler, client.WithServerPublicKey(publicKey))`。`publicKey` 是通过可信渠道取得的网关 Ed25519 身份公钥。每次登录和重连都要求加密、身份匹配且签名有效，包括 WSS 连接。
+
+**首次连接的安全边界**　自动模式直接信任首次收到的配置。在 TCP、WS 或 KCP 上，中间人可能替换整个首包，诱导客户端接受伪造的公钥或明文模式。明文会暴露凭据、恢复令牌和业务消息。公网可使用严格模式，或使用验证证书和主机名且信任 TLS 终止点的 WSS。`WithTrustedWSS()` 可额外要求内置 WSS 驱动开启证书验证。
+
+服务端在开启加密时默认生成一对仅存于内存的 RSA-3072 密钥，可用 `server.WithRSAKeyPoolSize(n)` 调整数量，用 `srv.RotateRSAKeys()` 轮换。RSA 换钥不提供逐连接前向保密。[握手与恢复时序](docs/handshake-v3.md)
 
 服务端所有玩家共享一个 handler。可以在 `OnOpen(ctx, s, principal)` 中调用 `s.SetContext(player)` 保存玩家对象，在 `OnMessage` 或 `OnClose` 中用 `s.Context()` 取回。这个值随逻辑会话跨链路恢复。客户端的 `OnOpen(ctx, s)` 同样可以设置本端的会话数据。
 
@@ -57,14 +67,12 @@ c, err := client.New("tcp://127.0.0.1:7111", client.BuiltinHandler{})
 - 客户端和服务端的 `WithLimits` 均可设置 `ReplayMessages`。默认配置每方向保留最近 16 个已编号的发送包，含已确认的包。编号超过容量会淘汰最老的包。收到跳号 DATA 时立即关闭物理链路，保留会话进度。恢复检查发现历史不足时，双方都不补发，客户端以 `CursorMismatch` 结束旧会话。
 - 收发队列都有容量上限。发送缓冲已满时，`Send` 等待空间或上下文取消，`TrySend` 可立即返回 `ErrWouldBlock`。`session.Diagnostics` 提供单个会话的只读统计。[会话接口](session/session.go) · [诊断字段](session/stats.go)
 
-**从多端点客户端迁移**时，把 `client.New` 的第一个参数从 `[]string` 改为选定的地址字符串，移除对 `client.Stats.EndpointSwitches` 的读取。`wenetbench run` 使用 `-endpoint` 指定单个地址。[连接和重试规则](docs/design.md#84-client)
-
-本次调整保持 `we-net/2` 线协议不变。从 `we-net/1` 升级时，客户端和服务端需要配套发布，并重新建立会话。[旧接口迁移对照](docs/design.md#从-v1-迁移)
+当前只支持 `we-net/3`。客户端和服务端需要配套发布，升级后重新建立会话。
 
 ## 文档与实测
 
 协议设计文档包含握手流程、帧格式、断线续传时序和部署边界。[协议设计](docs/design.md) · [双向恢复验收命令与实测数据](docs/bidirectional-resume.md)
 
-仓库自带 `wenetbench`，可模拟玩家回显、服务端推送、断线恢复和慢消费。在 1,000 名玩家的 TCP 回环实验中，常规回显和慢消费两组各自按序收齐了 120 万条上行消息及同量回显。[千人压测与复现命令](docs/m4-release.md) · [Linux 弱网恢复](docs/linux-netem.md)
+仓库自带 `wenetbench`，可模拟玩家回显、服务端推送、断线恢复和慢消费。在旧版协议的 1,000 名玩家 TCP 回环实验中，常规回显和慢消费两组各自按序收齐了 120 万条上行消息及同量回显。[千人压测与复现命令](docs/m4-release.md) · [Linux 弱网恢复](docs/linux-netem.md)
 
 小包发送的系统调用数和回显 p99、不同载荷的分配开销，以及断线后保留会话的内存占用，分别有独立的测量记录。[单条与批量发送](docs/linux-send-batch.md) · [消息分配开销](docs/m2-baseline.md) · [挂起会话内存](docs/m3-detached-memory.md)

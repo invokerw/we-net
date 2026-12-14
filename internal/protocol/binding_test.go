@@ -3,7 +3,7 @@ package protocol_test
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
 	"errors"
@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol"
+	"github.com/invokerw/we-net/internal/protocol/secure"
 	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
@@ -21,7 +22,7 @@ import (
 )
 
 func TestEncryptedBindings(t *testing.T) {
-	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +33,7 @@ func TestPlaintextBindings(t *testing.T) {
 	testBindings(t, nil)
 }
 
-func testBindings(t *testing.T, key *ecdh.PrivateKey) {
+func testBindings(t *testing.T, key ed25519.PrivateKey) {
 	t.Helper()
 	tlsFixture := httptest.NewTLSServer(nil)
 	defer tlsFixture.Close()
@@ -43,6 +44,13 @@ func testBindings(t *testing.T, key *ecdh.PrivateKey) {
 	clients, err := drivers.NewRegistry(ws.NewTLS(ws.WithHTTPClient(tlsFixture.Client())))
 	if err != nil {
 		t.Fatal(err)
+	}
+	var pool *secure.KeyPool
+	if key != nil {
+		pool, err = secure.NewKeyPool(key, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, scheme := range []string{"tcp", "ws", "wss", "kcp"} {
 		t.Run(scheme, func(t *testing.T) {
@@ -70,16 +78,28 @@ func testBindings(t *testing.T, key *ecdh.PrivateKey) {
 					t.Fatal("untrusted certificate accepted")
 				}
 			}
-			cb, sb, first := connect(t, ctx, clients, ln, ep, key)
+			cb, sb, first := connect(t, ctx, clients, ln, ep, key, pool)
 			open := wire.Control{Kind: wire.Open, Mask: wire.AllowNone | wire.AllowLZ4, MaxPlain: 60 * 1024, Credential: []byte("test-player")}
 			if err = cb.WriteControl(ctx, open); err != nil {
 				t.Fatal(err)
 			}
-			if key == nil {
-				frame, err := open.AppendFrame(nil)
-				if err != nil || string(first.hello) != "we-net/2/plain/client" || !bytes.Equal(first.candidate, frame) {
-					t.Fatal("plaintext link must send the version record followed by the raw OPEN frame")
+			frame, err := open.AppendFrame(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writes := first.writes
+			if scheme == "kcp" {
+				if len(writes) == 0 || len(writes[0]) != 576 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 3, 4}) {
+					t.Fatal("missing KCP START")
 				}
+				writes = writes[1:]
+			}
+			if key == nil {
+				if len(first.hello) != 51 || len(writes) != 1 || !bytes.Equal(writes[0], frame) {
+					t.Fatal("expected only a plaintext OPEN")
+				}
+			} else if len(first.hello) != 569 || len(writes) != 2 || len(writes[0]) != 388 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 3, 2}) || len(writes[1]) != len(frame)+16 || bytes.Contains(writes[1], open.Credential) {
+				t.Fatal("expected KEY_REQ followed by encrypted OPEN")
 			}
 			offer, err := sb.ReadCandidate(ctx, wire.Open, wire.Resume)
 			if err != nil || !bytes.Equal(open.Credential, offer.Credential) {
@@ -109,9 +129,9 @@ func testBindings(t *testing.T, key *ecdh.PrivateKey) {
 			transfer(t, ctx, cb, sb, clientData, serverData, 1)
 			cb.Close()
 			sb.Close()
-			cb, sb, second := connect(t, ctx, clients, ln, ep, key)
-			if key != nil && bytes.Equal(first.hello, second.hello) {
-				t.Fatal("fresh link reused the Noise initiator handshake")
+			cb, sb, second := connect(t, ctx, clients, ln, ep, key, pool)
+			if bytes.Equal(first.hello[15:47], second.hello[15:47]) {
+				t.Fatal("fresh link reused serverRandom")
 			}
 			exchange(t, ctx, cb, sb, wire.Control{Kind: wire.Resume, SID: reply.SID, Token: reply.Token, Ack: 3, TxAck: 3, TxTried: 3})
 			exchange(t, ctx, sb, cb, wire.Control{Kind: wire.ResumeOK, Epoch: 2, Ack: 3, TxAck: 3, TxTried: 3})
@@ -141,11 +161,15 @@ func testBindings(t *testing.T, key *ecdh.PrivateKey) {
 	}
 }
 
-func connect(t *testing.T, ctx context.Context, clients *transport.Registry, ln transport.Listener, ep string, key *ecdh.PrivateKey) (*protocol.Binding, *protocol.Binding, *handshakeRecorder) {
+func connect(t *testing.T, ctx context.Context, clients *transport.Registry, ln transport.Listener, ep string, key ed25519.PrivateKey, pool *secure.KeyPool) (*protocol.Binding, *protocol.Binding, *handshakeRecorder) {
 	t.Helper()
 	type accepted struct {
 		b   *protocol.Binding
 		err error
+	}
+	cd, err := clients.Lookup(ep)
+	if err != nil {
+		t.Fatal(err)
 	}
 	server := make(chan accepted, 1)
 	go func() {
@@ -154,23 +178,19 @@ func connect(t *testing.T, ctx context.Context, clients *transport.Registry, ln 
 			server <- accepted{err: err}
 			return
 		}
-		b, err := protocol.ServerBinding(ctx, l, key, true)
+		b, err := protocol.ServerBinding(ctx, l, cd.Scheme(), pool, secure.Hello{CompressionMask: 3, MaxPlain: 8192, RequestsCredentials: true})
 		server <- accepted{b, err}
 	}()
-	cd, err := clients.Lookup(ep)
-	if err != nil {
-		t.Fatal(err)
-	}
 	l, err := cd.Dial(ctx, ep)
 	if err != nil {
 		t.Fatal(err)
 	}
 	observed := &handshakeRecorder{Link: l}
-	var pinned *ecdh.PublicKey
+	var pinned ed25519.PublicKey
 	if key != nil {
-		pinned = key.PublicKey()
+		pinned = key.Public().(ed25519.PublicKey)
 	}
-	cb, err := protocol.ClientBinding(ctx, observed, pinned)
+	cb, err := protocol.ClientBinding(ctx, observed, cd.Scheme(), &secure.ClientPolicy{Pinned: pinned})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,17 +248,45 @@ func transfer(t *testing.T, ctx context.Context, cb, sb *protocol.Binding, clien
 	}
 }
 
-// Capture just the first two client records at the transport boundary.
 type handshakeRecorder struct {
 	transport.Link
-	hello, candidate []byte
+	hello  []byte
+	writes [][]byte
+}
+
+func (r *handshakeRecorder) ReadRecord(ctx context.Context) ([]byte, error) {
+	p, err := r.Link.ReadRecord(ctx)
+	if r.hello == nil {
+		r.hello = bytes.Clone(p)
+	}
+	return p, err
 }
 
 func (r *handshakeRecorder) WriteRecord(ctx context.Context, p []byte) error {
-	if r.hello == nil {
-		r.hello = bytes.Clone(p)
-	} else if r.candidate == nil {
-		r.candidate = bytes.Clone(p)
+	if len(r.writes) < 3 {
+		r.writes = append(r.writes, bytes.Clone(p))
 	}
 	return r.Link.WriteRecord(ctx, p)
+}
+
+func TestResumeKeepsNegotiatedParameters(t *testing.T) {
+	original := protocol.Offer{Hello: secure.Hello{CompressionMask: 1, MaxPlain: 1024, GraceMS: 5000}}
+	extended := original
+	extended.CompressionMask = 3
+	if err := original.CheckResume(extended, wire.None); err != nil {
+		t.Fatalf("new LZ4 support should allow the old uncompressed codec: %v", err)
+	}
+	if err := extended.CheckResume(original, wire.LZ4); !errors.Is(err, session.Incompatible) {
+		t.Fatal("lost LZ4 support", err)
+	}
+	changed := original
+	changed.GraceMS++
+	if err := original.CheckResume(changed, wire.None); !errors.Is(err, session.Incompatible) {
+		t.Fatal("changed grace period", err)
+	}
+	changed = original
+	changed.MaxPlain--
+	if err := original.CheckResume(changed, wire.None); !errors.Is(err, session.Incompatible) {
+		t.Fatal("changed receive limit", err)
+	}
 }

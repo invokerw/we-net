@@ -4,8 +4,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
-	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
@@ -46,19 +44,14 @@ func run(endpoint, text string, enable features) error {
 	defer cancel()
 
 	handler := echoHandler{ready: make(chan struct{})}
-	serverOpts := []server.Option{server.WithCompression(enable.compress)}
+	serverOpts := []server.Option{
+		server.WithEncryption(enable.encrypt),
+		server.WithCompression(enable.compress),
+	}
 	var clientOpts []client.Option
 	if enable.auth {
 		serverOpts = append(serverOpts, server.WithAuthenticator(authenticate))
 		clientOpts = append(clientOpts, client.WithCredentials(func(context.Context) ([]byte, error) { return []byte(credential), nil }))
-	}
-	if enable.encrypt {
-		key, err := ecdh.X25519().GenerateKey(rand.Reader)
-		if err != nil {
-			return err
-		}
-		serverOpts = append(serverOpts, server.WithServerKey(key))
-		clientOpts = append(clientOpts, client.WithServerPublicKey(key.PublicKey()))
 	}
 	srv, err := server.New([]string{endpoint}, handler, serverOpts...)
 	if err != nil {
@@ -131,13 +124,8 @@ func main() {
 	var enable features
 	flag.BoolVar(&enable.auth, "auth", false, "verify player credentials")
 	flag.BoolVar(&enable.compress, "compress", false, "enable negotiated LZ4 compression")
-	flag.BoolVar(&enable.encrypt, "encrypt", false, "enable Noise encryption on both endpoints")
-	plaintext := flag.Bool("plaintext", false, "explicitly select the default plaintext mode")
+	flag.BoolVar(&enable.encrypt, "encrypt", false, "enable encryption on the server, the client negotiates automatically")
 	flag.Parse()
-	if *plaintext && enable.encrypt {
-		fmt.Fprintln(os.Stderr, "-plaintext conflicts with -encrypt")
-		os.Exit(2)
-	}
 	if err := run(*endpoint, *text, enable); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

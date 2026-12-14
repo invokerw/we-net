@@ -32,7 +32,12 @@ func (s *Server) Serve(ctx context.Context) error {
 	s.mu.Unlock()
 	stop := context.AfterFunc(ctx, func() { s.beginShutdown(ctx) })
 	defer stop()
-	var listeners, earlyClose, sharedSockets []transport.Listener
+	type endpoint struct {
+		transport.Listener
+		scheme string
+	}
+	var listeners []endpoint
+	var earlyClose, sharedSockets []transport.Listener
 	var serveErr error
 	for _, ep := range s.endpoints {
 		driver, _ := s.registry.Lookup(ep)
@@ -41,7 +46,7 @@ func (s *Server) Serve(ctx context.Context) error {
 			serveErr = err
 			break
 		}
-		listeners = append(listeners, ln)
+		listeners = append(listeners, endpoint{ln, driver.Scheme()})
 		if driver.Scheme() == transport.SchemeKCP {
 			sharedSockets = append(sharedSockets, ln)
 		} else {
@@ -54,7 +59,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.workers.Go(s.reap)
 		failures := make(chan error, len(listeners))
 		for _, ln := range listeners {
-			s.workers.Go(func() { failures <- s.accept(ln) })
+			s.workers.Go(func() { failures <- s.accept(ln.Listener, ln.scheme) })
 		}
 		select {
 		case <-s.acceptCtx.Done():
@@ -92,7 +97,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	return serveErr
 }
 
-func (s *Server) accept(ln transport.Listener) error {
+func (s *Server) accept(ln transport.Listener, scheme string) error {
 	for {
 		link, err := ln.Accept(s.acceptCtx)
 		if err != nil {
@@ -104,7 +109,7 @@ func (s *Server) accept(ln transport.Listener) error {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(s.acceptCtx, s.limits.HandshakeTimeout)
-		s.workers.Go(func() { defer cancel(); s.handshake(ctx, cancel, admitted) })
+		s.workers.Go(func() { defer cancel(); s.handshake(ctx, cancel, admitted, scheme) })
 	}
 }
 

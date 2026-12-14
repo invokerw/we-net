@@ -1,12 +1,14 @@
 package server
 
 import (
-	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"log/slog"
 	"math"
 	"time"
 
+	"github.com/invokerw/we-net/internal/protocol/secure"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 )
@@ -37,22 +39,63 @@ func DefaultLimits() Limits {
 	}
 }
 
-// WithServerKey enables Noise using the server's static X25519 private key.
-func WithServerKey(key *ecdh.PrivateKey) Option {
-	return func(s *Server) error {
-		if key == nil || key.Curve() != ecdh.X25519() {
-			return errors.New("server: expected X25519 private key")
+type encryptionConfig struct {
+	enabled  *bool // nil lets WithServerKey enable encryption on its own
+	signer   ed25519.PrivateKey
+	poolSize int
+}
+
+func (c encryptionConfig) newKeyPool() (*secure.KeyPool, error) {
+	switch {
+	case c.signer != nil:
+		if c.enabled != nil && !*c.enabled {
+			return nil, errors.New("server: WithEncryption(false) conflicts with WithServerKey")
 		}
-		s.key = key
+	case c.enabled != nil && *c.enabled:
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		c.signer = key
+	default:
+		if c.poolSize != 0 {
+			return nil, errors.New("server: WithRSAKeyPoolSize requires WithEncryption(true) or WithServerKey")
+		}
+		return nil, nil
+	}
+	return secure.NewKeyPool(c.signer, max(1, c.poolSize))
+}
+
+// WithEncryption enables or disables RSA key exchange and AES-GCM records.
+// When enabled, New generates one in-memory Ed25519 identity per Server unless
+// WithServerKey supplies it. Encryption is off by default.
+func WithEncryption(enabled bool) Option {
+	return func(s *Server) error {
+		s.encryption.enabled = &enabled
 		return nil
 	}
 }
 
-// WithPlaintext explicitly selects the default mode and conflicts with WithServerKey.
-// WSS still uses TLS.
-func WithPlaintext() Option {
+// WithServerKey enables encryption and fixes the Ed25519 identity used to sign
+// every handshake, including recovery. It conflicts with WithEncryption(false).
+func WithServerKey(key ed25519.PrivateKey) Option {
 	return func(s *Server) error {
-		s.explicitPlaintext = true
+		if len(key) != ed25519.PrivateKeySize {
+			return errors.New("server: expected Ed25519 private key")
+		}
+		s.encryption.signer = key
+		return nil
+	}
+}
+
+// WithRSAKeyPoolSize sets how many in-memory RSA-3072 exchange keys to
+// generate before serving. The default is one. Requires encryption.
+func WithRSAKeyPoolSize(n int) Option {
+	return func(s *Server) error {
+		if n < 1 {
+			return errors.New("server: expected a positive RSA key pool size")
+		}
+		s.encryption.poolSize = n
 		return nil
 	}
 }

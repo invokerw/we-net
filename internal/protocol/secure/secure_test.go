@@ -3,33 +3,32 @@ package secure
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"os"
 	"testing"
 
-	"github.com/flynn/noise"
+	"github.com/invokerw/we-net/session"
 )
 
+// Generated independently with Node crypto, see testdata/generate.mjs.
 type vector struct {
-	Protocol, Prologue, Plaintext string
-	ServerPrivate                 string   `json:"server_private"`
-	ServerPublic                  string   `json:"server_public"`
-	ClientE                       string   `json:"client_ephemeral_private"`
-	ServerE                       string   `json:"server_ephemeral_private"`
-	ClientHello                   string   `json:"client_handshake"`
-	ServerHello                   string   `json:"server_handshake"`
-	ClientRecords                 []string `json:"client_records"`
-	ServerRecords                 []string `json:"server_records"`
+	Pinned, TestPrivateKey, Hello, Req, Ack, ClientKey, ServerKey, Frame string
+	Up, Down                                                             []string
 }
 
-func fixture(t *testing.T, version string) vector {
+func fixture(t *testing.T) vector {
 	t.Helper()
-	b, err := os.ReadFile("testdata/noise-nk-" + version + ".json")
+	b, err := os.ReadFile("testdata/handshake-v3.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,55 +76,58 @@ func (s *script) WriteRecord(_ context.Context, b []byte) error {
 
 func (s *script) Close() error { s.closed = true; return nil }
 
-func vectorSide(t *testing.T, v vector, initiator bool) (*Conn, *script) {
+func vectorSide(t *testing.T, v vector, client bool) (*Conn, *script) {
 	t.Helper()
-	cfg := noise.Config{Initiator: initiator}
-	incoming, outgoing := v.ClientHello, v.ServerHello
-	if initiator {
-		cfg.PeerStatic = unhex(t, v.ServerPublic)
-		cfg.Random = bytes.NewReader(unhex(t, v.ClientE))
-		incoming, outgoing = outgoing, incoming
-	} else {
-		cfg.StaticKeypair = noise.DHKey{Private: unhex(t, v.ServerPrivate), Public: unhex(t, v.ServerPublic)}
-		cfg.Random = bytes.NewReader(unhex(t, v.ServerE))
+	s := new(script)
+	tx := digest(unhex(t, v.Hello), unhex(t, v.Req), unhex(t, v.Ack))
+	return newConn(s, unhex(t, v.ServerKey), tx, client), s
+}
+
+func TestInterop(t *testing.T) {
+	v := fixture(t)
+	h, q, a := unhex(t, v.Hello), unhex(t, v.Req), unhex(t, v.Ack)
+	offer, public, err := (&ClientPolicy{Pinned: unhex(t, v.Pinned)}).acceptHello(h)
+	if err != nil || offer != (Hello{Encrypted: true, RequestsCredentials: true, CompressionMask: 3, MaxPlain: 61440, GraceMS: 120000}) {
+		t.Fatal(offer, err)
 	}
-	s := &script{reads: [][]byte{unhex(t, incoming)}}
-	c, err := handshake(t.Context(), s, cfg, true)
+	priv, err := x509.ParsePKCS8PrivateKey(unhex(t, v.TestPrivateKey))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.writes) != 1 || !bytes.Equal(s.writes[0], unhex(t, outgoing)) {
-		t.Fatal("handshake vector mismatch")
+	key := priv.(*rsa.PrivateKey)
+	if !key.PublicKey.Equal(public) {
+		t.Fatal("unexpected exchange key")
 	}
-	return c, s
-}
-
-func TestNoiseInterop(t *testing.T) {
-	v := fixture(t, "v2")
-	if v.Prologue != prologue || v.Protocol != "Noise_NK_25519_ChaChaPoly_SHA256" {
-		t.Fatal("vector protocol")
+	clientKey, err := unwrapClientKey(key, h, q)
+	if err != nil || !bytes.Equal(clientKey, unhex(t, v.ClientKey)) {
+		t.Fatal("KEY_REQ", err)
 	}
-	for _, init := range []bool{true, false} {
-		c, s := vectorSide(t, v, init)
-		out, in := v.ServerRecords, v.ClientRecords
-		if init {
-			out, in = in, out
+	serverKey, err := unwrapServerKey(clientKey, h, q, a)
+	if err != nil || !bytes.Equal(serverKey, unhex(t, v.ServerKey)) {
+		t.Fatal("KEY_ACK", err)
+	}
+	frame := unhex(t, v.Frame)
+	for _, client := range []bool{true, false} {
+		c, s := vectorSide(t, v, client)
+		tx, rx := v.Up, v.Down
+		if !client {
+			tx, rx = rx, tx
 		}
-		for n := range 2 {
-			if err := c.WriteRecord(t.Context(), unhex(t, v.Plaintext)); err != nil || !bytes.Equal(s.writes[n+1], unhex(t, out[n])) {
-				t.Fatalf("write nonce %d: %v", n, err)
+		for j, i := range []uint64{0, 1, 1<<20 - 1, 1 << 20} {
+			c.tx.counter, c.rx.counter = i, i
+			if err := c.WriteRecord(t.Context(), frame); err != nil || !bytes.Equal(s.writes[j], unhex(t, tx[j])) {
+				t.Fatalf("client=%t write %d: %v", client, i, err)
 			}
-			s.reads = append(s.reads, unhex(t, in[n]))
-			b, err := c.ReadRecord(t.Context())
-			if err != nil || !bytes.Equal(b, unhex(t, v.Plaintext)) {
-				t.Fatalf("read nonce %d: %v", n, err)
+			s.reads = append(s.reads, unhex(t, rx[j]))
+			if got, err := c.ReadRecord(t.Context()); err != nil || !bytes.Equal(got, frame) {
+				t.Fatalf("client=%t read %d: %v", client, i, err)
 			}
 		}
 	}
 }
 
 func TestTerminalRecordFailures(t *testing.T) {
-	v := fixture(t, "v2")
+	v := fixture(t)
 	for _, name := range []string{"modified", "skipped", "replayed", "short", "write failure", "counter limit", "read counter limit"} {
 		t.Run(name, func(t *testing.T) {
 			c, s := vectorSide(t, v, true)
@@ -136,28 +138,28 @@ func TestTerminalRecordFailures(t *testing.T) {
 				s.writeErr = context.Canceled
 				want = context.Canceled
 				err = c.WriteRecord(t.Context(), []byte{1})
-				if c.tx.Nonce() != 1 {
+				if c.tx.counter != 1 {
 					t.Fatal("missing consumed nonce")
 				}
 			case "counter limit":
-				c.tx.SetNonce(noise.MaxNonce - 1)
+				c.tx.counter = math.MaxUint64
 				want = ErrRekey
 				err = c.WriteRecord(t.Context(), []byte{1})
 			case "read counter limit":
-				c.rx.SetNonce(noise.MaxNonce - 1)
+				c.rx.counter = math.MaxUint64
 				want = ErrRekey
 				_, err = c.ReadRecord(t.Context())
 			default:
-				b := unhex(t, v.ServerRecords[0])
+				b := unhex(t, v.Down[0])
 				switch name {
 				case "modified":
 					b[0] ^= 1
 				case "skipped":
-					b = unhex(t, v.ServerRecords[1])
+					b = unhex(t, v.Down[1])
 				case "short":
 					b = b[:1]
 				case "replayed":
-					s.reads = append(s.reads, b)
+					s.reads = append(s.reads, bytes.Clone(b))
 					if _, err := c.ReadRecord(t.Context()); err != nil {
 						t.Fatal(err)
 					}
@@ -179,42 +181,140 @@ func TestTerminalRecordFailures(t *testing.T) {
 	}
 }
 
-func TestHandshakeRejectsInvalidInput(t *testing.T) {
-	v := fixture(t, "v2")
-	key, err := ecdh.X25519().NewPrivateKey(unhex(t, v.ServerPrivate))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, hello := range [][]byte{nil, append(unhex(t, v.ClientHello), 0), make([]byte, 48)} {
-		s := &script{reads: [][]byte{hello}}
-		if c, err := Server(t.Context(), s, key, true); c != nil || !errors.Is(err, ErrHandshake) || !s.closed {
-			t.Fatalf("invalid handshake: %v", err)
-		}
-	}
-	wrong, err := ecdh.X25519().NewPrivateKey(unhex(t, v.ServerE))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &script{reads: [][]byte{unhex(t, v.ClientHello)}}
-	if _, err := Server(t.Context(), s, wrong, true); !errors.Is(err, ErrHandshake) {
-		t.Fatalf("wrong identity: %v", err)
-	}
-	legacy := fixture(t, "v1")
-	s = &script{reads: [][]byte{unhex(t, legacy.ClientHello)}}
-	if _, err := Server(t.Context(), s, key, true); !errors.Is(err, ErrHandshake) || !s.closed {
-		t.Fatalf("accepted v1 client handshake: %v", err)
-	}
-	cfg := noise.Config{Initiator: true, PeerStatic: key.PublicKey().Bytes(), Random: bytes.NewReader(unhex(t, legacy.ClientE))}
-	s = &script{reads: [][]byte{unhex(t, legacy.ServerHello)}}
-	if _, err := handshake(t.Context(), s, cfg, true); !errors.Is(err, ErrHandshake) || !s.closed {
-		t.Fatalf("accepted v1 server handshake: %v", err)
-	}
-}
-
 func TestToken(t *testing.T) {
 	a, da := NewToken()
 	b, _ := NewToken()
 	if !da.Matches(a) || da.Matches(b) || bytes.Equal(da[:], a[:]) {
 		t.Fatal("token digest validation")
+	}
+}
+
+func TestHandshakeRejectsInvalidInput(t *testing.T) {
+	v := fixture(t)
+	h, q, a := unhex(t, v.Hello), unhex(t, v.Req), unhex(t, v.Ack)
+	var policy ClientPolicy
+	for _, i := range []int{0, 2, 3, 4, 5, 6, 8, 12, 15, 47, 100, 471, 503, len(h) - 1} {
+		b := bytes.Clone(h)
+		b[i] ^= 1
+		if _, _, err := policy.acceptHello(b); err == nil {
+			t.Fatalf("accepted changed hello byte %d", i)
+		}
+	}
+	for _, b := range [][]byte{nil, h[:50], h[:len(h)-1], append(bytes.Clone(h), 0)} {
+		if _, _, err := policy.acceptHello(b); !errors.Is(err, session.ProtocolError) {
+			t.Fatal("invalid hello length", err)
+		}
+	}
+	plain, _, err := encodeHello(Hello{MaxPlain: 1, CompressionMask: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, value := range map[int]byte{4: 2, 5: 0, 6: 2, 10: 0, 47: 1, 50: 1} {
+		b := bytes.Clone(plain)
+		b[i] = value
+		if _, _, err := policy.acceptHello(b); !errors.Is(err, session.ProtocolError) {
+			t.Fatal("invalid plaintext field", i, err)
+		}
+	}
+	for _, i := range []int{3, 4, 16, 47} {
+		b := bytes.Clone(a)
+		b[i] ^= 1
+		if _, err := unwrapServerKey(unhex(t, v.ClientKey), h, q, b); err == nil {
+			t.Fatal("changed ACK", i)
+		}
+	}
+	// A genuine ACK from another transcript cannot complete a new request.
+	s := &script{reads: [][]byte{h, a}}
+	if _, _, err := policy.Handshake(t.Context(), s); !errors.Is(err, session.EncryptionMismatch) || len(s.writes) != 1 {
+		t.Fatal("replayed KEY_ACK", err)
+	}
+	s.reads = [][]byte{plain}
+	if _, _, err := policy.Handshake(t.Context(), s); !errors.Is(err, session.EncryptionMismatch) || len(s.writes) != 1 {
+		t.Fatal("downgraded after KEY_REQ", err)
+	}
+}
+
+func TestRotationAndReplay(t *testing.T) {
+	pub, signer, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := NewKeyPool(signer, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer := Hello{MaxPlain: 1, CompressionMask: 1, Encrypted: true}
+	h, selected, err := encodeHello(offer, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, public, err := (&ClientPolicy{Pinned: pub}).acceptHello(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrap := func(n int) []byte {
+		wrapped, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, public, make([]byte, n), digest(h))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append(header(keyReq), wrapped...)
+	}
+	q := wrap(16)
+	if err := pool.Rotate(); err != nil {
+		t.Fatal(err)
+	}
+	next, fresh, err := encodeHello(offer, pool)
+	if err != nil || fresh.PublicKey.Equal(public) {
+		t.Fatal("pool did not rotate", err)
+	}
+	if _, err := unwrapClientKey(selected, h, q); err != nil {
+		t.Fatal("lost in-flight exchange", err)
+	}
+	if _, err := unwrapClientKey(selected, next, q); !errors.Is(err, session.EncryptionMismatch) {
+		t.Fatal("replayed KEY_REQ across hellos", err)
+	}
+	for _, bad := range [][]byte{wrap(15), wrap(17), q[1:], append(bytes.Clone(q), 0)} {
+		if _, err := unwrapClientKey(selected, h, bad); err == nil {
+			t.Fatal("invalid KEY_REQ")
+		}
+	}
+	s := &script{reads: [][]byte{q}}
+	if _, err := Server(t.Context(), s, pool, offer); !errors.Is(err, session.EncryptionMismatch) || len(s.writes) != 1 {
+		t.Fatal("unexpected response to rejected KEY_REQ", err)
+	}
+}
+
+func TestKCPStart(t *testing.T) {
+	s := new(script)
+	if err := WriteStart(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	b := s.writes[0]
+	if len(b) != 576 || !bytes.Equal(b[:4], []byte{'W', 'N', 3, 4}) || !bytes.Equal(b[4:], make([]byte, 572)) {
+		t.Fatal("invalid START")
+	}
+	for _, i := range []int{0, 2, 3, 4, 575} {
+		s.reads = [][]byte{bytes.Clone(b)}
+		s.reads[0][i] ^= 1
+		if err := ReadStart(t.Context(), s); !errors.Is(err, session.ProtocolError) {
+			t.Fatal(i, err)
+		}
+	}
+}
+
+func TestLostKeyAckDoesNotPermitPlaintextRetry(t *testing.T) {
+	v := fixture(t)
+	var policy ClientPolicy
+	first := &script{reads: [][]byte{unhex(t, v.Hello)}}
+	if _, _, err := policy.Handshake(t.Context(), first); !errors.Is(err, io.EOF) || len(first.writes) != 1 {
+		t.Fatal("missing KEY_ACK", err)
+	}
+	plain, _, err := encodeHello(Hello{MaxPlain: 1, CompressionMask: 1, RequestsCredentials: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry := &script{reads: [][]byte{plain}}
+	if _, _, err := policy.Handshake(t.Context(), retry); !errors.Is(err, session.EncryptionMismatch) || len(retry.writes) != 0 {
+		t.Fatal("downgrade on retry", err)
 	}
 }

@@ -11,8 +11,8 @@ import (
 
 const (
 	headerSize      = 18
-	noiseTagSize    = 16
-	MaxPlain        = 65535 - noiseTagSize - headerSize
+	gcmTagSize      = 16
+	MaxPlain        = 65535 - gcmTagSize - headerSize
 	DefaultMaxPlain = 60 * 1024
 
 	kindData             = 0x10

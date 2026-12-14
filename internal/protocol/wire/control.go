@@ -45,15 +45,16 @@ func OfferedCompression(enabled bool) CompressionMask {
 	return AllowNone
 }
 
+func (m CompressionMask) valid() bool { return m == AllowNone || m == AllowNone|AllowLZ4 }
+
 func (m CompressionMask) supports(c Compression) bool { return c <= LZ4 && m&(1<<c) != 0 }
 
 // SelectCompression chooses an algorithm both endpoints advertised in OPEN.
 func SelectCompression(client, server CompressionMask) (Compression, error) {
-	common := client & server
-	if !common.supports(None) {
+	if !client.valid() || !server.valid() {
 		return None, ErrInvalidFrame
 	}
-	if common.supports(LZ4) {
+	if (client & server).supports(LZ4) {
 		return LZ4, nil
 	}
 	return None, nil
@@ -84,7 +85,7 @@ func (f Control) valid() bool {
 	}
 	switch f.Kind {
 	case Open:
-		return f.Ack == 0 && f.Mask.supports(None) && validMax(f.MaxPlain) && len(f.Credential) <= MaxCredential
+		return f.Ack == 0 && f.Mask.valid() && validMax(f.MaxPlain) && len(f.Credential) <= MaxCredential
 	case OpenOK:
 		return f.Ack == 0 && f.Epoch != 0 && f.Compression <= LZ4 && validMax(f.MaxPlain)
 	case Resume:

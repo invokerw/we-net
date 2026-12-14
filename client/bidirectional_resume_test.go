@@ -2,7 +2,7 @@ package client
 
 import (
 	"context"
-	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -62,7 +62,7 @@ type resumePair struct {
 
 func newResumePair(t *testing.T, ctx context.Context, filter func(context.Context, traceFrame, []byte) bool, options ...Option) *resumePair {
 	t.Helper()
-	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func newResumePair(t *testing.T, ctx context.Context, filter func(context.Contex
 	svc := startServiceWithOptions(t, key, nil, []server.Option{server.WithLimits(limits)}, tcp.New())
 	r := startRelay(t, svc.endpoints["tcp"], key, filter)
 	observed := new(observations)
-	opts := []Option{WithServerPublicKey(key.PublicKey()), WithLimits(limits.Limits), WithReconnect(ReconnectPolicy{time.Millisecond, 5 * time.Millisecond, time.Second})}
+	opts := []Option{WithServerPublicKey(key.Public().(ed25519.PublicKey)), WithLimits(limits.Limits), WithReconnect(ReconnectPolicy{time.Millisecond, 5 * time.Millisecond, time.Second})}
 	c, err := New(r.endpoint, observed, append(opts, options...)...)
 	if err != nil {
 		t.Fatal(err)

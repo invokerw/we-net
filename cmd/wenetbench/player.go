@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/ecdh"
+	"crypto/ed25519"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -78,17 +78,19 @@ func (p *player) OnReconnect(s session.Session) {
 	}
 }
 
-func connectPlayer(ctx context.Context, c runConfig, key *ecdh.PublicKey, run uint64, id uint32) (*player, error) {
+func connectPlayer(ctx context.Context, c runConfig, key ed25519.PublicKey, run uint64, id uint32) (*player, error) {
 	limits := session.DefaultLimits()
 	if id != 0 {
 		limits.ReceiveMessages = c.ReceiveSlots
 	}
 	p := &player{id: id, inbox: newInbox(0)}
 	opts := []client.Option{
-		client.WithServerPublicKey(key),
 		client.WithCompression(c.Compression == "lz4"),
 		client.WithLimits(limits),
 		client.WithCredentials(func(context.Context) ([]byte, error) { return credential(run, id), nil }),
+	}
+	if key != nil {
+		opts = append(opts, client.WithServerPublicKey(key))
 	}
 	if id != 0 && (c.Scenario == "resume" || c.Scenario == "mixed") {
 		reg, err := drivers.NewRegistry()

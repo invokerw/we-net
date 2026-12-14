@@ -2,7 +2,7 @@ package protocol
 
 import (
 	"bytes"
-	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"testing"
 
@@ -26,7 +26,7 @@ func BenchmarkOrderedSession(b *testing.B) {
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			ctx := b.Context()
-			key, err := ecdh.X25519().GenerateKey(rand.Reader)
+			_, key, err := ed25519.GenerateKey(rand.Reader)
 			if err != nil {
 				b.Fatal(err)
 			}

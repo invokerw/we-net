@@ -134,7 +134,10 @@ func TestBenchmark(t *testing.T) {
 			case "timeout":
 				mode = "slow"
 			}
-			args := []string{"run", "-server-key", keyPath, "-endpoint", endpoint, "-scenario", mode, "-rate", strconv.Itoa(rate), "-ramp", "15ms", "-duration", duration, "-clients", "4", "-drain", "3s", "-slow-pause", "180ms", "-recv-slots", "2"}
+			args := []string{"run", "-endpoint", endpoint, "-scenario", mode, "-rate", strconv.Itoa(rate), "-ramp", "15ms", "-duration", duration, "-clients", "4", "-drain", "3s", "-slow-pause", "180ms", "-recv-slots", "2"}
+			if mode != "resume" {
+				args = append(args, "-server-key", keyPath)
+			}
 			if mode == "resume" || mode == "mixed" {
 				args = append(args, "-duration", "1.1s", "-rate", "20", "-disconnect-every", "320ms")
 			}

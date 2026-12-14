@@ -143,8 +143,8 @@ func TestDataBoundariesAndCompressionChoice(t *testing.T) {
 			if frame[1] != tt.flag {
 				t.Fatalf("frame flags = %d, want %d", frame[1], tt.flag)
 			}
-			if tt.name == "wire maximum" && len(frame)+noiseTagSize != 65535 {
-				t.Fatalf("maximum encrypted record size = %d", len(frame)+noiseTagSize)
+			if tt.name == "wire maximum" && len(frame)+gcmTagSize != 65535 {
+				t.Fatalf("maximum encrypted record size = %d", len(frame)+gcmTagSize)
 			}
 			decoded, _, err := c.Decode(frame)
 			clear(frame)

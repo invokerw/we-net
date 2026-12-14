@@ -82,6 +82,9 @@ func TestControlFieldValidation(t *testing.T) {
 	if got, err := SelectCompression(AllowNone|AllowLZ4, AllowNone); err != nil || got != None {
 		t.Fatal("missing none fallback")
 	}
+	if _, err := SelectCompression(AllowNone|0x80, AllowNone); err == nil {
+		t.Fatal("accepted unknown compression bit")
+	}
 	if _, err := SelectCompression(AllowLZ4, AllowLZ4); err == nil {
 		t.Fatal("accepted missing mandatory none")
 	}

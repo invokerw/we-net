@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -144,7 +144,7 @@ func (a *aggregation) collect(r *report, o outcome) {
 	a.drain.merge(o.rec.drained)
 	r.ForcedCuts += o.rec.cuts
 }
-func runBench(ctx context.Context, c runConfig, key *ecdh.PublicKey) (report, error) {
+func runBench(ctx context.Context, c runConfig, key ed25519.PublicKey) (report, error) {
 	r := report{Version: benchVersion, Config: c, ClientBuild: buildInfo()}
 	if err := c.validate(); err != nil {
 		return r, err

@@ -2,7 +2,7 @@ package server_test
 
 import (
 	"context"
-	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
 	"errors"
@@ -33,7 +33,7 @@ var _ client.EventHandler = client.BuiltinHandler{}
 var _ func(string, client.EventHandler, ...client.Option) (*client.Client, error) = client.New
 
 func TestPublicContract(t *testing.T) {
-	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestPublicContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	endpoint := "wss://localhost:7001/game"
-	c, err := client.New(endpoint, clientHandler, client.WithServerPublicKey(key.PublicKey()),
+	c, err := client.New(endpoint, clientHandler, client.WithServerPublicKey(key.Public().(ed25519.PublicKey)),
 		client.WithCredentials(func(context.Context) ([]byte, error) { return nil, nil }),
 		client.WithReconnect(client.ReconnectPolicy{Initial: time.Millisecond, Maximum: time.Second, StableAfter: time.Minute}),
 		client.WithLimits(session.DefaultLimits()), client.WithTLSConfig(&tls.Config{}),
@@ -93,34 +93,42 @@ func TestPublicContract(t *testing.T) {
 	if _, err := server.New(listen, serverHandler, server.WithAuthenticator(nil)); err == nil {
 		t.Error("server.New accepted a nil authenticator")
 	}
-	p256, err := ecdh.P256().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, invalid := range []*ecdh.PrivateKey{nil, p256} {
+	for _, invalid := range []ed25519.PrivateKey{nil, {1}, make(ed25519.PrivateKey, 64)} {
 		if _, err := server.New(listen, serverHandler, server.WithServerKey(invalid)); err == nil {
 			t.Error("server.New accepted an invalid private key")
 		}
 	}
-	for _, invalid := range []*ecdh.PublicKey{nil, p256.PublicKey()} {
+	for _, invalid := range []ed25519.PublicKey{nil, {1}} {
 		if _, err := client.New(endpoint, clientHandler, client.WithServerPublicKey(invalid)); err == nil {
 			t.Error("client.New accepted an invalid public key")
 		}
 	}
 	for _, opts := range [][]server.Option{
-		{server.WithPlaintext(), server.WithServerKey(key)},
-		{server.WithServerKey(key), server.WithPlaintext()},
+		{server.WithRSAKeyPoolSize(2)},
+		{server.WithEncryption(false), server.WithRSAKeyPoolSize(1)},
+		{server.WithEncryption(false), server.WithServerKey(key)},
+		{server.WithServerKey(key), server.WithEncryption(false)},
+		{server.WithServerKey(key), server.WithRSAKeyPoolSize(0)},
 	} {
 		if _, err := server.New(listen, serverHandler, opts...); err == nil {
-			t.Error("server.New accepted conflicting security modes")
+			t.Error("server.New accepted invalid encryption configuration")
 		}
 	}
-	for _, opts := range [][]client.Option{
-		{client.WithPlaintext(), client.WithServerPublicKey(key.PublicKey())},
-		{client.WithServerPublicKey(key.PublicKey()), client.WithPlaintext()},
-	} {
-		if _, err := client.New(endpoint, clientHandler, opts...); err == nil {
-			t.Error("client.New accepted conflicting security modes")
+	for _, ep := range []string{"tcp://localhost:7001", "ws://localhost:7001/game", endpoint, "kcp://localhost:7001"} {
+		if _, err := client.New(ep, clientHandler); err != nil {
+			t.Fatalf("auto mode %s: %v", ep, err)
 		}
+	}
+	if _, err := client.New(endpoint, clientHandler, client.WithTrustedWSS()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.New(endpoint, clientHandler, client.WithTrustedWSS(), client.WithTLSConfig(&tls.Config{InsecureSkipVerify: true})); err == nil {
+		t.Fatal("trusted unverified TLS")
+	}
+	if _, err := client.New("tcp://localhost:7001", clientHandler, client.WithTrustedWSS()); err == nil {
+		t.Fatal("trusted WSS on TCP accepted")
+	}
+	if _, err := client.New(endpoint, clientHandler, client.WithTrustedWSS(), client.WithServerPublicKey(key.Public().(ed25519.PublicKey))); err != nil {
+		t.Fatal(err)
 	}
 }

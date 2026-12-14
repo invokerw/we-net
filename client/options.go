@@ -1,30 +1,32 @@
 package client
 
 import (
-	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
 	"log/slog"
+	"slices"
 
 	"github.com/invokerw/we-net/transport"
 )
 
-// WithServerPublicKey enables Noise and pins the server's X25519 public key.
-func WithServerPublicKey(key *ecdh.PublicKey) Option {
+// WithServerPublicKey enables strict mode. Every link must use encryption
+// and prove possession of the pinned Ed25519 signing key, including over WSS.
+func WithServerPublicKey(key ed25519.PublicKey) Option {
 	return func(c *Client) error {
-		if key == nil || key.Curve() != ecdh.X25519() {
-			return errors.New("client: expected X25519 public key")
+		if len(key) != ed25519.PublicKeySize {
+			return errors.New("client: expected Ed25519 public key")
 		}
-		c.key = key
+		c.security.Pinned = slices.Clone(key)
 		return nil
 	}
 }
 
-// WithPlaintext explicitly selects the default mode and conflicts with WithServerPublicKey.
-// WSS still uses TLS.
-func WithPlaintext() Option {
+// WithTrustedWSS requires the built-in WSS driver with TLS verification.
+// It does not change how the client handles protocol encryption.
+func WithTrustedWSS() Option {
 	return func(c *Client) error {
-		c.explicitPlaintext = true
+		c.trustedWSS = true
 		return nil
 	}
 }

@@ -48,9 +48,14 @@ func (c *Client) attempt(ctx context.Context, l *login) (err error) {
 	}()
 	handshake, stop := context.WithTimeout(ctx, attemptTimeout)
 	defer stop()
-	b, err := protocol.ClientBinding(handshake, link, c.key)
+	b, err := protocol.ClientBinding(handshake, link, c.driver.Scheme(), &l.security)
 	if err != nil {
 		return err
+	}
+	if resuming {
+		if err := l.offer.CheckResume(b.Offer, l.compression); err != nil {
+			return err
+		}
 	}
 	var credential []byte
 	if b.RequestsCredentials && c.credentials != nil {
@@ -115,6 +120,10 @@ func (c *Client) open(ctx context.Context, b *protocol.Binding, l *login, creden
 	if err != nil {
 		return ok, err
 	}
+	selected, err := wire.SelectCompression(req.Mask, wire.CompressionMask(b.CompressionMask))
+	if err != nil || ok.Epoch != 1 || ok.Compression != selected || ok.MaxPlain != b.MaxPlain || ok.GraceMS != b.GraceMS {
+		return ok, session.ProtocolError
+	}
 	codec, err := wire.NegotiatedData(req, ok, true)
 	if err != nil {
 		return ok, session.ProtocolError
@@ -124,6 +133,7 @@ func (c *Client) open(ctx context.Context, b *protocol.Binding, l *login, creden
 		return ok, err
 	}
 	l.token, l.epoch = ok.Token, ok.Epoch
+	l.offer, l.compression = b.Offer, selected
 	l.grace = time.Duration(ok.GraceMS) * time.Millisecond
 	l.notified = make(chan struct{})
 	e.Observe(func() { close(l.notified) }, nil, nil, nil)

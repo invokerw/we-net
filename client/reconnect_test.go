@@ -3,7 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
 	"net"
@@ -13,13 +13,14 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol"
+	"github.com/invokerw/we-net/internal/protocol/secure"
 	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 	"github.com/invokerw/we-net/transport/tcp"
 )
 
-// A record pipe keeps the real Noise and candidate protocol inside the fake
+// A record pipe keeps the real AES-GCM and candidate protocol inside the fake
 // clock bubble. An unbuffered write completes when the peer reads the record.
 type recordPipe struct {
 	transport.Link
@@ -66,22 +67,25 @@ func (d scriptDriver) Dial(ctx context.Context, ep string) (transport.Link, erro
 }
 
 func TestSecurityModeMismatchBeforeCredentials(t *testing.T) {
-	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrong, err := ecdh.X25519().GenerateKey(rand.Reader)
+	_, wrong, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := secure.NewKeyPool(key, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
 		name   string
-		pinned *ecdh.PublicKey
-		server *ecdh.PrivateKey
+		pinned ed25519.PublicKey
+		server *secure.KeyPool
 	}{
-		{"missing public key", nil, key},
-		{"plaintext server", key.PublicKey(), nil},
-		{"wrong public key", wrong.PublicKey(), key},
+		{"plaintext server", key.Public().(ed25519.PublicKey), nil},
+		{"wrong public key", wrong.Public().(ed25519.PublicKey), pool},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -93,9 +97,7 @@ func TestSecurityModeMismatchBeforeCredentials(t *testing.T) {
 				t.Error("requested credentials after a mode mismatch")
 				return nil, nil
 			})}
-			if tc.pinned != nil {
-				opts = append(opts, WithServerPublicKey(tc.pinned))
-			}
+			opts = append(opts, WithServerPublicKey(tc.pinned))
 			c, err := New("tcp://test:1", BuiltinHandler{}, opts...)
 			if err != nil {
 				t.Fatal(err)
@@ -103,12 +105,12 @@ func TestSecurityModeMismatchBeforeCredentials(t *testing.T) {
 			defer c.Close(ctx)
 			done := make(chan error, 1)
 			go func() {
-				_, err := protocol.ServerBinding(ctx, remote, tc.server, true)
+				_, err := protocol.ServerBinding(ctx, remote, "tcp", tc.server, secure.Hello{MaxPlain: 1024, CompressionMask: 1, RequestsCredentials: true})
 				remote.Close()
 				done <- err
 			}()
 			_, clientErr := c.Connect(ctx)
-			if serverErr := <-done; !errors.Is(clientErr, session.EncryptionMismatch) || serverErr == nil || c.Stats().DialAttempts != 1 {
+			if serverErr := <-done; !errors.Is(clientErr, session.EncryptionMismatch) || (tc.server != nil && serverErr == nil) || c.Stats().DialAttempts != 1 {
 				t.Fatalf("mode mismatch: client %v, server %v, context %v", clientErr, serverErr, ctx.Err())
 			}
 		})
@@ -117,7 +119,11 @@ func TestSecurityModeMismatchBeforeCredentials(t *testing.T) {
 
 func TestRetryTiming(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		key, err := ecdh.X25519().GenerateKey(rand.Reader)
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool, err := secure.NewKeyPool(key, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -141,7 +147,7 @@ func TestRetryTiming(t *testing.T) {
 			trace <- attempt{time.Now(), local}
 			go func() {
 				defer remote.Close()
-				b, err := protocol.ServerBinding(ctx, remote, key, true)
+				b, err := protocol.ServerBinding(ctx, remote, "tcp", pool, secure.Hello{MaxPlain: 1024, GraceMS: 120000, CompressionMask: 1, RequestsCredentials: true})
 				if err != nil {
 					return
 				}
@@ -157,7 +163,7 @@ func TestRetryTiming(t *testing.T) {
 					_ = b.WriteControl(ctx, wire.Control{Kind: wire.Reject, Reason: reason})
 					return
 				}
-				ok := wire.Control{Kind: wire.OpenOK, Epoch: uint64(n), SID: session.ID{1}, MaxPlain: 1024, GraceMS: 120000}
+				ok := wire.Control{Kind: wire.OpenOK, Epoch: uint64(n - 2), SID: session.ID{1}, MaxPlain: 1024, GraceMS: 120000}
 				if req.Kind == wire.Resume {
 					ok.Kind = wire.ResumeOK
 				}
@@ -186,7 +192,7 @@ func TestRetryTiming(t *testing.T) {
 			}()
 			return local, nil
 		}}
-		c, err := New(endpoint, h, WithServerPublicKey(key.PublicKey()), WithDriver(driver))
+		c, err := New(endpoint, h, WithServerPublicKey(key.Public().(ed25519.PublicKey)), WithDriver(driver))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -313,7 +319,7 @@ func TestLostReadyUsesOriginalGraceDeadline(t *testing.T) {
 				local, remote := pair()
 				go func() {
 					defer remote.Close()
-					b, err := protocol.ServerBinding(ctx, remote, nil, false)
+					b, err := protocol.ServerBinding(ctx, remote, "tcp", nil, secure.Hello{MaxPlain: 1024, GraceMS: uint32(grace.Milliseconds()), CompressionMask: 1})
 					if err != nil {
 						t.Error(err)
 						return

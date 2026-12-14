@@ -3,7 +3,7 @@ package tcp_test
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
 	"net"
@@ -54,7 +54,7 @@ type truncateConn struct {
 }
 
 func (c *truncateConn) Write(p []byte) (int, error) {
-	const record = 18 + 16 + 73 // DATA header, Noise tag, test payload
+	const record = 18 + 16 + 73 // DATA header, AES-GCM tag, test payload
 	if len(p) == record+2 && int(binary.BigEndian.Uint16(p)) == record {
 		n, err := c.Conn.Write(p[:len(p)/2])
 		c.written <- n
@@ -85,7 +85,7 @@ func (h *resumeHandler) OnMessage(_ context.Context, _ session.Session, payload 
 func TestResumePartialTCPWrite(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestResumePartialTCPWrite(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	c, err := client.New(ep, client.BuiltinHandler{}, client.WithServerPublicKey(key.PublicKey()), client.WithDriver(d))
+	c, err := client.New(ep, client.BuiltinHandler{}, client.WithServerPublicKey(key.Public().(ed25519.PublicKey)), client.WithDriver(d))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol"
+	"github.com/invokerw/we-net/internal/protocol/secure"
+	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 )
 
@@ -18,13 +20,17 @@ type login struct {
 	result      session.Session
 	err         error
 
+	security secure.ClientPolicy // persists across all retries of this login
+
 	// OPEN_OK establishes the identity, even if READY_OK is lost.
-	engine   *protocol.Engine
-	token    [32]byte
-	epoch    uint64
-	grace    time.Duration
-	notified chan struct{}
-	base     time.Duration
+	offer       protocol.Offer
+	compression wire.Compression
+	engine      *protocol.Engine
+	token       [32]byte
+	epoch       uint64
+	grace       time.Duration
+	notified    chan struct{}
+	base        time.Duration
 }
 
 // Connect waits for the initial handshake. Concurrent callers share the same
@@ -48,7 +54,7 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 		l := c.current
 		if l == nil {
 			initial, cancel := context.WithCancel(ctx)
-			l = &login{cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), base: c.policy.Initial}
+			l = &login{security: c.security, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), base: c.policy.Initial}
 			c.current = l
 			c.mu.Unlock()
 			return c.start(initial, l)

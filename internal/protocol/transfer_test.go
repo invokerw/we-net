@@ -3,7 +3,7 @@ package protocol
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -12,6 +12,7 @@ import (
 
 	"go.uber.org/goleak"
 
+	"github.com/invokerw/we-net/internal/protocol/secure"
 	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
@@ -35,10 +36,14 @@ func (l recordingLink) WriteRecord(ctx context.Context, p []byte) error {
 	}
 }
 
-// Use the real adapter and Noise records. Tests can inject faults only after
+// Use the real adapter and AES-GCM records. Tests can inject faults only after
 // ReadActive has authenticated and decoded a complete frame.
-func tcpBindings(t testing.TB, ctx context.Context, key *ecdh.PrivateKey, capture chan<- []byte) (*Binding, *Binding) {
+func tcpBindings(t testing.TB, ctx context.Context, key ed25519.PrivateKey, capture chan<- []byte) (*Binding, *Binding) {
 	t.Helper()
+	pool, err := secure.NewKeyPool(key, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	d := tcp.New()
 	ln, err := d.Listen(ctx, "tcp://127.0.0.1:0")
 	if err != nil {
@@ -56,7 +61,7 @@ func tcpBindings(t testing.TB, ctx context.Context, key *ecdh.PrivateKey, captur
 			accepted <- result{err: err}
 			return
 		}
-		b, err := ServerBinding(ctx, link, key, true)
+		b, err := ServerBinding(ctx, link, "tcp", pool, secure.Hello{MaxPlain: wire.DefaultMaxPlain, CompressionMask: 3, RequestsCredentials: true})
 		accepted <- result{b, err}
 	}()
 	link, err := d.Dial(ctx, "tcp://"+ln.Addr().String())
@@ -66,7 +71,7 @@ func tcpBindings(t testing.TB, ctx context.Context, key *ecdh.PrivateKey, captur
 	if capture != nil {
 		link = recordingLink{link, capture}
 	}
-	client, err := ClientBinding(ctx, link, key.PublicKey())
+	client, err := ClientBinding(ctx, link, "tcp", &secure.ClientPolicy{Pinned: key.Public().(ed25519.PublicKey)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +120,7 @@ func TestEncryptedBidirectionalFaults(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
-	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +199,7 @@ func TestEncryptedBidirectionalFaults(t *testing.T) {
 func TestEncryptedRetryAndRebind(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
-	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +222,7 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 		if f, err := peer.ReadActive(ctx, e.codec); err != nil || f.Control.Kind != wire.ACK {
 			t.Fatal(f, err)
 		}
-		<-capture // Noise initiator hello
+		<-capture // KEY_REQ
 		<-capture // initial flow advertisement
 		if err := peer.WriteControl(ctx, wire.Control{Kind: wire.ACK}); err != nil {
 			t.Fatal(err)

@@ -3,7 +3,7 @@ package main
 
 import (
 	"context"
-	"crypto/ecdh"
+	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,7 +25,7 @@ const defaultEndpoint = "tcp://127.0.0.1:7000"
 func defaultRun() runConfig {
 	return runConfig{Endpoint: defaultEndpoint, Scenario: "echo", Clients: 1, Ramp: 0, Duration: 10 * time.Second, Rate: 20, Payload: 256, Batch: 1, Seed: 42, Every: 15 * time.Second, SlowPause: 2 * time.Second, ReceiveSlots: session.DefaultLimits().ReceiveMessages, Drain: 15 * time.Second, ConnectTimeout: 10 * time.Second}
 }
-func readKey(path string) (*ecdh.PublicKey, error) {
+func readKey(path string) (ed25519.PublicKey, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -34,7 +34,10 @@ func readKey(path string) (*ecdh.PublicKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ecdh.X25519().NewPublicKey(raw)
+	if len(raw) != ed25519.PublicKeySize {
+		return nil, errors.New("invalid Ed25519 public key")
+	}
+	return ed25519.PublicKey(raw), nil
 }
 func command(ctx context.Context, args []string, out, stderr io.Writer) error {
 	if len(args) == 0 {
@@ -46,7 +49,7 @@ func command(ctx context.Context, args []string, out, stderr io.Writer) error {
 	case "serve":
 		c := serveConfig{limits: server.DefaultLimits()}
 		f.Func("listen", "listen endpoint (repeatable)", func(ep string) error { c.listen = append(c.listen, ep); return nil })
-		f.StringVar(&c.publicOut, "public-key-out", "bench.pub", "write hex X25519 public key to this file")
+		f.StringVar(&c.publicOut, "public-key-out", "bench.pub", "write hex Ed25519 public key to this file")
 		f.IntVar(&c.limits.ConnectionsPerIP, "max-conns-per-ip", c.limits.ConnectionsPerIP, "connections per IP")
 		f.IntVar(&c.limits.HandshakesPerIP, "max-handshakes-per-ip", c.limits.HandshakesPerIP, "concurrent handshakes per IP")
 		f.StringVar(&c.cert, "tls-cert", "", "WSS certificate PEM")
@@ -65,7 +68,7 @@ func command(ctx context.Context, args []string, out, stderr io.Writer) error {
 		c := defaultRun()
 		var keyPath, jsonPath string
 		f.StringVar(&c.Endpoint, "endpoint", c.Endpoint, "server endpoint for login and recovery")
-		f.StringVar(&keyPath, "server-key", "bench.pub", "hex public key file from serve")
+		f.StringVar(&keyPath, "server-key", "", "enable strict mode with the server's hex Ed25519 public key file")
 		f.StringVar(&jsonPath, "json", "-", "JSON report file, or - for stdout")
 		f.StringVar(&c.Scenario, "scenario", c.Scenario, "echo, push, resume, slow, compress or mixed")
 		f.IntVar(&c.Clients, "clients", c.Clients, "number of players")
@@ -117,9 +120,13 @@ func command(ctx context.Context, args []string, out, stderr io.Writer) error {
 		if err := c.validate(); err != nil {
 			return err
 		}
-		key, err := readKey(keyPath)
-		if err != nil {
-			return err
+		var key ed25519.PublicKey
+		if explicit["server-key"] {
+			var err error
+			key, err = readKey(keyPath)
+			if err != nil {
+				return err
+			}
 		}
 		r, runErr := runBench(ctx, c, key)
 		data, err := json.MarshalIndent(r, "", "  ")

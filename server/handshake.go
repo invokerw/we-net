@@ -12,7 +12,10 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-type candidate struct{ cancel context.CancelFunc }
+type candidate struct {
+	cancel context.CancelFunc
+	offer  protocol.Offer
+}
 
 func (s *Server) rejectCandidate(ctx context.Context, b *limitedBinding, err error) {
 	var reason session.Reason
@@ -25,7 +28,7 @@ func (s *Server) rejectCandidate(ctx context.Context, b *limitedBinding, err err
 	b.Reject(ctx, reason)
 }
 
-func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link *admittedLink) {
+func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link *admittedLink, scheme string) {
 	committed, resuming := false, false
 	defer func() {
 		link.finishHandshake()
@@ -38,7 +41,10 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 			}
 		}
 	}()
-	binding, err := protocol.ServerBinding(ctx, link, s.key, s.authenticate != nil)
+	binding, err := protocol.ServerBinding(ctx, link, scheme, s.keys, secure.Hello{
+		RequestsCredentials: s.authenticate != nil, CompressionMask: byte(wire.OfferedCompression(s.compression)),
+		MaxPlain: uint32(s.limits.MaxPlain), GraceMS: uint32(s.grace / time.Millisecond),
+	})
 	if err != nil {
 		return
 	}
@@ -66,7 +72,7 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 		}
 	}
 	req.Credential = nil
-	cand := &candidate{cancel}
+	cand := &candidate{cancel: cancel, offer: binding.Offer}
 	e, reply, err := s.reserve(ctx, cand, req, principal)
 	if err != nil {
 		s.rejectCandidate(ctx, b, err)
@@ -149,6 +155,9 @@ func (s *Server) reserve(ctx context.Context, cand *candidate, req wire.Control,
 	if !e.digest.Matches(req.Token) || e.principal != p {
 		return nil, wire.Control{}, session.AuthDenied
 	}
+	if err := e.offer.CheckResume(cand.offer, e.compression); err != nil {
+		return nil, wire.Control{}, err
+	}
 	if e.candidate != nil {
 		return nil, wire.Control{}, session.Busy
 	}
@@ -166,7 +175,7 @@ func (s *Server) reserve(ctx context.Context, cand *candidate, req wire.Control,
 }
 
 func (s *Server) open(cand *candidate, req wire.Control, p Principal) (*entry, wire.Control, error) {
-	compression, err := wire.SelectCompression(req.Mask, wire.OfferedCompression(s.compression))
+	compression, err := wire.SelectCompression(req.Mask, wire.CompressionMask(cand.offer.CompressionMask))
 	if err != nil {
 		return nil, wire.Control{}, session.Incompatible
 	}
@@ -178,7 +187,7 @@ func (s *Server) open(cand *candidate, req wire.Control, p Principal) (*entry, w
 		}
 	}
 	token, digest := secure.NewToken()
-	ok := wire.Control{Kind: wire.OpenOK, SID: id, Token: token, Epoch: 1, Compression: compression, MaxPlain: uint32(s.limits.MaxPlain), GraceMS: uint32(s.grace / time.Millisecond)}
+	ok := wire.Control{Kind: wire.OpenOK, SID: id, Token: token, Epoch: 1, Compression: compression, MaxPlain: cand.offer.MaxPlain, GraceMS: cand.offer.GraceMS}
 	codec, err := wire.NegotiatedData(req, ok, false)
 	if err != nil {
 		return nil, wire.Control{}, session.Incompatible
@@ -187,7 +196,7 @@ func (s *Server) open(cand *candidate, req wire.Control, p Principal) (*entry, w
 	if err != nil {
 		return nil, wire.Control{}, err
 	}
-	e := &entry{engine: eng, digest: digest, principal: p, epoch: 1, candidate: cand}
+	e := &entry{engine: eng, digest: digest, principal: p, epoch: 1, candidate: cand, offer: cand.offer, compression: compression}
 	s.register(e)
 	return e, ok, nil
 }

@@ -3,7 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
 	"log/slog"
@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol"
+	"github.com/invokerw/we-net/internal/protocol/secure"
 	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
@@ -90,6 +91,7 @@ func (s businessSession) receive(ctx context.Context) ([]byte, error) {
 type testServer struct {
 	*Server
 	ep  string
+	pub ed25519.PublicKey
 	h   *testHandler
 	ctx context.Context
 }
@@ -103,7 +105,7 @@ func startServer(t testing.TB, opts ...Option) *testServer {
 
 func startServerWithAuth(t testing.TB, authenticate Authenticator, opts ...Option) *testServer {
 	t.Helper()
-	k, err := ecdh.X25519().GenerateKey(rand.Reader)
+	pub, k, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +145,7 @@ func startServerWithAuth(t testing.TB, authenticate Authenticator, opts ...Optio
 			t.Error("Serve still running")
 		}
 	})
-	return &testServer{s, "tcp://" + d.addr.String(), h, ctx}
+	return &testServer{s, "tcp://" + d.addr.String(), pub, h, ctx}
 }
 func (s *testServer) dial(t testing.TB) *protocol.Binding {
 	t.Helper()
@@ -151,7 +153,7 @@ func (s *testServer) dial(t testing.TB) *protocol.Binding {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := protocol.ClientBinding(s.ctx, l, s.key.PublicKey())
+	b, err := protocol.ClientBinding(s.ctx, l, transport.SchemeTCP, &secure.ClientPolicy{Pinned: s.pub})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,7 +403,7 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err = protocol.ClientBinding(s.ctx, rejected, s.key.PublicKey()); err == nil {
+				if _, err = protocol.ClientBinding(s.ctx, rejected, transport.SchemeTCP, &secure.ClientPolicy{Pinned: s.pub}); err == nil {
 					t.Fatal("exceeded connection limit")
 				}
 				first.Close()
@@ -417,11 +419,15 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err = protocol.ClientBinding(s.ctx, rejected, s.key.PublicKey()); err == nil {
+				if _, err = protocol.ClientBinding(s.ctx, rejected, transport.SchemeTCP, &secure.ClientPolicy{Pinned: s.pub}); err == nil {
 					t.Fatal("exceeded handshake limit")
 				}
 				limitCtx, cancel := context.WithTimeout(s.ctx, time.Second)
 				defer cancel()
+				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 3, 1}) {
+					t.Fatal("missing SERVER_HELLO", err)
+				}
+				// Withhold KEY_REQ. The original handshake deadline must still apply.
 				if _, err = held.ReadRecord(limitCtx); err == nil || limitCtx.Err() != nil {
 					t.Fatal("candidate missed handshake deadline", err)
 				}
