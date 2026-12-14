@@ -30,6 +30,7 @@ var _ interface {
 } = (*client.Client)(nil)
 var _ server.EventHandler = server.BuiltinHandler{}
 var _ client.EventHandler = client.BuiltinHandler{}
+var _ func(string, client.EventHandler, ...client.Option) (*client.Client, error) = client.New
 
 func TestPublicContract(t *testing.T) {
 	key, err := ecdh.X25519().GenerateKey(rand.Reader)
@@ -47,8 +48,8 @@ func TestPublicContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	endpoints := []string{"wss://localhost:7001/game", "kcp://localhost:7002"}
-	c, err := client.New(endpoints, clientHandler, client.WithServerPublicKey(key.PublicKey()),
+	endpoint := "wss://localhost:7001/game"
+	c, err := client.New(endpoint, clientHandler, client.WithServerPublicKey(key.PublicKey()),
 		client.WithCredentials(func(context.Context) ([]byte, error) { return nil, nil }),
 		client.WithReconnect(client.ReconnectPolicy{Initial: time.Millisecond, Maximum: time.Second, StableAfter: time.Minute}),
 		client.WithLimits(session.DefaultLimits()), client.WithTLSConfig(&tls.Config{}),
@@ -73,8 +74,10 @@ func TestPublicContract(t *testing.T) {
 		if _, err := server.New(invalid, serverHandler); err == nil {
 			t.Errorf("server.New accepted endpoints %q", invalid)
 		}
+	}
+	for _, invalid := range []string{"", "localhost:80", "tcp://localhost", "unavailable://localhost:80", endpoint + ",kcp://localhost:7002"} {
 		if _, err := client.New(invalid, clientHandler); err == nil {
-			t.Errorf("client.New accepted endpoints %q", invalid)
+			t.Errorf("client.New accepted endpoint %q", invalid)
 		}
 	}
 	for _, h := range []server.EventHandler{nil, (*server.BuiltinHandler)(nil)} {
@@ -83,7 +86,7 @@ func TestPublicContract(t *testing.T) {
 		}
 	}
 	for _, h := range []client.EventHandler{nil, (*client.BuiltinHandler)(nil)} {
-		if _, err := client.New(endpoints, h); err == nil {
+		if _, err := client.New(endpoint, h); err == nil {
 			t.Errorf("client.New accepted nil event handler %T", h)
 		}
 	}
@@ -100,7 +103,7 @@ func TestPublicContract(t *testing.T) {
 		}
 	}
 	for _, invalid := range []*ecdh.PublicKey{nil, p256.PublicKey()} {
-		if _, err := client.New(endpoints, clientHandler, client.WithServerPublicKey(invalid)); err == nil {
+		if _, err := client.New(endpoint, clientHandler, client.WithServerPublicKey(invalid)); err == nil {
 			t.Error("client.New accepted an invalid public key")
 		}
 	}
@@ -116,7 +119,7 @@ func TestPublicContract(t *testing.T) {
 		{client.WithPlaintext(), client.WithServerPublicKey(key.PublicKey())},
 		{client.WithServerPublicKey(key.PublicKey()), client.WithPlaintext()},
 	} {
-		if _, err := client.New(endpoints, clientHandler, opts...); err == nil {
+		if _, err := client.New(endpoint, clientHandler, opts...); err == nil {
 			t.Error("client.New accepted conflicting security modes")
 		}
 	}

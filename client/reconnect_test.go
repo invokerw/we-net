@@ -16,7 +16,6 @@ import (
 	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
-	"github.com/invokerw/we-net/transport/drivers"
 	"github.com/invokerw/we-net/transport/tcp"
 )
 
@@ -97,7 +96,7 @@ func TestSecurityModeMismatchBeforeCredentials(t *testing.T) {
 			if tc.pinned != nil {
 				opts = append(opts, WithServerPublicKey(tc.pinned))
 			}
-			c, err := New([]string{"tcp://test:1"}, BuiltinHandler{}, opts...)
+			c, err := New("tcp://test:1", BuiltinHandler{}, opts...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -122,27 +121,24 @@ func TestRetryTiming(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		endpoints := []string{"tcp://first:1", "tcp://second:2"}
+		const endpoint = "tcp://test:1"
 		events := make(chan string, 32)
 		h := &observations{events: events}
-		c, err := New(endpoints, h, WithServerPublicKey(key.PublicKey()))
-		if err != nil {
-			t.Fatal(err)
-		}
 		ctx := t.Context()
-		defer c.Close(ctx)
 		type attempt struct {
-			ep   string
 			at   time.Time
 			link *recordPipe
 		}
 		trace := make(chan attempt, 32)
 		count := 0
-		c.registry, err = drivers.NewRegistry(scriptDriver{tcp.New(), func(_ context.Context, ep string) (transport.Link, error) {
+		driver := scriptDriver{tcp.New(), func(_ context.Context, ep string) (transport.Link, error) {
+			if ep != endpoint {
+				t.Errorf("dialed %q, want %q", ep, endpoint)
+			}
 			count++
 			n := count
 			local, remote := pair()
-			trace <- attempt{ep, time.Now(), local}
+			trace <- attempt{time.Now(), local}
 			go func() {
 				defer remote.Close()
 				b, err := protocol.ServerBinding(ctx, remote, key, true)
@@ -189,19 +185,33 @@ func TestRetryTiming(t *testing.T) {
 				}
 			}()
 			return local, nil
-		}})
+		}}
+		c, err := New(endpoint, h, WithServerPublicKey(key.PublicKey()), WithDriver(driver))
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer c.Close(ctx)
 		start := time.Now()
+		initial, cancel := context.WithCancel(ctx)
+		defer cancel()
+		owner := make(chan session.Session, 1)
+		go func() {
+			s, err := c.Connect(initial)
+			if err != nil {
+				t.Error(err)
+			}
+			owner <- s
+		}()
+		synctest.Wait() // Join the login while the first caller is in backoff.
 		s, err := c.Connect(ctx)
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || s == nil || s != <-owner {
+			t.Fatal("concurrent Connect did not share the login", err)
 		}
+		cancel() // Recovery must outlive the first caller's context.
 		waitEvent(t, ctx, events, "OnOpen")
 		first, second, last := <-trace, <-trace, <-trace
-		if first.ep != endpoints[0] || second.ep != endpoints[1] || !first.at.Equal(start) || !first.at.Equal(second.at) {
-			t.Fatal("delayed endpoint rotation")
+		if !first.at.Equal(start) {
+			t.Fatal("delayed first dial")
 		}
 		checkDelay := func(elapsed, base time.Duration) {
 			t.Helper()
@@ -209,8 +219,9 @@ func TestRetryTiming(t *testing.T) {
 				t.Fatalf("delay %v outside [%v,%v]", elapsed, base/2, base)
 			}
 		}
-		checkDelay(last.at.Sub(start), 100*time.Millisecond)
-		for _, base := range []time.Duration{200 * time.Millisecond, 400 * time.Millisecond, 0, 100 * time.Millisecond} {
+		checkDelay(second.at.Sub(first.at), 100*time.Millisecond)
+		checkDelay(last.at.Sub(second.at), 200*time.Millisecond)
+		for _, base := range []time.Duration{400 * time.Millisecond, 800 * time.Millisecond, 0, 100 * time.Millisecond} {
 			if base == 0 {
 				time.Sleep(c.policy.StableAfter)
 			}
@@ -220,9 +231,6 @@ func TestRetryTiming(t *testing.T) {
 			last = <-trace
 			checkDelay(last.at.Sub(at), base)
 			waitEvent(t, ctx, events, "OnReconnect")
-			if last.ep != endpoints[0] {
-				t.Fatal("did not prefer successful endpoint")
-			}
 			synctest.Wait()
 		}
 		if err := s.Close(ctx); err != nil {
@@ -237,10 +245,15 @@ func TestRetryTiming(t *testing.T) {
 
 func TestCanceledConnectStopsSingleDialWorker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		key, _ := ecdh.X25519().GenerateKey(rand.Reader)
-		c, _ := New([]string{"tcp://first:1"}, BuiltinHandler{}, WithServerPublicKey(key.PublicKey()))
+		driver := scriptDriver{tcp.New(), func(ctx context.Context, _ string) (transport.Link, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+		c, err := New("tcp://test:1", BuiltinHandler{}, WithDriver(driver))
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer c.Close(t.Context())
-		c.registry, _ = drivers.NewRegistry(scriptDriver{tcp.New(), func(ctx context.Context, ep string) (transport.Link, error) { <-ctx.Done(); return nil, ctx.Err() }})
 		ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
 		defer cancel()
 		results := make(chan error, 8)
@@ -253,8 +266,101 @@ func TestCanceledConnectStopsSingleDialWorker(t *testing.T) {
 			}
 		}
 		synctest.Wait()
-		if c.Stats().DialAttempts != 2 || c.current != nil || c.engine != nil {
+		if c.Stats().DialAttempts != 2 || c.current != nil {
 			t.Fatal("dial or candidate still live", c.Stats())
 		}
 	})
+}
+
+func TestConnectWaiterAndClientClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		driver := scriptDriver{tcp.New(), func(ctx context.Context, _ string) (transport.Link, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+		c, err := New("tcp://test:1", BuiltinHandler{}, WithDriver(driver))
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner := make(chan error, 1)
+		go func() { _, err := c.Connect(t.Context()); owner <- err }()
+		synctest.Wait()
+
+		wait, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if _, err := c.Connect(wait); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("waiter", err)
+		}
+		synctest.Wait()
+		if len(owner) != 0 || c.Stats().DialAttempts != 1 {
+			t.Fatal("waiter affected the shared login", c.Stats())
+		}
+		if err := c.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-owner; !errors.Is(err, net.ErrClosed) || c.current != nil || c.Stats().DialAttempts != 1 {
+			t.Fatalf("Close did not stop the pending dial: %v, %+v", err, c.Stats())
+		}
+	})
+}
+
+func TestLostReadyUsesOriginalGraceDeadline(t *testing.T) {
+	for _, grace := range []time.Duration{0, time.Second} {
+		t.Run(grace.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				local, remote := pair()
+				go func() {
+					defer remote.Close()
+					b, err := protocol.ServerBinding(ctx, remote, nil, false)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if _, err := b.ReadCandidate(ctx, wire.Open); err != nil {
+						t.Error(err)
+						return
+					}
+					ok := wire.Control{Kind: wire.OpenOK, SID: session.ID{1}, Epoch: 1, MaxPlain: 1024, GraceMS: uint32(grace.Milliseconds())}
+					if err := b.WriteControl(ctx, ok); err != nil {
+						t.Error(err)
+						return
+					}
+					// Drop the link after READY, before the session is published.
+					if _, err := b.ReadCandidate(ctx, wire.Ready); err != nil {
+						t.Error(err)
+					}
+				}()
+				start := time.Now()
+				dials := 0
+				driver := scriptDriver{tcp.New(), func(dial context.Context, _ string) (transport.Link, error) {
+					dials++
+					if dials == 1 {
+						return local, nil
+					}
+					if deadline, ok := dial.Deadline(); !ok || !deadline.Equal(start.Add(grace)) {
+						t.Errorf("dial %d reset the grace deadline to %v", dials, deadline)
+					}
+					if dials == 2 {
+						return nil, net.ErrClosed
+					}
+					<-dial.Done()
+					return nil, dial.Err()
+				}}
+				c, err := New("tcp://test:1", BuiltinHandler{}, WithDriver(driver))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close(ctx)
+				s, err := c.Connect(ctx)
+				if s != nil || !errors.Is(err, session.SessionGone) || time.Since(start) != grace || c.current != nil {
+					t.Fatalf("Connect returned %v, %v after %v", s, err, time.Since(start))
+				}
+				if (grace == 0 && dials != 1) || (grace > 0 && dials != 3) {
+					t.Fatalf("unexpected dial count %d", dials)
+				}
+			})
+		})
+	}
 }

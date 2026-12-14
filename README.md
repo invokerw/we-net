@@ -2,7 +2,7 @@
 
 we-net 是面向多人游戏的 Go 长连接网络库，提供客户端和服务端，支持 TCP、WebSocket（WS/WSS）和 KCP。每个玩家通过自己的 `session.Session` 收发操作指令、战斗事件和状态更新。游戏自行定义消息 ID 和载荷格式。
 
-例如，玩家的 TCP 连接中断后，客户端可以通过预先配置的 WebSocket 端点自动连回同一服务进程。当服务端仍保留该会话且两端缓存都能补齐时，游戏逻辑沿用原来的会话对象。客户端报告最后连续接收的下行序号，服务端报告最后连续接收的上行序号。双方分别从对端报告的下一包开始补发，然后发送新消息。会话宽限期届满、服务端为回收内存而淘汰会话、任一方向所需的包已淘汰，或进程重启后，由游戏重新登录并同步状态。
+每个 `Client` 只连接一个端点。玩家掉线后，客户端自动重拨原地址。重拨回到同一个服务进程、服务端仍保留会话且两端缓存都能补齐时，游戏逻辑沿用原来的会话对象。客户端报告最后连续接收的下行序号，服务端报告最后连续接收的上行序号。双方分别从对端报告的下一包开始补发，然后发送新消息。会话过期、缓存不足或进程重启后，由游戏重新登录并同步状态。
 
 ## 快速体验
 
@@ -16,7 +16,7 @@ go run ./cmd/example/echo
 
 ## 接入游戏
 
-Go 模块路径为 `github.com/invokerw/we-net`。两端的 `New` 都要求传入至少一个端点和一个事件处理器。业务类型可以嵌入对应的 `BuiltinHandler`，只实现关心的方法。下面的服务端回显收到的消息，客户端使用默认处理器。
+Go 模块路径为 `github.com/invokerw/we-net`。`server.New` 接受一个或多个监听地址，`client.New` 接受一个地址字符串。两端都需要事件处理器。业务类型可以嵌入对应的 `BuiltinHandler`，只实现关心的方法。下面的服务端回显收到的消息，客户端使用默认处理器。
 
 ```go
 type echoHandler struct{ server.BuiltinHandler }
@@ -27,17 +27,23 @@ func (echoHandler) OnMessage(ctx context.Context, s session.Session, payload []b
 ```
 
 ```go
+listen := []string{"tcp://127.0.0.1:7111", "ws://127.0.0.1:7112/game"}
 srv, err := server.New(listen, echoHandler{})
-c, err := client.New(endpoints, client.BuiltinHandler{})
+if err != nil {
+    return err
+}
+c, err := client.New("tcp://127.0.0.1:7111", client.BuiltinHandler{})
 ```
 
-调用 `srv.Serve(ctx)` 接受连接，调用 `c.Connect(ctx)` 取得会话。三项服务端选项可以独立启用。[服务端选项](server/options.go) · [客户端选项](client/options.go)
+调用 `srv.Serve(ctx)` 接受连接，调用 `c.Connect(ctx)` 取得会话。并发调用 `Connect` 共享一次登录。上例中的客户端始终重拨 TCP 地址。要切换到 WebSocket，由业务用新地址创建 `Client`，重新登录并同步状态。
+
+三项服务端选项可以独立启用。[服务端选项](server/options.go) · [客户端选项](client/options.go)
 
 | 功能 | 服务端启用方式 | 客户端行为 |
 | --- | --- | --- |
 | 玩家认证 | `server.WithAuthenticator(authenticate)` | 配置 `client.WithCredentials(fn)` 后，首次连接和恢复时按服务端请求取凭据。省略时由校验函数决定是否接受空凭据。拒绝时返回 `session.AuthDenied`。匿名连接跳过客户端凭据回调，服务端 `OnOpen` 收到 `server.Principal{}`。 |
 | DATA 压缩 | `server.WithCompression(true)` | 自动协商 LZ4。`client.WithCompression(false)` 可要求双向都使用未压缩 DATA。 |
-| Noise 加密 | `server.WithServerKey(privateKey)` | 配置匹配的 `client.WithServerPublicKey(publicKey)`。模式或公钥不匹配时尝试备用端点，本轮全部不匹配时报告 `session.EncryptionMismatch`。 |
+| Noise 加密 | `server.WithServerKey(privateKey)` | 配置匹配的 `client.WithServerPublicKey(publicKey)`。明确的模式或公钥不匹配会立即报告 `session.EncryptionMismatch`。 |
 
 可以用 `errors.Is` 判断上述错误。明文模式下，TCP、WS 和 KCP 直接传输恢复令牌、业务消息及启用认证时的凭据。WSS 仍由 TLS 保护。匿名会话恢复时也要校验令牌。
 
@@ -46,11 +52,14 @@ c, err := client.New(endpoints, client.BuiltinHandler{})
 - 玩家输入或技能释放可以在生成后立即调用 `Send`。同一逻辑帧内，发给同一玩家的多条更新都已就绪时，可通过可选接口 `session.BatchSender` 调用 `SendBatch` 整批入队。
 - `OnOpen` 在每个逻辑会话开始时调用一次。`OnMessage` 按发送顺序收到完整、已解压的 `[]byte`，业务可以保留或修改它。
 - 已建立的链路掉线时，两端各自在检测到中断后调用 `OnDisconnect(s, cause)`。同一次掉线期间，无论重试多少次，都只通知一次。原会话成功恢复时调用 `OnReconnect(s)`，正常关闭或最终恢复失败时调用 `OnClose(s, cause)`。掉线和恢复通知按序交付，可以与 `OnMessage` 并发执行。
+- 临时网络故障、`Busy` 和 `Incompatible` 会触发退避重试。收到明确的 `Shutdown` 时停止重试。首次登录通过 `Connect` 返回原因，已交付的会话通过 `OnClose` 通知业务。会话结束后可在原客户端上再次 `Connect`，调用过 `Client.Close` 的客户端则已永久关闭。
 - `Send(ctx, payload)` 成功表示本地已入队。发送最后一条消息后可以直接调用 `Close(ctx)`，它等待对端确认已入队。若等待超时，返回 `ctx.Err()` 并结束会话。技能是否命中等业务结果由游戏另发消息返回。
 - 客户端和服务端的 `WithLimits` 均可设置 `ReplayMessages`。默认配置每方向保留最近 16 个已编号的发送包，含已确认的包。编号超过容量会淘汰最老的包。收到跳号 DATA 时立即关闭物理链路，保留会话进度。恢复检查发现历史不足时，双方都不补发，客户端以 `CursorMismatch` 结束旧会话。
 - 收发队列都有容量上限。发送缓冲已满时，`Send` 等待空间或上下文取消，`TrySend` 可立即返回 `ErrWouldBlock`。`session.Diagnostics` 提供单个会话的只读统计。[会话接口](session/session.go) · [诊断字段](session/stats.go)
 
-当前线协议为 `we-net/2`。从 `we-net/1` 升级时，客户端和服务端需要配套发布，并重新建立会话。[旧接口迁移对照](docs/design.md#从-v1-迁移)
+**从多端点客户端迁移**时，把 `client.New` 的第一个参数从 `[]string` 改为选定的地址字符串，移除对 `client.Stats.EndpointSwitches` 的读取。`wenetbench run` 使用 `-endpoint` 指定单个地址。[连接和重试规则](docs/design.md#84-client)
+
+本次调整保持 `we-net/2` 线协议不变。从 `we-net/1` 升级时，客户端和服务端需要配套发布，并重新建立会话。[旧接口迁移对照](docs/design.md#从-v1-迁移)
 
 ## 文档与实测
 

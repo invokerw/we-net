@@ -22,7 +22,7 @@ def measure(binary, output, scenario):
                 if not endpoint:
                     raise RuntimeError(f"benchmark server failed to bind: {ready}")
                 path = output / (scenario + ".json")
-                args = [binary, "run", "-server-key", key, "-endpoints", endpoint[1],
+                args = [binary, "run", "-server-key", key, "-endpoint", endpoint[1],
                         "-scenario", scenario, "-clients", "1000", "-rate", "20",
                         "-ramp", "10s", "-duration", "60s", "-drain", "30s", "-batch", "1",
                         "-payload", "256", "-pattern", "random", "-compression", "none",

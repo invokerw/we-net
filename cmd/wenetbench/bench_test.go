@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -120,18 +119,22 @@ func TestBenchmark(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	for _, scenario := range []string{"echo", "push", "resume", "slow", "compress", "mixed", "idle", "timeout"} {
+	for _, scenario := range []string{"echo", "push", "resume", "resume-ws", "resume-kcp", "slow", "compress", "mixed", "idle", "timeout"} {
 		t.Run(scenario, func(t *testing.T) {
-			mode := scenario
+			mode, endpoint := scenario, eps[0]
 			duration, rate := "320ms", 25
-			if mode == "idle" {
+			switch scenario {
+			case "resume-ws":
+				mode, endpoint = "resume", eps[1]
+			case "resume-kcp":
+				mode, endpoint = "resume", eps[2]
+			case "idle":
 				mode = "echo"
 				rate = 0
-			}
-			if mode == "timeout" {
+			case "timeout":
 				mode = "slow"
 			}
-			args := []string{"run", "-server-key", keyPath, "-endpoints", strings.Join(eps, ","), "-scenario", mode, "-rate", strconv.Itoa(rate), "-ramp", "15ms", "-duration", duration, "-clients", "4", "-drain", "3s", "-slow-pause", "180ms", "-recv-slots", "2"}
+			args := []string{"run", "-server-key", keyPath, "-endpoint", endpoint, "-scenario", mode, "-rate", strconv.Itoa(rate), "-ramp", "15ms", "-duration", duration, "-clients", "4", "-drain", "3s", "-slow-pause", "180ms", "-recv-slots", "2"}
 			if mode == "resume" || mode == "mixed" {
 				args = append(args, "-duration", "1.1s", "-rate", "20", "-disconnect-every", "320ms")
 			}
@@ -151,6 +154,9 @@ func TestBenchmark(t *testing.T) {
 			var r report
 			if e := json.Unmarshal(b, &r); e != nil {
 				t.Fatal(e)
+			}
+			if r.Config.Endpoint != endpoint || !slices.Equal(r.ServerStart.Endpoints, eps) {
+				t.Fatalf("unexpected client endpoint %q or server listeners %v", r.Config.Endpoint, r.ServerStart.Endpoints)
 			}
 			if scenario == "timeout" {
 				if err == nil || r.OK || r.DrainTimeouts == 0 || r.First == nil || r.First.Direction != "echo" || r.First.Sequence != 1 {
@@ -175,8 +181,8 @@ func TestBenchmark(t *testing.T) {
 				t.Fatal("consumer queue was not exercised", r.PausedBytes)
 			}
 			if mode == "resume" || mode == "mixed" {
-				if r.ForcedCuts < 8 || r.ProtocolSwitches != r.ForcedCuts || r.Recovery.Samples != uint64(r.ForcedCuts) || r.RecoveryDrain.Samples != r.Recovery.Samples || r.ClientStats.ResumeSuccesses != r.Recovery.Samples {
-					t.Fatal("recoveries", r.ForcedCuts, r.ProtocolSwitches, r.Recovery, r.RecoveryDrain, r.ClientStats)
+				if r.ForcedCuts < 8 || r.Recovery.Samples != uint64(r.ForcedCuts) || r.RecoveryDrain.Samples != r.Recovery.Samples || r.ClientStats.ResumeSuccesses != r.Recovery.Samples {
+					t.Fatal("recoveries", r.ForcedCuts, r.Recovery, r.RecoveryDrain, r.ClientStats)
 				}
 			}
 		})

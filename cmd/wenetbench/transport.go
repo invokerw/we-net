@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -66,57 +65,32 @@ func (m *meter) snapshot() (records, []string) {
 	return records{In: m.in.Load(), Out: m.out.Load(), BytesIn: m.bytesIn.Load(), BytesOut: m.bytesOut.Load()}, m.endpoints
 }
 
-// Each player controls only its own physical link. The client retains the
-// original endpoints, Noise handshake, logical session and reconnect policy.
 type recoveryEvent struct {
 	down, up time.Time
 	id       session.ID
 }
-type route struct {
-	mu               sync.Mutex
-	endpoints        []string
-	link             transport.Link
-	endpoint, prefer string
-	down             time.Time // owned by the player's ordered recovery handlers
-	events           chan recoveryEvent
-}
-type routedDriver struct {
+
+// Each player can interrupt its own physical link while the client handles recovery.
+type cutDriver struct {
 	transport.Driver
-	r *route
+	mu   sync.Mutex
+	link transport.Link
 }
 
-func (d routedDriver) Dial(ctx context.Context, ep string) (transport.Link, error) {
-	r := d.r
-	r.mu.Lock()
-	if r.prefer != "" && ep != r.prefer {
-		r.mu.Unlock()
-		return nil, net.ErrClosed
-	}
-	r.prefer = ""
-	r.mu.Unlock()
+func (d *cutDriver) Dial(ctx context.Context, ep string) (transport.Link, error) {
 	l, err := d.Driver.Dial(ctx, ep)
 	if err == nil {
-		r.mu.Lock()
-		r.link, r.endpoint = l, ep
-		r.mu.Unlock()
+		d.mu.Lock()
+		d.link = l
+		d.mu.Unlock()
 	}
 	return l, err
 }
-func (r *route) cut() (string, bool) {
-	r.mu.Lock()
-	link, ep := r.link, r.endpoint
-	if link != nil {
-		for i, target := range r.endpoints {
-			if ep == target {
-				r.prefer = r.endpoints[(i+1)%len(r.endpoints)]
-				break
-			}
-		}
-		r.link = nil
-	}
-	r.mu.Unlock()
-	if link == nil {
-		return ep, false
-	}
-	return ep, link.Close() == nil
+
+func (d *cutDriver) cut() bool {
+	d.mu.Lock()
+	link := d.link
+	d.link = nil
+	d.mu.Unlock()
+	return link != nil && link.Close() == nil
 }

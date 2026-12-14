@@ -39,7 +39,6 @@ func peak(s *server.Stats, v server.Stats) {
 }
 func addClient(s *client.Stats, v client.Stats) {
 	s.DialAttempts += v.DialAttempts
-	s.EndpointSwitches += v.EndpointSwitches
 	s.ResumeAttempts += v.ResumeAttempts
 	s.ResumeSuccesses += v.ResumeSuccesses
 	s.ResumeFailures += v.ResumeFailures
@@ -144,7 +143,6 @@ func (a *aggregation) collect(r *report, o outcome) {
 	a.recovery.merge(o.rec.active)
 	a.drain.merge(o.rec.drained)
 	r.ForcedCuts += o.rec.cuts
-	r.ProtocolSwitches += o.rec.rotations
 }
 func runBench(ctx context.Context, c runConfig, key *ecdh.PublicKey) (report, error) {
 	r := report{Version: benchVersion, Config: c, ClientBuild: buildInfo()}

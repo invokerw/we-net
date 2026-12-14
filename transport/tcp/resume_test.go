@@ -119,7 +119,7 @@ func TestResumePartialTCPWrite(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	c, err := client.New([]string{ep}, client.BuiltinHandler{}, client.WithServerPublicKey(key.PublicKey()), client.WithDriver(d))
+	c, err := client.New(ep, client.BuiltinHandler{}, client.WithServerPublicKey(key.PublicKey()), client.WithDriver(d))
 	if err != nil {
 		t.Fatal(err)
 	}

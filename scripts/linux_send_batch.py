@@ -58,7 +58,7 @@ def measure(binary, case, traced, seconds, env):
                     # Signal the Go server so the tracer can finish its summary.
                     children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
                     pid, = [int(c) for c in children if Path(f"/proc/{c}/exe").resolve() == binary]
-                run = command("client", ["run", "-endpoints", ready[1], "-server-key", key,
+                run = command("client", ["run", "-endpoint", ready[1], "-server-key", key,
                               "-scenario", "echo", "-clients", str(PLAYERS), "-rate", str(RATE),
                               "-duration", f"{seconds}s", "-ramp", "0s", "-drain", "15s",
                               "-payload", "64", "-pattern", "random", "-compression", "none",

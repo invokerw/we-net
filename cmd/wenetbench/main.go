@@ -23,7 +23,7 @@ import (
 const defaultEndpoint = "tcp://127.0.0.1:7000"
 
 func defaultRun() runConfig {
-	return runConfig{Endpoints: []string{defaultEndpoint}, Scenario: "echo", Clients: 1, Ramp: 0, Duration: 10 * time.Second, Rate: 20, Payload: 256, Batch: 1, Seed: 42, Every: 15 * time.Second, SlowPause: 2 * time.Second, ReceiveSlots: session.DefaultLimits().ReceiveMessages, Drain: 15 * time.Second, ConnectTimeout: 10 * time.Second}
+	return runConfig{Endpoint: defaultEndpoint, Scenario: "echo", Clients: 1, Ramp: 0, Duration: 10 * time.Second, Rate: 20, Payload: 256, Batch: 1, Seed: 42, Every: 15 * time.Second, SlowPause: 2 * time.Second, ReceiveSlots: session.DefaultLimits().ReceiveMessages, Drain: 15 * time.Second, ConnectTimeout: 10 * time.Second}
 }
 func readKey(path string) (*ecdh.PublicKey, error) {
 	b, err := os.ReadFile(path)
@@ -63,8 +63,8 @@ func command(ctx context.Context, args []string, out, stderr io.Writer) error {
 		return serve(ctx, c, nil, out)
 	case "run":
 		c := defaultRun()
-		var eps, keyPath, jsonPath string
-		f.StringVar(&eps, "endpoints", defaultEndpoint, "comma-separated endpoints of one server")
+		var keyPath, jsonPath string
+		f.StringVar(&c.Endpoint, "endpoint", c.Endpoint, "server endpoint for login and recovery")
 		f.StringVar(&keyPath, "server-key", "bench.pub", "hex public key file from serve")
 		f.StringVar(&jsonPath, "json", "-", "JSON report file, or - for stdout")
 		f.StringVar(&c.Scenario, "scenario", c.Scenario, "echo, push, resume, slow, compress or mixed")
@@ -90,10 +90,7 @@ func command(ctx context.Context, args []string, out, stderr io.Writer) error {
 		if f.NArg() != 0 {
 			return fmt.Errorf("unexpected argument %q", f.Arg(0))
 		}
-		c.Endpoints = strings.Split(eps, ",")
-		for i := range c.Endpoints {
-			c.Endpoints[i] = strings.TrimSpace(c.Endpoints[i])
-		}
+		c.Endpoint = strings.TrimSpace(c.Endpoint)
 		explicit := make(map[string]bool)
 		f.Visit(func(o *flag.Flag) { explicit[o.Name] = true })
 		if c.Scenario == "slow" && !explicit["recv-slots"] {

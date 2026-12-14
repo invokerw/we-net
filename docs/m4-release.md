@@ -39,7 +39,9 @@ go build -buildvcs=true -o /tmp/wenetbench ./cmd/wenetbench
 python3 scripts/m4_baseline.py /tmp/wenetbench /tmp/wenet-m4-results
 ```
 
-`-rate 0` 可以观察空载长连。`-batch 16` 按固定速率把 16 条消息集中入队。`compress` 默认发送 2 KiB 可压缩载荷，可以用相同 `-seed`、`-payload` 和 `-pattern` 分别运行 `-compression none` 与 `-compression lz4`。`resume` 会关闭玩家当前的物理链路，轮换同一服务端的配置端点，保留应用会话，并记录首次失联至再次 Active 和当时客户端发送积压得到 ACK 的时间。`mixed` 同时开启上行、推送、断链和部分玩家慢消费。
+当前 `wenetbench run` 用 `-endpoint` 指定单个地址。`resume` 会关闭玩家的物理链路，等待客户端在原地址恢复同一会话，并记录首次失联至再次 Active 和当时客户端发送积压得到 ACK 的时间。`mixed` 同时开启上行、推送、断链和部分玩家慢消费。新报告的 `config.endpoint` 是字符串，服务端快照的 `endpoints` 仍列出所有监听地址。上面的历史报告保留原格式。
+
+`-rate 0` 可以观察空载长连。`-batch 16` 按固定速率把 16 条消息集中入队。`compress` 默认发送 2 KiB 可压缩载荷，可以用相同 `-seed`、`-payload` 和 `-pattern` 分别运行 `-compression none` 与 `-compression lz4`。
 
 ## 验证
 
@@ -52,4 +54,4 @@ go test ./internal/protocol/wire -run '^$' -fuzz '^FuzzDecodeData$' -fuzztime=10
 go run ./cmd/example/echo -message 'M4 echo'
 ```
 
-全库竞态与 goleak 检查通过。场景测试覆盖 TCP、WebSocket、KCP 之间轮换、消费者恢复、空载、压缩批量，以及超时后输出首个未交付流水号。两个 fuzz 目标分别执行 3,301,969 次和 2,616,684 次，通过。已在本机构建 darwin/arm64 并交叉构建 linux/amd64 和 windows/amd64。弱网验证覆盖 KCP 数据报丢包和解密后的固定种子 DATA/ACK 故障注入。本节千人基线使用 macOS 回环。后续在独立 Linux 环境使用 `tc netem` 验证了延迟、抖动、丢包和跨协议恢复。[Linux 弱网实测](linux-netem.md)
+历史版本的全库竞态与 goleak 检查通过。场景测试覆盖 TCP、WebSocket、KCP 之间轮换、消费者恢复、空载、压缩批量，以及超时后输出首个未交付流水号。两个 fuzz 目标分别执行 3,301,969 次和 2,616,684 次，通过。已在本机构建 darwin/arm64 并交叉构建 linux/amd64 和 windows/amd64。弱网验证覆盖 KCP 数据报丢包和解密后的固定种子 DATA/ACK 故障注入。本节千人基线使用 macOS 回环。后续在独立 Linux 环境使用 `tc netem` 验证了延迟、抖动、丢包和跨协议恢复。[Linux 弱网实测](linux-netem.md)

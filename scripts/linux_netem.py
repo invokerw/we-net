@@ -23,7 +23,6 @@ ENDPOINTS = {
 }
 NETEM = ["limit", "4096", "delay", "25ms", "5ms", "loss", "random", "1%"]
 PLAYERS, RATE, SECONDS, DISCONNECT_EVERY = 8, 20, 12, 3
-CASES = [*ENDPOINTS, "rotate"]
 
 
 def qdisc():
@@ -31,13 +30,11 @@ def qdisc():
     return next(row for row in json.loads(data) if row.get("root"))
 
 
-def run_clients(binary, endpoints, report_path):
+def run_clients(binary, endpoint, report_path):
     env = {**os.environ, "GOMAXPROCS": "2", "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
     with tempfile.TemporaryDirectory() as tmp:
         key = Path(tmp) / "bench.pub"
-        serve = [binary, "serve", "-public-key-out", key]
-        for endpoint in endpoints:
-            serve += ["-listen", endpoint]
+        serve = [binary, "serve", "-public-key-out", key, "-listen", endpoint]
         with subprocess.Popen(serve, env=env, stdout=subprocess.DEVNULL) as server:
             try:
                 deadline = time.monotonic() + 10
@@ -45,7 +42,7 @@ def run_clients(binary, endpoints, report_path):
                     if server.poll() is not None or time.monotonic() >= deadline:
                         raise RuntimeError("benchmark server did not become ready")
                     time.sleep(0.05)
-                args = [binary, "run", "-server-key", key, "-endpoints", ",".join(endpoints),
+                args = [binary, "run", "-server-key", key, "-endpoint", endpoint,
                         "-scenario", "resume", "-clients", str(PLAYERS), "-ramp", "1s",
                         "-duration", f"{SECONDS}s", "-rate", str(RATE), "-payload", "256",
                         "-disconnect-every", f"{DISCONNECT_EVERY}s", "-seed", "42", "-connect-timeout", "15s",
@@ -60,8 +57,10 @@ def run_clients(binary, endpoints, report_path):
                     server.wait()
 
 
-def check_delivery(report, rotating):
+def check_delivery(report, endpoint):
     expected = PLAYERS * RATE * SECONDS
+    if report["config"]["endpoint"] != endpoint:
+        raise RuntimeError(f"expected endpoint {endpoint}")
     if not report["ok"] or report.get("first_error") or report["drain_timeouts"]:
         raise RuntimeError(f'benchmark failed: {report.get("first_error")}')
     if report["connected_players"] != PLAYERS or report["drained_players"] != PLAYERS:
@@ -77,9 +76,8 @@ def check_delivery(report, rotating):
             or report["client_stats"]["resume_successes"] < cuts
             or report["server_end"]["stats"]["resume_successes"] < cuts
             or report["detach_to_active"]["samples"] != cuts
-            or report["detach_to_backlog_ack"]["samples"] != cuts
-            or report["endpoint_rotations"] != (cuts if rotating else 0)):
-        raise RuntimeError(f"recovery count mismatch; see the saved {report['config']['endpoints']} report")
+            or report["detach_to_backlog_ack"]["samples"] != cuts):
+        raise RuntimeError(f"recovery count mismatch; see the saved {endpoint} report")
 
 
 def run_case(binary, output, profile, transport, parent_ns):
@@ -90,10 +88,10 @@ def run_case(binary, output, profile, transport, parent_ns):
     if profile == "netem":
         subprocess.run(["tc", "qdisc", "add", "dev", "lo", "root", "netem", *NETEM], check=True)
     before = qdisc()
-    endpoints = list(ENDPOINTS.values()) if transport == "rotate" else [ENDPOINTS[transport]]
+    endpoint = ENDPOINTS[transport]
     path = output / f"{profile}-{transport}.json"
     try:
-        status = run_clients(binary, endpoints, path)
+        status = run_clients(binary, endpoint, path)
     finally:
         after = qdisc()
         evidence = {"profile": profile, "transport": transport, "netem": NETEM if profile == "netem" else [],
@@ -104,7 +102,7 @@ def run_case(binary, output, profile, transport, parent_ns):
     if status:
         raise RuntimeError(f"wenetbench exited with {status}; see {path}")
     report = json.loads(path.read_text())
-    check_delivery(report, transport == "rotate")
+    check_delivery(report, endpoint)
     drops = after.get("drops", 0) - before.get("drops", 0)
     if profile == "netem" and (after["kind"] != "netem" or after["packets"] <= before["packets"] or drops <= 0):
         raise RuntimeError("no measured netem traffic or drops")
@@ -136,7 +134,7 @@ def main():
     parent_ns = os.readlink("/proc/self/ns/net")
     errors = []
     for profile in ("control", "netem"):
-        for transport in CASES:
+        for transport in ENDPOINTS:
             print(f"Running {profile} {transport}", flush=True)
             args = [*prefix, "--", sys.executable, __file__, binary, output,
                     "--child", profile, transport, parent_ns]

@@ -67,7 +67,7 @@ N=3 RESUME.rx=104 RESUME_OK.rx=42 C->S=[43 44 45] (3) S->C=[105] (1) new=[]/[] r
 | `FuzzControl` | 1（6,254,019 次执行） | 0 | 0 | 10.483 s |
 | `FuzzDecodeData` | 1（5,468,205 次执行） | 0 | 0 | 11.410 s |
 
-全量测试包括 TCP、WS、KCP 间的六种有向切换，以及 WSS 的加密绑定。会话引擎单测另覆盖离线批次自身绕环、满字节配额替换、过期写者、跳号帧捎带的 ACK、慢消费者和全局接收额度唤醒。[会话引擎测试](../internal/protocol/engine_test.go) · [跨协议恢复矩阵](../client/recovery_test.go)
+上表是多端点版本的历史结果，当时覆盖 TCP、WS、KCP 间的六种有向切换，以及 WSS 的加密绑定。当前测试在 TCP、WS、WSS、KCP 各自的原地址上验证恢复，分别覆盖启用和关闭 Noise 的情况。会话引擎单测另覆盖离线批次自身绕环、满字节配额替换、过期写者、跳号帧捎带的 ACK、慢消费者和全局接收额度唤醒。[会话引擎测试](../internal/protocol/engine_test.go) · [单端点恢复矩阵](../client/recovery_test.go)
 
 ## 兼容性
 
@@ -76,7 +76,7 @@ N=3 RESUME.rx=104 RESUME_OK.rx=42 C->S=[43 44 45] (3) S->C=[105] (1) new=[]/[] r
 <details>
 <summary>复现混合版本双进程实测</summary>
 
-在仓库根目录用 Bash 或 zsh 运行，临时目录保存两个二进制文件和两份 JSON 报告。端口可替换为其他空闲的回环端口。
+以下命令从两个历史提交构建旧版压测器，因此仍使用当时的 `-endpoints` 参数。当前版本的单地址命令见[压测工具](design.md#11-压测工具-wenetbench)。在仓库根目录用 Bash 或 zsh 运行，临时目录保存两个二进制文件和两份 JSON 报告。端口可替换为其他空闲的回环端口。
 
 ```sh
 bench_tmp=$(mktemp -d)

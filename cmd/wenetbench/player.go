@@ -16,7 +16,7 @@ import (
 )
 
 type runConfig struct {
-	Endpoints      []string      `json:"endpoints"`
+	Endpoint       string        `json:"endpoint"`
 	Scenario       string        `json:"scenario"`
 	Clients        int           `json:"clients"`
 	Ramp           time.Duration `json:"ramp_ns"`
@@ -43,8 +43,8 @@ func (c runConfig) validate() error {
 	if err := c.workload(0, 0).validate(); err != nil {
 		return err
 	}
-	if c.Clients < 1 || c.Clients > 100000 || len(c.Endpoints) == 0 {
-		return errors.New("need 1..100000 players and at least one endpoint")
+	if c.Clients < 1 || c.Clients > 100000 {
+		return errors.New("need 1..100000 players")
 	}
 	if c.Ramp < 0 || c.Ramp > 24*time.Hour || c.Drain <= 0 || c.ConnectTimeout <= 0 || c.Every <= 0 || c.SlowPause < 0 || c.ReceiveSlots < 1 {
 		return errors.New("invalid ramp, timeout, recovery interval, pause or receive capacity")
@@ -53,39 +53,28 @@ func (c runConfig) validate() error {
 	if err != nil {
 		return err
 	}
-	seen := make(map[string]bool)
-	for _, ep := range c.Endpoints {
-		if _, err := reg.Lookup(ep); err != nil {
-			return err
-		}
-		if seen[ep] {
-			return fmt.Errorf("duplicate endpoint %q", ep)
-		}
-		seen[ep] = true
-	}
-	return nil
+	_, err = reg.Lookup(c.Endpoint)
+	return err
 }
 
 type player struct {
 	*inbox
-	id    uint32
-	c     *client.Client
-	s     *benchSession
-	route *route
+	id     uint32
+	c      *client.Client
+	s      *benchSession
+	driver *cutDriver
+	down   time.Time // owned by the ordered recovery handlers
+	events chan recoveryEvent
 }
 
 func (p *player) OnDisconnect(session.Session, error) {
-	if p.route != nil {
-		p.route.down = time.Now()
-	}
+	p.down = time.Now()
 }
 
 func (p *player) OnReconnect(s session.Session) {
-	if r := p.route; r != nil {
-		select {
-		case r.events <- recoveryEvent{down: r.down, up: time.Now(), id: s.ID()}:
-		default:
-		}
+	select {
+	case p.events <- recoveryEvent{down: p.down, up: time.Now(), id: s.ID()}:
+	default:
 	}
 }
 
@@ -102,26 +91,20 @@ func connectPlayer(ctx context.Context, c runConfig, key *ecdh.PublicKey, run ui
 		client.WithCredentials(func(context.Context) ([]byte, error) { return credential(run, id), nil }),
 	}
 	if id != 0 && (c.Scenario == "resume" || c.Scenario == "mixed") {
-		r := &route{endpoints: c.Endpoints, events: make(chan recoveryEvent, 1)}
-		p.route = r
 		reg, err := drivers.NewRegistry()
 		if err != nil {
 			return nil, err
 		}
-		seen := make(map[string]bool)
-		for _, ep := range c.Endpoints {
-			d, err := reg.Lookup(ep)
-			if err != nil {
-				return nil, err
-			}
-			if !seen[d.Scheme()] {
-				opts = append(opts, client.WithDriver(routedDriver{d, r}))
-				seen[d.Scheme()] = true
-			}
+		d, err := reg.Lookup(c.Endpoint)
+		if err != nil {
+			return nil, err
 		}
+		p.driver = &cutDriver{Driver: d}
+		p.events = make(chan recoveryEvent, 1)
+		opts = append(opts, client.WithDriver(p.driver))
 	}
 	var err error
-	p.c, err = client.New(c.Endpoints, p, opts...)
+	p.c, err = client.New(c.Endpoint, p, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -210,13 +193,13 @@ func (p *player) consume(ctx context.Context, w workload, start time.Time, pause
 
 type recoveries struct {
 	active, drained histogram
-	cuts, rotations int
+	cuts            int
 	err             error
 }
 
 func (p *player) cycle(ctx context.Context, w workload, start time.Time, every time.Duration, tail *atomic.Uint64) (r recoveries) {
 	r.active, r.drained = make(histogram), make(histogram)
-	if p.route == nil {
+	if p.driver == nil {
 		return
 	}
 	t := time.NewTimer(time.Hour)
@@ -234,15 +217,14 @@ func (p *player) cycle(ctx context.Context, w workload, start time.Time, every t
 		if time.Now().After(end) {
 			return
 		}
-		before, ok := p.route.cut()
-		if !ok {
+		if !p.driver.cut() {
 			r.err = errors.New("unable to close current link")
 			return
 		}
 		r.cuts++
 		var ev recoveryEvent
 		select {
-		case ev = <-p.route.events:
+		case ev = <-p.events:
 		case <-ctx.Done():
 			r.err = ctx.Err()
 			return
@@ -250,16 +232,6 @@ func (p *player) cycle(ctx context.Context, w workload, start time.Time, every t
 		if ev.id != id {
 			r.err = errors.New("session identity changed on resume")
 			return
-		}
-		if len(p.route.endpoints) > 1 {
-			p.route.mu.Lock()
-			after := p.route.endpoint
-			p.route.mu.Unlock()
-			if after == before {
-				r.err = errors.New("failed to rotate endpoint")
-				return
-			}
-			r.rotations++
 		}
 		r.active.add(ev.up.Sub(ev.down))
 		// Snapshot the send tail at Active, so messages enqueued while detached

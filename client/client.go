@@ -1,4 +1,4 @@
-// Package client connects game sessions and resumes them across configured endpoints.
+// Package client connects and resumes game sessions at a single endpoint.
 package client
 
 import (
@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,53 +38,51 @@ type Limits = session.Limits
 type ReconnectPolicy struct{ Initial, Maximum, StableAfter time.Duration }
 type Option func(*Client) error
 type Stats struct {
-	DialAttempts     uint64        `json:"dial_attempts"`
-	EndpointSwitches uint64        `json:"endpoint_switches"`
-	ResumeAttempts   uint64        `json:"resume_attempts"`
-	ResumeSuccesses  uint64        `json:"resume_successes"`
-	ResumeFailures   uint64        `json:"resume_failures"`
-	Retransmits      uint64        `json:"retransmits"`
-	Duplicates       uint64        `json:"duplicates"`
-	SendBufBytes     uint64        `json:"send_buf_bytes"`
-	RecvBufBytes     uint64        `json:"recv_buf_bytes"`
-	RTT              time.Duration `json:"rtt"`
+	DialAttempts    uint64        `json:"dial_attempts"`
+	ResumeAttempts  uint64        `json:"resume_attempts"`
+	ResumeSuccesses uint64        `json:"resume_successes"`
+	ResumeFailures  uint64        `json:"resume_failures"`
+	Retransmits     uint64        `json:"retransmits"`
+	Duplicates      uint64        `json:"duplicates"`
+	SendBufBytes    uint64        `json:"send_buf_bytes"`
+	RecvBufBytes    uint64        `json:"recv_buf_bytes"`
+	RTT             time.Duration `json:"rtt"`
 }
 
 type Client struct {
-	compression         bool
-	endpoints           []string
-	registry            *transport.Registry
-	overrides           []transport.Driver
-	key                 *ecdh.PublicKey
-	explicitPlaintext   bool
-	credentials         Credentials
-	policy              ReconnectPolicy
-	limits              Limits
-	tls                 *tls.Config
-	handler             EventHandler
-	logger              *slog.Logger
-	mu                  sync.Mutex
-	closed              bool
-	current             *login
-	engine              *protocol.Engine
-	preferred, lastDial int
-	totals              Stats
+	compression       bool
+	endpoint          string
+	driver            transport.Driver
+	overrides         []transport.Driver
+	key               *ecdh.PublicKey
+	explicitPlaintext bool
+	credentials       Credentials
+	policy            ReconnectPolicy
+	limits            Limits
+	tls               *tls.Config
+	handler           EventHandler
+	logger            *slog.Logger
+
+	mu      sync.Mutex
+	closed  bool
+	current *login
+	totals  Stats
 }
 
-// New creates a client with a handler and at least one endpoint in dial order.
+// New creates a client that always dials endpoint, including during recovery.
 // It uses the transport directly by default. WithServerPublicKey enables pinned Noise.
-func New(endpoints []string, handler EventHandler, opts ...Option) (*Client, error) {
-	if len(endpoints) == 0 {
-		return nil, errors.New("client: at least one endpoint required")
+func New(endpoint string, handler EventHandler, opts ...Option) (*Client, error) {
+	// A URL parser can otherwise treat a second endpoint as part of a WS path.
+	if strings.Count(endpoint, "://") != 1 {
+		return nil, errors.New("client: expected one endpoint")
 	}
 	if protocol.IsNilHandler(handler) {
 		return nil, errors.New("client: nil event handler")
 	}
 	c := &Client{
-		endpoints:   slices.Clone(endpoints),
+		endpoint:    endpoint,
 		handler:     handler,
 		compression: true,
-		lastDial:    -1,
 		policy:      ReconnectPolicy{100 * time.Millisecond, 5 * time.Second, 30 * time.Second},
 		limits:      session.DefaultLimits(),
 		logger:      slog.Default(),
@@ -99,28 +98,17 @@ func New(endpoints []string, handler EventHandler, opts ...Option) (*Client, err
 	if c.explicitPlaintext && c.key != nil {
 		return nil, errors.New("client: WithPlaintext conflicts with WithServerPublicKey")
 	}
-	overrides := c.overrides
-	if c.tls != nil {
-		provided := false
-		for _, d := range overrides {
-			if d.Scheme() == transport.SchemeWSS {
-				provided = true
-				break
-			}
-		}
-		if !provided {
-			overrides = append(overrides, ws.NewTLS(ws.WithTLSConfig(c.tls)))
-		}
+	if c.tls != nil && !slices.ContainsFunc(c.overrides, func(d transport.Driver) bool { return d.Scheme() == transport.SchemeWSS }) {
+		c.overrides = append(c.overrides, ws.NewTLS(ws.WithTLSConfig(c.tls)))
 	}
-	registry, err := drivers.NewRegistry(overrides...)
+	registry, err := drivers.NewRegistry(c.overrides...)
 	if err != nil {
 		return nil, err
 	}
-	c.registry = registry
-	for _, ep := range c.endpoints {
-		if _, err := registry.Lookup(ep); err != nil {
-			return nil, err
-		}
+	c.driver, err = registry.Lookup(endpoint)
+	if err != nil {
+		return nil, err
 	}
+	c.overrides, c.tls = nil, nil
 	return c, nil
 }

@@ -5,9 +5,12 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -202,7 +205,7 @@ func startServiceWithOptions(t *testing.T, key *ecdh.PrivateKey, configure func(
 	var observers []*listenDriver
 	for _, d := range ds {
 		ep := d.Scheme() + "://127.0.0.1:0"
-		if d.Scheme() == "ws" {
+		if d.Scheme() == "ws" || d.Scheme() == "wss" {
 			ep += "/game"
 		}
 		eps = append(eps, ep)
@@ -246,7 +249,6 @@ func startServiceWithOptions(t *testing.T, key *ecdh.PrivateKey, configure func(
 
 type dialDriver struct {
 	transport.Driver
-	off   atomic.Bool
 	mu    sync.Mutex
 	last  transport.Link
 	wrap  func(int, transport.Link) transport.Link
@@ -254,9 +256,6 @@ type dialDriver struct {
 }
 
 func (d *dialDriver) Dial(ctx context.Context, ep string) (transport.Link, error) {
-	if d.off.Load() {
-		return nil, net.ErrClosed
-	}
 	l, err := d.Driver.Dial(ctx, ep)
 	if err != nil {
 		return nil, err
@@ -277,23 +276,19 @@ func (d *dialDriver) cut() {
 	l.Close()
 }
 
-func newPeer(t *testing.T, svc *service, ds ...*dialDriver) (*Client, chan string, *observations) {
+func newPeer(t *testing.T, svc *service, d *dialDriver) (*Client, chan string, *observations) {
 	t.Helper()
 	events := make(chan string, 64)
 	observed := &observations{events: events}
 	opts := []Option{
+		WithDriver(d),
 		WithCredentials(func(context.Context) ([]byte, error) { return []byte("player"), nil }),
 		WithReconnect(ReconnectPolicy{time.Millisecond, 8 * time.Millisecond, time.Second}),
 	}
 	if svc.pub != nil {
 		opts = append(opts, WithServerPublicKey(svc.pub))
 	}
-	var eps []string
-	for _, d := range ds {
-		eps = append(eps, svc.endpoints[d.Scheme()])
-		opts = append(opts, WithDriver(d))
-	}
-	c, err := New(eps, observed, opts...)
+	c, err := New(svc.endpoints[d.Scheme()], observed, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,7 +430,12 @@ func TestCloseFromCallback(t *testing.T) {
 }
 
 func TestTransportRecoveryMatrix(t *testing.T) {
-	ds := []transport.Driver{tcp.New(), ws.New(), kcp.New()}
+	cert := httptest.NewTLSServer(nil)
+	defer cert.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(cert.Certificate())
+	wss := ws.NewTLS(ws.WithTLSConfig(&tls.Config{Certificates: cert.TLS.Certificates, RootCAs: roots}))
+	ds := []transport.Driver{tcp.New(), ws.New(), wss, kcp.New()}
 	key, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -455,8 +455,8 @@ func TestTransportRecoveryMatrix(t *testing.T) {
 			})
 			svc := startServiceWithOptions(t, tc.key, nil, []server.Option{auth}, ds...)
 			testTransportRecovery(t, svc, ds)
-			if calls.Load() != 12 {
-				t.Fatalf("authenticated %d times across 6 logins and 6 resumes", calls.Load())
+			if int(calls.Load()) != 2*len(ds) {
+				t.Fatalf("authenticated %d times across %d logins and resumes", calls.Load(), len(ds))
 			}
 		})
 	}
@@ -464,56 +464,50 @@ func TestTransportRecoveryMatrix(t *testing.T) {
 
 func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver) {
 	t.Helper()
-	for _, from := range ds {
-		for _, to := range ds {
-			if from.Scheme() == to.Scheme() {
-				continue
+	for _, driver := range ds {
+		t.Run(driver.Scheme(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			d := &dialDriver{Driver: driver}
+			c, events, observed := newPeer(t, svc, d)
+			var opens atomic.Int32
+			observed.onOpen = func(context.Context, session.Session) { opens.Add(1) }
+			originalCalls := svc.h.calls.Load()
+			s, err := c.Connect(ctx)
+			if err != nil {
+				t.Fatal(err)
 			}
-			t.Run(from.Scheme()+"-to-"+to.Scheme(), func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-				defer cancel()
-				a, b := &dialDriver{Driver: from}, &dialDriver{Driver: to}
-				c, events, observed := newPeer(t, svc, a, b)
-				var opens atomic.Int32
-				observed.onOpen = func(context.Context, session.Session) { opens.Add(1) }
-				originalCalls := svc.h.calls.Load()
-				s, err := c.Connect(ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				peer := receiveSession(t, ctx, svc.h)
-				waitEvent(t, ctx, events, "OnOpen")
-				if peer.ID() != s.ID() {
-					t.Fatal("different session IDs")
-				}
-				exchange(t, ctx, s, peer, 1)
-				exchange(t, ctx, peer, observed.get(s), 1)
-				a.off.Store(true)
-				a.cut()
-				waitEvent(t, ctx, events, "OnDisconnect")
-				waitEvent(t, ctx, events, "OnReconnect")
-				st := c.Stats()
-				if st.ResumeSuccesses != 1 || st.EndpointSwitches != 1 {
-					t.Fatal(st)
-				}
-				exchange(t, ctx, s, peer, 2)
-				exchange(t, ctx, peer, observed.get(s), 2)
-				again, err := c.Connect(ctx)
-				if err != nil || again != s || opens.Load() != 1 || svc.h.calls.Load() != originalCalls+1 {
-					t.Fatal("logical session replaced", err)
-				}
-				if err := s.Close(ctx); err != nil {
-					t.Fatal(err)
-				}
-				if err = peer.closeCause(ctx); err != nil {
-					t.Fatal("peer close", err)
-				}
-				if err = observed.get(s).closeCause(ctx); err != nil {
-					t.Fatal("client close", err)
-				}
-				waitEvent(t, ctx, events, "OnClose")
-			})
-		}
+			peer := receiveSession(t, ctx, svc.h)
+			waitEvent(t, ctx, events, "OnOpen")
+			if peer.ID() != s.ID() {
+				t.Fatal("different session IDs")
+			}
+			exchange(t, ctx, s, peer, 1)
+			exchange(t, ctx, peer, observed.get(s), 1)
+			d.cut()
+			waitEvent(t, ctx, events, "OnDisconnect")
+			waitEvent(t, ctx, events, "OnReconnect")
+			st := c.Stats()
+			if st.ResumeSuccesses != 1 || st.DialAttempts != 2 {
+				t.Fatal(st)
+			}
+			exchange(t, ctx, s, peer, 2)
+			exchange(t, ctx, peer, observed.get(s), 2)
+			again, err := c.Connect(ctx)
+			if err != nil || again != s || opens.Load() != 1 || svc.h.calls.Load() != originalCalls+1 {
+				t.Fatal("logical session replaced", err)
+			}
+			if err := s.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err = peer.closeCause(ctx); err != nil {
+				t.Fatal("peer close", err)
+			}
+			if err = observed.get(s).closeCause(ctx); err != nil {
+				t.Fatal("client close", err)
+			}
+			waitEvent(t, ctx, events, "OnClose")
+		})
 	}
 	if err := svc.s.Shutdown(t.Context()); err != nil {
 		t.Fatal(err)
@@ -526,7 +520,7 @@ func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver) {
 		}
 	}
 	svc.h.mu.Unlock()
-	if st := svc.s.Stats(); st.ResumeSuccesses != 6 || st.ResumeFailures != 0 {
+	if st := svc.s.Stats(); st.ResumeSuccesses != uint64(len(ds)) || st.ResumeFailures != 0 {
 		t.Fatal(st)
 	}
 }
@@ -641,7 +635,6 @@ func TestLifecycleShutdownAndNewLogin(t *testing.T) {
 		defer cancel()
 		d := &dialDriver{Driver: tcp.New()}
 		c, ev, observed := newPeer(t, a, d)
-		c.endpoints = append(c.endpoints, b.endpoints["tcp"])
 		s, err := c.Connect(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -670,14 +663,15 @@ func TestLifecycleShutdownAndNewLogin(t *testing.T) {
 		if st := a.s.Stats(); st.ActiveSessions+st.DetachedSessions+st.SendBufBytes+st.HandshakesInFlight != 0 {
 			t.Fatal(st)
 		}
-		attempts := c.Stats().DialAttempts
-		fresh, err := c.Connect(ctx)
+		// Changing endpoints is an explicit application login with a new client.
+		next, _, _ := newPeer(t, b, &dialDriver{Driver: tcp.New()})
+		fresh, err := next.Connect(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		other := receiveSession(t, ctx, b.h)
-		if fresh.ID() == s.ID() || fresh.ID() != other.ID() || c.Stats().DialAttempts != attempts+1 {
-			t.Fatal("new OPEN did not prefer the remaining endpoint", c.Stats())
+		if fresh.ID() == s.ID() || fresh.ID() != other.ID() || c.Stats().DialAttempts != 1 || next.Stats().DialAttempts != 1 {
+			t.Fatal("unexpected login after shutdown", c.Stats(), next.Stats())
 		}
 		exchange(t, ctx, fresh, other, 1)
 		if err = fresh.Close(ctx); err != nil {
@@ -697,16 +691,24 @@ func TestReplacedServerEndsOldSession(t *testing.T) {
 	a, b := startKeyedService(t, key, tcp.New()), startKeyedService(t, key, tcp.New())
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
-	d := &dialDriver{Driver: tcp.New()}
+	// Simulate a new process behind the same advertised endpoint.
+	var replaced atomic.Bool
+	d := &dialDriver{Driver: scriptDriver{tcp.New(), func(ctx context.Context, ep string) (transport.Link, error) {
+		if ep != a.endpoints["tcp"] {
+			t.Errorf("unexpected endpoint %q", ep)
+		}
+		if replaced.Load() {
+			ep = b.endpoints["tcp"]
+		}
+		return tcp.New().Dial(ctx, ep)
+	}}}
 	c, events, observed := newPeer(t, a, d)
-	c.endpoints = append(c.endpoints, b.endpoints["tcp"])
-	// Keep recovery paused until the original in-memory registry is gone.
-	c.policy = ReconnectPolicy{200 * time.Millisecond, 200 * time.Millisecond, time.Second}
 	old, err := c.Connect(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitEvent(t, ctx, events, "OnOpen")
+	replaced.Store(true)
 	d.cut()
 	waitEvent(t, ctx, events, "OnDisconnect")
 	if err := a.s.Shutdown(ctx); err != nil {
@@ -732,7 +734,7 @@ func TestReplacedServerEndsOldSession(t *testing.T) {
 
 func TestShutdownBeforeConnectReturns(t *testing.T) {
 	key, _ := ecdh.X25519().GenerateKey(rand.Reader)
-	a, b := startKeyedService(t, key, tcp.New()), startKeyedService(t, key, tcp.New())
+	a := startKeyedService(t, key, tcp.New())
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	atReady, sendReady := make(chan struct{}), make(chan struct{})
@@ -747,8 +749,12 @@ func TestShutdownBeforeConnectReturns(t *testing.T) {
 		}
 		return true
 	})
-	c, events, observed := newPeer(t, a, &dialDriver{Driver: tcp.New()})
-	c.endpoints = []string{relay.endpoint, b.endpoints["tcp"]}
+	events := make(chan string, 4)
+	c, err := New(relay.endpoint, &observations{events: events}, WithServerPublicKey(key.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
 	type result struct {
 		s   session.Session
 		err error
@@ -763,40 +769,28 @@ func TestShutdownBeforeConnectReturns(t *testing.T) {
 	// Hold publication after the first READY. The peer can shut down while
 	// Connect still owns this candidate and no application handler exists.
 	c.mu.Lock()
-	id := c.current.id
+	l := c.current
 	c.mu.Unlock()
 	release := make(chan struct{})
-	id.engine.Observe(func() {
+	l.engine.Observe(func() {
 		select {
 		case <-release:
 		case <-ctx.Done():
 		}
-		close(id.notified)
+		close(l.notified)
 	}, nil, nil, nil)
 	close(sendReady)
 	receiveSession(t, ctx, a.h)
 	if err := a.s.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
-	waitTrace(t, ctx, "shutdown before publication", func() bool { return id.engine.State() == session.StateClosed })
+	waitTrace(t, ctx, "shutdown before publication", func() bool { return l.engine.State() == session.StateClosed })
 	close(release)
 	select {
 	case r := <-done:
-		if r.err != nil {
-			t.Fatal(r.err)
+		if r.s != nil || !errors.Is(r.err, session.Shutdown) || c.Stats().DialAttempts != 1 || len(events) != 0 {
+			t.Fatalf("unexpected session, event or retry after shutdown: %+v, %+v", r, c.Stats())
 		}
-		remote := receiveSession(t, ctx, b.h)
-		if r.s.ID() == id.engine.ID() || r.s.ID() != remote.ID() || c.Stats().ResumeAttempts != 0 {
-			t.Fatal("shutdown before publication did not start a fresh OPEN")
-		}
-		waitEvent(t, ctx, events, "OnOpen")
-		if err := r.s.Close(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if err := observed.get(r.s).closeCause(ctx); err != nil {
-			t.Fatal(err)
-		}
-		waitEvent(t, ctx, events, "OnClose")
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
@@ -824,11 +818,11 @@ func TestKCPDeliversCandidateRejection(t *testing.T) {
 	}
 }
 
-func TestEncryptionMismatchAcrossEndpoints(t *testing.T) {
+func TestEncryptionMismatchOnResume(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	plain := startServiceWithOptions(t, nil, nil, nil, tcp.New())
-	encrypted := startService(t, kcp.New(), tcp.New())
+	encrypted := startService(t, tcp.New())
 	var redirect atomic.Bool
 	tcpDriver := tcp.New()
 	d := &dialDriver{Driver: scriptDriver{tcpDriver, func(ctx context.Context, ep string) (transport.Link, error) {
@@ -838,19 +832,19 @@ func TestEncryptionMismatchAcrossEndpoints(t *testing.T) {
 		return tcpDriver.Dial(ctx, ep)
 	}}}
 	o := new(observations)
-	c, err := New([]string{encrypted.endpoints["kcp"], plain.endpoints["tcp"]}, o, WithDriver(d))
+	c, err := New(plain.endpoints["tcp"], o, WithDriver(d))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close(ctx)
 	s, err := c.Connect(ctx)
-	if err != nil || c.Stats().DialAttempts != 2 {
-		t.Fatalf("fallback to plaintext endpoint: %v, stats %+v", err, c.Stats())
+	if err != nil || c.Stats().DialAttempts != 1 {
+		t.Fatalf("initial connection: %v, stats %+v", err, c.Stats())
 	}
 	redirect.Store(true)
 	d.cut()
-	if err := o.get(s).closeCause(ctx); !errors.Is(err, session.EncryptionMismatch) || c.Stats().DialAttempts != 4 {
-		t.Fatalf("resume with two incompatible endpoints: %v, stats %+v", err, c.Stats())
+	if err := o.get(s).closeCause(ctx); !errors.Is(err, session.EncryptionMismatch) || c.Stats().DialAttempts != 2 {
+		t.Fatalf("resume after encryption mode changed: %v, stats %+v", err, c.Stats())
 	}
 }
 
@@ -878,7 +872,7 @@ func TestAnonymousOpenAndResume(t *testing.T) {
 			if svc.pub != nil {
 				opts = append(opts, WithServerPublicKey(svc.pub))
 			}
-			c, err := New([]string{svc.endpoints["tcp"]}, BuiltinHandler{}, opts...)
+			c, err := New(svc.endpoints["tcp"], BuiltinHandler{}, opts...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -914,8 +908,8 @@ func TestAuthDeniedOnOpenAndResume(t *testing.T) {
 		return server.Principal{PlayerID: "player"}, nil
 	})
 	svc := startServiceWithOptions(t, nil, nil, []server.Option{auth}, tcp.New())
-	eps := []string{svc.endpoints["tcp"]}
-	anonymous, err := New(eps, BuiltinHandler{})
+	ep := svc.endpoints["tcp"]
+	anonymous, err := New(ep, BuiltinHandler{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -926,7 +920,7 @@ func TestAuthDeniedOnOpenAndResume(t *testing.T) {
 	d := &dialDriver{Driver: tcp.New()}
 	o := new(observations)
 	var revoked atomic.Bool
-	c, err := New(eps, o, WithDriver(d), WithCredentials(func(context.Context) ([]byte, error) {
+	c, err := New(ep, o, WithDriver(d), WithCredentials(func(context.Context) ([]byte, error) {
 		if revoked.Load() {
 			return []byte("expired"), nil
 		}
@@ -975,7 +969,7 @@ func TestSharedHandlerKeepsPlayerContextAcrossResume(t *testing.T) {
 			}
 			s.SetContext(name)
 		}}
-		c, err := New([]string{svc.endpoints["tcp"]}, h, WithDriver(d), WithCredentials(func(context.Context) ([]byte, error) {
+		c, err := New(svc.endpoints["tcp"], h, WithDriver(d), WithCredentials(func(context.Context) ([]byte, error) {
 			return []byte(name), nil
 		}))
 		if err != nil {
@@ -1085,7 +1079,7 @@ func TestEndpointCompressionNegotiation(t *testing.T) {
 			defer cancel()
 			svc := startServiceWithOptions(t, nil, nil, tc.serverOpts, tcp.New())
 			o := new(observations)
-			c, err := New([]string{svc.endpoints["tcp"]}, o, tc.clientOpts...)
+			c, err := New(svc.endpoints["tcp"], o, tc.clientOpts...)
 			if err != nil {
 				t.Fatal(err)
 			}

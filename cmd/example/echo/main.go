@@ -109,7 +109,7 @@ func (h *echoClientHandler) OnClose(_ session.Session, cause error) {
 
 func runClient(ctx context.Context, endpoint, text string, opts ...client.Option) error {
 	h := &echoClientHandler{request: []byte(text), result: make(chan error, 1), echoErr: errors.New("session closed before echo")}
-	c, err := client.New([]string{endpoint}, h, opts...)
+	c, err := client.New(endpoint, h, opts...)
 	if err != nil {
 		return err
 	}

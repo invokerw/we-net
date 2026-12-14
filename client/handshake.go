@@ -26,19 +26,14 @@ func response(ctx context.Context, b *protocol.Binding, expected wire.Kind) (wir
 	return f, nil
 }
 
-func (c *Client) attempt(ctx context.Context, l *login, index int) (err error) {
-	endpoint := c.endpoints[index]
-	driver, _ := c.registry.Lookup(endpoint)
+func (c *Client) attempt(ctx context.Context, l *login) (err error) {
+	resuming := l.engine != nil
 	c.mu.Lock()
 	c.totals.DialAttempts++
-	if c.lastDial >= 0 && c.lastDial != index {
-		c.totals.EndpointSwitches++
-	}
-	c.lastDial = index
 	c.mu.Unlock()
-	c.logger.DebugContext(ctx, "dialing endpoint", "endpoint_index", index, "resume", l.id != nil)
+	c.logger.DebugContext(ctx, "dialing endpoint", "scheme", c.driver.Scheme(), "resume", resuming)
 	dial, cancel := context.WithTimeout(ctx, attemptTimeout)
-	link, err := driver.Dial(dial, endpoint)
+	link, err := c.driver.Dial(dial, c.endpoint)
 	cancel()
 	if err != nil {
 		return err
@@ -46,8 +41,8 @@ func (c *Client) attempt(ctx context.Context, l *login, index int) (err error) {
 	defer func() {
 		if err != nil {
 			link.Close()
-			if l.id != nil {
-				l.id.engine.Abandon(err)
+			if l.engine != nil {
+				l.engine.Abandon(err)
 			}
 		}
 	}()
@@ -68,7 +63,6 @@ func (c *Client) attempt(ctx context.Context, l *login, index int) (err error) {
 		}
 	}
 	var peer wire.Control
-	resuming := l.id != nil
 	if !resuming {
 		peer, err = c.open(handshake, b, l, credential)
 	} else {
@@ -82,12 +76,12 @@ func (c *Client) attempt(ctx context.Context, l *login, index int) (err error) {
 				c.mu.Unlock()
 			}
 		}()
-		peer, err = c.resume(handshake, b, l.id, credential)
+		peer, err = l.resume(handshake, b, credential)
 	}
 	if err != nil {
 		return err
 	}
-	local := l.id.engine.Cursors()
+	local := l.engine.Cursors()
 	if err = b.WriteControl(handshake, wire.Control{Kind: wire.Ready, Epoch: peer.Epoch, Ack: local.Rx}); err != nil {
 		return err
 	}
@@ -105,7 +99,7 @@ func (c *Client) attempt(ctx context.Context, l *login, index int) (err error) {
 	// the outcome under the same lock that Stats uses to snapshot the binding.
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	err = l.id.engine.Activate(b, peer.Ack)
+	err = l.engine.Activate(b, peer.Ack)
 	if resuming && err == nil {
 		c.totals.ResumeSuccesses++
 	}
@@ -129,17 +123,19 @@ func (c *Client) open(ctx context.Context, b *protocol.Binding, l *login, creden
 	if err != nil {
 		return ok, err
 	}
-	id := &identity{engine: e, token: ok.Token, epoch: ok.Epoch, grace: time.Duration(ok.GraceMS) * time.Millisecond, notified: make(chan struct{})}
-	e.Observe(func() { close(id.notified) }, nil, nil, nil)
+	l.token, l.epoch = ok.Token, ok.Epoch
+	l.grace = time.Duration(ok.GraceMS) * time.Millisecond
+	l.notified = make(chan struct{})
+	e.Observe(func() { close(l.notified) }, nil, nil, nil)
 	c.mu.Lock()
-	l.id = id
-	c.engine = e
+	l.engine = e
 	c.mu.Unlock()
 	return ok, nil
 }
-func (c *Client) resume(ctx context.Context, b *protocol.Binding, id *identity, credential []byte) (wire.Control, error) {
-	cur := id.engine.Cursors()
-	req := wire.Control{Kind: wire.Resume, SID: id.engine.ID(), Token: id.token, Credential: credential, Ack: cur.Rx, TxAck: cur.TxAck, TxTried: cur.TxTried}
+
+func (l *login) resume(ctx context.Context, b *protocol.Binding, credential []byte) (wire.Control, error) {
+	cur := l.engine.Cursors()
+	req := wire.Control{Kind: wire.Resume, SID: l.engine.ID(), Token: l.token, Credential: credential, Ack: cur.Rx, TxAck: cur.TxAck, TxTried: cur.TxTried}
 	if err := b.WriteControl(ctx, req); err != nil {
 		return wire.Control{}, err
 	}
@@ -147,11 +143,11 @@ func (c *Client) resume(ctx context.Context, b *protocol.Binding, id *identity, 
 	if err != nil {
 		return ok, err
 	}
-	if ok.Epoch <= id.epoch {
+	if ok.Epoch <= l.epoch {
 		return ok, session.ProtocolError
 	}
-	id.epoch = ok.Epoch
-	_, err = id.engine.Reserve(ok)
+	l.epoch = ok.Epoch
+	_, err = l.engine.Reserve(ok)
 	if errors.Is(err, session.CursorMismatch) {
 		b.Reject(ctx, session.CursorMismatch)
 	}

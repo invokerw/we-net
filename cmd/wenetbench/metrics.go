@@ -183,7 +183,6 @@ type report struct {
 	Recovery              quantiles     `json:"detach_to_active"`
 	RecoveryDrain         quantiles     `json:"detach_to_backlog_ack"`
 	ForcedCuts            int           `json:"forced_disconnects"`
-	ProtocolSwitches      int           `json:"endpoint_rotations"`
 	RampElapsed           time.Duration `json:"connection_setup_ns"`
 	TrafficElapsed        time.Duration `json:"traffic_and_drain_ns"`
 }

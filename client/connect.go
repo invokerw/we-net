@@ -10,31 +10,27 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-type identity struct {
+// A login owns one logical session from the first dial through all recoveries.
+// Closing ready publishes the Connect result. Closing done completes cleanup.
+type login struct {
+	cancel      context.CancelFunc
+	ready, done chan struct{}
+	result      session.Session
+	err         error
+
+	// OPEN_OK establishes the identity, even if READY_OK is lost.
 	engine   *protocol.Engine
 	token    [32]byte
 	epoch    uint64
 	grace    time.Duration
 	notified chan struct{}
+	base     time.Duration
 }
 
-// One worker owns the candidate and retry state. Closing ready publishes the
-// first Connect result to all concurrent callers. done covers later recovery.
-type login struct {
-	life        context.Context
-	cancel      context.CancelFunc
-	ready, done chan struct{}
-	result      session.Session
-	err         error
-	id          *identity
-	preferred   int
-	base        time.Duration
-}
-
-// Connect waits for the initial handshake and returns the session shared by
-// subsequent reconnects. Concurrent calls join the same login. If
-// every endpoint rejects the encryption settings, the error matches
-// session.EncryptionMismatch. Rejected credentials match session.AuthDenied.
+// Connect waits for the initial handshake. Concurrent callers share the same
+// login and session. The first caller's context bounds login. Other callers
+// can cancel their own wait without interrupting it. After a session ends,
+// Connect starts a new login at the same endpoint.
 func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -45,13 +41,21 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 			c.mu.Unlock()
 			return nil, net.ErrClosed
 		}
-		if c.registry == nil {
+		if c.driver == nil {
 			c.mu.Unlock()
 			return nil, errors.New("client: call New before Connect")
 		}
 		l := c.current
-		if l != nil && c.engine != nil && c.engine.State() == session.StateClosed {
+		if l == nil {
+			initial, cancel := context.WithCancel(ctx)
+			l = &login{cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), base: c.policy.Initial}
+			c.current = l
 			c.mu.Unlock()
+			return c.start(initial, l)
+		}
+		closed := l.result != nil && l.engine.State() == session.StateClosed
+		c.mu.Unlock()
+		if closed {
 			select {
 			case <-l.done:
 				continue
@@ -59,18 +63,6 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 				return nil, ctx.Err()
 			}
 		}
-		if l == nil {
-			life, cancel := context.WithCancel(context.Background())
-			l = &login{life: life, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), preferred: c.preferred, base: c.policy.Initial}
-			c.current = l
-			go c.run(ctx, l)
-			c.mu.Unlock()
-			// The caller that started the worker owns the initial deadline. Waiting
-			// for its published result makes cancellation and handoff unambiguous.
-			<-l.ready
-			return l.result, l.err
-		}
-		c.mu.Unlock()
 		select {
 		case <-l.ready:
 			return l.result, l.err
@@ -80,121 +72,124 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 	}
 }
 
-func (c *Client) run(initial context.Context, l *login) {
-	ctx, cancel := context.WithCancel(initial)
-	stop := context.AfterFunc(l.life, cancel)
-	err := c.connectRound(ctx, l, false, false)
-	stop()
-	cancel()
-	c.mu.Lock()
-	if c.closed {
-		err = net.ErrClosed
-	} else if initial.Err() != nil {
-		err = initial.Err()
-	}
+func (c *Client) start(ctx context.Context, l *login) (session.Session, error) {
+	err := c.dialWithRetry(ctx, l, false)
 	if err == nil {
-		l.result = l.id.engine.Session()
-		go l.id.engine.RunHandler(c.handler, c.handler.OnOpen)
+		select {
+		case <-l.notified:
+		case <-ctx.Done():
+		}
+	}
+	c.mu.Lock()
+	switch {
+	case c.closed:
+		err = net.ErrClosed
+	case ctx.Err() != nil:
+		err = ctx.Err()
+	case err == nil:
+		if status := l.engine.Status(); status.State == session.StateClosed {
+			err = status.Reason
+		}
+	}
+	l.cancel()
+	l.cancel = nil
+	if err == nil {
+		l.result = l.engine.Session()
 		close(l.ready)
+		go l.engine.RunHandler(c.handler, c.handler.OnOpen)
+		go c.maintain(l)
 	}
 	c.mu.Unlock()
-	if err == nil {
-		for {
-			status := l.id.engine.Status()
-			if status.State == session.StateClosed {
-				err = status.Reason
-				break
-			}
-			if status.State == session.StateActive {
-				select {
-				case <-status.Changed:
-					continue
-				case <-l.life.Done():
-					err = net.ErrClosed
-				}
-				break
-			}
+	if err != nil {
+		c.finish(l, err)
+	}
+	return l.result, err
+}
+
+func (c *Client) maintain(l *login) {
+	for {
+		status := l.engine.Status()
+		switch status.State {
+		case session.StateClosed:
+			c.finish(l, status.Reason)
+			return
+		case session.StateActive:
+			<-status.Changed
+		default:
 			short := status.Offline.Sub(status.ActiveSince) < c.policy.StableAfter
 			if !short {
 				l.base = c.policy.Initial
 			}
-			err = c.connectRound(l.life, l, true, short)
-			if err != nil {
-				break
+			if err := c.dialWithRetry(l.engine.Lifetime(), l, short); err != nil {
+				c.finish(l, err)
+				return
 			}
 		}
 	}
-	reason := session.Normal
-	var r session.Reason
-	if errors.As(err, &r) {
-		reason = r
-	}
-	if l.id != nil {
-		l.id.engine.End(context.Background(), reason)
-		reason = l.id.engine.Status().Reason
+}
+
+func (c *Client) finish(l *login, err error) {
+	if l.engine != nil {
+		var reason session.Reason
+		if !errors.As(err, &reason) {
+			reason = session.Normal
+		}
+		l.engine.End(context.Background(), reason)
+		if l.result == nil {
+			l.engine.DiscardHandler()
+		}
+		l.token = [32]byte{}
 	}
 	c.mu.Lock()
-	if reason == session.Shutdown {
-		c.preferred = (l.preferred + 1) % len(c.endpoints)
+	defer c.mu.Unlock()
+	if l.engine != nil {
+		s := l.engine.Stats()
+		c.totals.Retransmits += s.Retransmits
+		c.totals.Duplicates += s.Duplicates
 	}
-	c.forgetLocked(l)
 	c.current = nil
-	l.cancel()
 	if l.result == nil {
 		l.err = err
 		close(l.ready)
 	}
 	close(l.done)
-	c.mu.Unlock()
 }
 
-func (c *Client) forgetLocked(l *login) {
-	if l.id != nil {
-		if l.result == nil {
-			l.id.engine.DiscardHandler()
-		}
-		s := l.id.engine.Stats()
-		c.totals.Retransmits += s.Retransmits
-		c.totals.Duplicates += s.Duplicates
-		l.id.token = [32]byte{}
-		l.id = nil
-		c.engine = nil
-	}
-}
-
+// Close permanently closes the client. It cancels a pending login or drains
+// the published session before waiting for its recovery loop to exit.
 func (c *Client) Close(ctx context.Context) error {
 	c.mu.Lock()
 	c.closed = true
-	l, e := c.current, c.engine
-	published := l != nil && l.result != nil
-	if l != nil && !published {
+	l := c.current
+	if l != nil && l.cancel != nil {
 		l.cancel()
 	}
 	c.mu.Unlock()
-	if published {
-		drainErr := e.Session().Close(ctx)
-		joinErr := e.WaitForClose(ctx, l.done)
+	if l == nil {
+		return nil
+	}
+	if l.result != nil {
+		drainErr := l.result.Close(ctx)
+		joinErr := l.engine.WaitForClose(ctx, l.done)
 		if drainErr != nil {
 			return drainErr
 		}
 		return joinErr
 	}
-	if l != nil {
-		select {
-		case <-l.done:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	select {
+	case <-l.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return nil
 }
 
 func (c *Client) Stats() Stats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.totals
-	if c.engine != nil {
-		live := c.engine.Stats()
+	if l := c.current; l != nil && l.engine != nil {
+		live := l.engine.Stats()
 		s.Retransmits += live.Retransmits
 		s.Duplicates += live.Duplicates
 		s.SendBufBytes = live.SendBufBytes
