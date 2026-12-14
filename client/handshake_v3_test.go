@@ -244,6 +244,7 @@ func TestRekeyAndReplayAfterInvalidTag(t *testing.T) {
 	exchange(t, ctx, s, peer, 1)
 	waitEvent(t, ctx, events, "OnDisconnect")
 	waitEvent(t, ctx, events, "OnReconnect")
+	waitEvent(t, ctx, events, "OnResumeComplete")
 	if len(first) != 1 || len(second) != 1 || bytes.Equal(<-first, <-second) {
 		t.Fatal("expected two distinct encrypted copies")
 	}

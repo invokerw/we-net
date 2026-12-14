@@ -41,16 +41,23 @@ func (e *Engine) Observe(firstActive, closed, dirty, checkOffline func()) {
 	l.handlerReady = make(chan struct{})
 	l.notificationsDone = make(chan struct{})
 	s := e.Session()
+	var notifyComplete bool
 	l.notify = func(ev linkEvent) {
 		switch ev.state {
-		case session.StateActive:
+		case session.StateActive, session.StateRecovering:
 			if firstActive != nil {
+				// A lost initial READY_OK may make RESUME the first binding.
 				firstActive()
 				firstActive = nil
-			} else {
+			} else if ev.state == session.StateRecovering {
+				notifyComplete = true
 				l.handler.OnReconnect(s)
+			} else if notifyComplete {
+				notifyComplete = false
+				l.handler.OnResumeComplete(s)
 			}
 		case session.StateDetached:
+			notifyComplete = false
 			// OnOpen may still be setting up the player's session context.
 			<-l.handlerReady
 			l.handler.OnDisconnect(s, ev.cause)
@@ -71,8 +78,10 @@ func (e *Engine) transition(to session.State, cause error) {
 	l := &e.lifecycle
 	e.state = to
 	switch to {
-	case session.StateActive:
-		l.activeSince, l.offline = time.Now(), time.Time{}
+	case session.StateActive, session.StateRecovering:
+		if from != session.StateRecovering {
+			l.activeSince, l.offline = time.Now(), time.Time{}
+		}
 	case session.StateDetached, session.StateResuming:
 		if l.offline.IsZero() {
 			l.offline = time.Now()
@@ -92,7 +101,7 @@ func (e *Engine) transition(to session.State, cause error) {
 	}
 	// Only loss of an active link starts an outage. A failed OPEN or RESUME
 	// candidate also becomes Detached, possibly many times before a commit.
-	if to == session.StateResuming || (to == session.StateDetached && from != session.StateActive) {
+	if to == session.StateResuming || (to == session.StateDetached && from != session.StateActive && from != session.StateRecovering) {
 		return
 	}
 	if l.notify != nil {
@@ -152,7 +161,8 @@ func (e *Engine) Status() Status {
 }
 
 // Reserve checks both cursors against one snapshot before fencing an old link.
-// The pending queue pins the promised suffix until commit or abandonment.
+// The peer may commit even if READY_OK is lost. Keep the promised suffix and
+// its boundary across candidate failures as well as interrupted replay.
 func (e *Engine) Reserve(peer wire.Control) (Cursors, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -165,20 +175,24 @@ func (e *Engine) Reserve(peer wire.Control) (Cursors, error) {
 	if e.state == session.StateResuming {
 		return Cursors{}, session.Busy
 	}
-	if peer.Ack < e.txAck || peer.Ack < e.historyFloor(e.txLast) || peer.Ack > e.txTried || peer.TxAck > e.rx || e.rx > peer.TxTried {
+	if peer.Ack < e.txAck || peer.Ack < e.resumeFloor() || peer.Ack > e.txTried || peer.TxAck > e.rx || e.rx > peer.TxTried {
 		return Cursors{}, session.CursorMismatch
 	}
 	if b := e.active; b != nil {
 		e.unbind(b, net.ErrClosed)
 		go b.stop()
 	}
-	e.reservedRx, e.reservedLast = peer.Ack, e.txLast
+	e.reservedRx = peer.Ack
+	if !e.replayPending {
+		e.reservedLast = e.txLast
+		e.replayPending = true
+	}
 	e.transition(session.StateResuming, nil)
 	return Cursors{e.txLast, e.txTried, e.txAck, e.rx}, nil
 }
 
 func (e *Engine) detach(cause error) {
-	e.sendBudget.release(e.discardThrough(e.historyFloor(e.txLast)))
+	e.sendBudget.release(e.discardThrough(e.resumeFloor()))
 	e.transition(session.StateDetached, cause)
 	e.sendChanged.wake()
 }

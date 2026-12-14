@@ -10,18 +10,19 @@ import (
 type Kind byte
 
 const (
-	Open     Kind = 0x01
-	OpenOK   Kind = 0x02
-	Resume   Kind = 0x03
-	ResumeOK Kind = 0x04
-	Ready    Kind = 0x05
-	ReadyOK  Kind = 0x06
-	Reject   Kind = 0x07
-	Close    Kind = 0x0f
-	Data     Kind = kindData
-	ACK      Kind = 0x11
-	Ping     Kind = 0x12
-	Pong     Kind = 0x13
+	Open       Kind = 0x01
+	OpenOK     Kind = 0x02
+	Resume     Kind = 0x03
+	ResumeOK   Kind = 0x04
+	Ready      Kind = 0x05
+	ReadyOK    Kind = 0x06
+	Reject     Kind = 0x07
+	Close      Kind = 0x0f
+	Data       Kind = kindData
+	ACK        Kind = 0x11
+	Ping       Kind = 0x12
+	Pong       Kind = 0x13
+	ResumeDone Kind = 0x14
 )
 const (
 	Gap            byte = 2
@@ -67,6 +68,7 @@ type Control struct {
 	Flags          byte
 	Ack            uint64
 	Epoch          uint64
+	ReplayEnd      uint64 // frozen outbound tail in resumed READY / READY_OK
 	SID            session.ID
 	Token          [32]byte
 	Mask           CompressionMask
@@ -91,9 +93,11 @@ func (f Control) valid() bool {
 	case Resume:
 		return len(f.Credential) <= MaxCredential && f.TxAck <= f.TxTried
 	case ResumeOK:
-		return f.Epoch != 0 && f.TxAck <= f.TxTried
+		return f.Epoch > 1 && f.TxAck <= f.TxTried
 	case Ready, ReadyOK:
-		return f.Epoch != 0
+		return f.Epoch > 1 || (f.Epoch == 1 && f.ReplayEnd == 0)
+	case ResumeDone:
+		return f.Epoch > 1
 	case Reject:
 		return f.Ack == 0 && f.Reason.Valid()
 	case Close:
@@ -142,6 +146,11 @@ func (f Control) AppendFrame(dst []byte) ([]byte, error) {
 		dst = be.AppendUint64(dst, f.TxAck)
 		dst = be.AppendUint64(dst, f.TxTried)
 	case Ready, ReadyOK:
+		dst = be.AppendUint64(dst, f.Epoch)
+		if f.Epoch > 1 {
+			dst = be.AppendUint64(dst, f.ReplayEnd)
+		}
+	case ResumeDone:
 		dst = be.AppendUint64(dst, f.Epoch)
 	case Reject, Close:
 		dst = be.AppendUint16(dst, uint16(f.Reason))
@@ -216,11 +225,19 @@ func DecodeControl(frame []byte) (Control, error) {
 		f.Epoch = be.Uint64(b)
 		f.TxAck = be.Uint64(b[8:16])
 		f.TxTried = be.Uint64(b[16:24])
-	case Ready, ReadyOK:
-		if len(b) != 8 {
+	case Ready, ReadyOK, ResumeDone:
+		if len(b) < 8 {
 			return Control{}, ErrInvalidFrame
 		}
 		f.Epoch = be.Uint64(b)
+		if f.Kind != ResumeDone && f.Epoch > 1 {
+			if len(b) != 16 {
+				return Control{}, ErrInvalidFrame
+			}
+			f.ReplayEnd = be.Uint64(b[8:])
+		} else if len(b) != 8 {
+			return Control{}, ErrInvalidFrame
+		}
 	case Reject, Close:
 		if len(b) != 2 {
 			return Control{}, ErrInvalidFrame

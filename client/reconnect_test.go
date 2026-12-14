@@ -183,6 +183,11 @@ func TestRetryTiming(t *testing.T) {
 					if err != nil || f.Control.Kind == wire.Close {
 						return
 					}
+					if f.Control.Kind == wire.ResumeDone {
+						if b.WriteControl(ctx, wire.Control{Kind: wire.ResumeDone, Epoch: r.Epoch}) != nil {
+							return
+						}
+					}
 					if f.Control.Kind == wire.Ping {
 						if b.WriteControl(ctx, wire.Control{Kind: wire.Pong, PingID: f.Control.PingID}) != nil {
 							return
@@ -237,6 +242,7 @@ func TestRetryTiming(t *testing.T) {
 			last = <-trace
 			checkDelay(last.at.Sub(at), base)
 			waitEvent(t, ctx, events, "OnReconnect")
+			waitEvent(t, ctx, events, "OnResumeComplete")
 			synctest.Wait()
 		}
 		if err := s.Close(ctx); err != nil {

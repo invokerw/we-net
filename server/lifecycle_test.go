@@ -181,18 +181,19 @@ func (s *testServer) begin(t testing.TB) (*protocol.Binding, wire.Control) {
 	ok := s.read(t, b, wire.OpenOK)
 	return b, ok
 }
-func (s *testServer) commit(t testing.TB, b *protocol.Binding, ok wire.Control, ack uint64) {
+func (s *testServer) commit(t testing.TB, b *protocol.Binding, ok wire.Control, ack, replayEnd uint64) wire.Control {
 	t.Helper()
-	s.send(t, b, wire.Control{Kind: wire.Ready, Ack: ack, Epoch: ok.Epoch})
+	s.send(t, b, wire.Control{Kind: wire.Ready, Ack: ack, Epoch: ok.Epoch, ReplayEnd: replayEnd})
 	f := s.read(t, b, wire.ReadyOK)
 	if f.Epoch != ok.Epoch || f.Ack != ok.Ack {
 		t.Fatal("READY_OK mismatch")
 	}
+	return f
 }
 func (s *testServer) openPeer(t testing.TB) (*protocol.Binding, wire.Control, businessSession) {
 	t.Helper()
 	b, ok := s.begin(t)
-	s.commit(t, b, ok, 0)
+	s.commit(t, b, ok, 0, 0)
 	select {
 	case app := <-s.h.sessions:
 		if app.ID() != ok.SID {
@@ -280,8 +281,11 @@ func TestAuthenticatedTakeover(t *testing.T) {
 	if two.Epoch <= one.Epoch || two.TxTried != 0 {
 		t.Fatal("epoch/cursor after abort")
 	}
-	s.commit(t, repl, two, 0)
+	if ready := s.commit(t, repl, two, 0, 0); ready.ReplayEnd != 0 {
+		t.Fatal("send during the failed candidate moved the replay boundary", ready)
+	}
 	s.send(t, repl, wire.Control{Kind: wire.ACK})
+	s.send(t, repl, wire.Control{Kind: wire.ResumeDone, Epoch: two.Epoch})
 	codec, _ := wire.NewDataCodec(8192, s.limits.MaxPlain, wire.None)
 	for {
 		f, err := repl.ReadActive(s.ctx, codec)
@@ -327,8 +331,8 @@ func TestOfflineEvictionCompetesWithReady(t *testing.T) {
 	s.reject(t, resumeRequest(oa), session.SessionGone)
 	repl := s.dial(t)
 	s.send(t, repl, resumeRequest(ob))
-	s.commit(t, repl, s.read(t, repl, wire.ResumeOK), 0)
-	if v := s.Stats(); v.DetachedEvictions != 1 || v.DetachedBytes != 0 || second.Stats().State != session.StateActive {
+	s.commit(t, repl, s.read(t, repl, wire.ResumeOK), 0, 0)
+	if v := s.Stats(); v.DetachedEvictions != 1 || v.DetachedBytes != 0 || second.Stats().State != session.StateRecovering || v.ActiveSessions != 1 {
 		t.Fatal(v)
 	}
 }
@@ -551,7 +555,10 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 			if reply.Ack != peerRx || reply.TxTried != 2 {
 				t.Fatal("incorrect frozen watermarks")
 			}
-			s.commit(t, next, reply, peerRx)
+			ready := s.commit(t, next, reply, peerRx, 1)
+			if ready.ReplayEnd != 3 {
+				t.Fatalf("server replay end = %d", ready.ReplayEnd)
+			}
 			flow, err := next.ReadActive(s.ctx, codec)
 			if err != nil || flow.Control.Kind != wire.ACK || (flow.Control.Flags == wire.Paused) != tc.delivered {
 				t.Fatal("missing current flow", flow.Control.Flags, err)
@@ -567,13 +574,18 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 				t.Fatal(first, err)
 			}
 			// Wait for the receiver to reopen its single slot before the next DATA.
-			resumedFlow := false
-			for peerRx < 3 || !resumedFlow {
+			resumedFlow, done := false, false
+			for peerRx < 3 || !resumedFlow || !done {
 				frame, err := next.ReadActive(s.ctx, codec)
 				if err != nil {
 					t.Fatal(err)
 				}
 				switch frame.Control.Kind {
+				case wire.ResumeDone:
+					if peerRx != 3 || frame.Control.Ack != 1 || frame.Control.Epoch != reply.Epoch {
+						t.Fatal("invalid RESUME_DONE")
+					}
+					done = true
 				case wire.ACK:
 					if frame.Control.Ack == 1 && frame.Control.Flags == 0 {
 						resumedFlow = true
@@ -585,6 +597,7 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 					}
 				}
 			}
+			s.send(t, next, wire.Control{Kind: wire.ResumeDone, Ack: peerRx, Epoch: reply.Epoch})
 			if err := next.WriteData(s.ctx, body, 2, peerRx); err != nil {
 				t.Fatal(err)
 			}

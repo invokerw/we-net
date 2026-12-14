@@ -86,25 +86,24 @@ func (c *Client) attempt(ctx context.Context, l *login) (err error) {
 	if err != nil {
 		return err
 	}
-	local := l.engine.Cursors()
-	if err = b.WriteControl(handshake, wire.Control{Kind: wire.Ready, Epoch: peer.Epoch, Ack: local.Rx}); err != nil {
+	if err = b.WriteControl(handshake, l.engine.Ready(wire.Ready, peer.Epoch)); err != nil {
 		return err
 	}
 	ok, err := response(handshake, b, wire.ReadyOK)
 	if err != nil {
 		return err
 	}
-	if ok.Epoch != peer.Epoch || ok.Ack != peer.Ack {
+	if ok.Epoch != peer.Epoch || ok.Ack != peer.Ack || ok.ReplayEnd < peer.TxTried {
 		return session.ProtocolError
 	}
 	if err = handshake.Err(); err != nil {
 		return err
 	}
-	// Activate wakes application I/O and schedules the link notification. Publish
+	// Commit wakes application I/O and schedules the link notification. Publish
 	// the outcome under the same lock that Stats uses to snapshot the binding.
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	err = l.engine.Activate(b, peer.Ack)
+	err = l.engine.Commit(b, ok, wire.Control{}, time.Time{})
 	if resuming && err == nil {
 		c.totals.ResumeSuccesses++
 	}

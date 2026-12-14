@@ -118,6 +118,19 @@ func startTap(t *testing.T, e *Engine, p *tapLink, peerRx, rx uint64, flags byte
 	}
 	p.want(t, wire.ACK, 0, rx, flags)
 }
+
+func resumeTap(t *testing.T, e *Engine, p *tapLink, epoch, peerRx, peerEnd uint64) {
+	t.Helper()
+	cur, err := e.Reserve(wire.Control{Ack: peerRx, TxTried: peerEnd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := wire.Control{Kind: wire.ReadyOK, Epoch: epoch, Ack: peerRx, ReplayEnd: peerEnd}
+	if err := e.Commit(p, ready, wire.Control{}, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	p.want(t, wire.ACK, 0, cur.Rx, 0)
+}
 func messages(n, size int) [][]byte {
 	out := make([][]byte, n)
 	for i := range out {
@@ -163,7 +176,7 @@ func TestRecoveryEventsWaitForOnOpen(t *testing.T) {
 			}
 			e.Abandon(io.ErrUnexpectedEOF)
 		}
-		startTap(t, e, newTap(), 0, 0, 0)
+		resumeTap(t, e, newTap(), 2, 0, 0)
 		e.Stop(session.Shutdown)
 		synctest.Wait()
 		if len(h.events) != 0 {
@@ -974,13 +987,11 @@ func TestApplicationCloseDrainsAcrossResume(t *testing.T) {
 		p.ack(1, 0)
 		p.quiet(t)
 		e.Detach()
-		if _, err := e.Reserve(wire.Control{Ack: 1}); err != nil {
-			t.Fatal(err)
-		}
 		p = newTap()
-		startTap(t, e, p, 1, 0, 0)
+		resumeTap(t, e, p, 2, 1, 0)
 		p.ack(1, 0)
 		p.want(t, wire.Data, 2, 0, 0)
+		p.want(t, wire.ResumeDone, 0, 0, 0)
 		p.quiet(t)
 		p.ack(2, 0)
 		if f := p.want(t, wire.Close, 0, 0, 0); f.Reason != session.Normal {

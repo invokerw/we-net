@@ -19,8 +19,13 @@ type EventHandler interface {
 	// OnDisconnect reports the loss of an established link once per outage.
 	// The session and its application context remain available for recovery.
 	OnDisconnect(s Session, cause error)
-	// OnReconnect runs when a new link successfully resumes that same session.
+	// OnReconnect reports a new link for the same session. Replay may still be
+	// in progress. New sends queue behind the frozen replay range.
 	OnReconnect(s Session)
+	// OnResumeComplete follows OnReconnect once both peers have successfully
+	// handled all messages through their replay boundaries. An interrupted
+	// recovery has no completion event. Initial login only calls OnOpen.
+	OnResumeComplete(s Session)
 	// OnClose runs once when an opened session ends, including failed recovery.
 	// A normal close has a nil cause.
 	OnClose(s Session, cause error)
@@ -33,10 +38,11 @@ func (BuiltinHandler) OnMessage(context.Context, Session, []byte) error { return
 func (BuiltinHandler) OnClose(Session, error)                           {}
 func (BuiltinHandler) OnDisconnect(Session, error)                      {}
 func (BuiltinHandler) OnReconnect(Session)                              {}
+func (BuiltinHandler) OnResumeComplete(Session)                         {}
 
 var (
 	ErrTooLarge   = errors.New("session: message or batch exceeds capacity")
-	ErrWouldBlock = errors.New("session: no send capacity available")
+	ErrWouldBlock = errors.New("session: operation would block")
 )
 
 // Session survives changes of the underlying link. Sends may be concurrent.
@@ -50,16 +56,23 @@ type Session interface {
 	// use. The application synchronizes access to the contents of the value.
 	SetContext(value any)
 	// Send copies one payload into the local queue, waiting for capacity or ctx.
+	// During replay and while detached with a protected queue, a full queue
+	// returns ErrWouldBlock so a handler can return and allow replay to finish.
 	Send(ctx context.Context, payload []byte) error
 	// TrySend returns ErrWouldBlock immediately when sending would wait for capacity.
 	TrySend(payload []byte) error
 	// Close stops new sends and waits for the peer to admit queued messages.
 	// If ctx expires during the drain, Close ends the session and returns ctx.Err().
+	// If replay may need a handler to return, a drain using its callback
+	// context, a child or a context without a deadline returns ErrWouldBlock
+	// and continues in the background under ctx.
+	// Handle ErrWouldBlock inside OnMessage and return nil to let replay finish.
 	Close(ctx context.Context) error
 }
 
 // BatchSender is an optional Session capability. SendBatch copies the whole
 // batch into the queue in order, or returns an error without enqueuing any of it.
+// The same recovery capacity rule as Send applies.
 type BatchSender interface {
 	SendBatch(ctx context.Context, payloads [][]byte) error
 }

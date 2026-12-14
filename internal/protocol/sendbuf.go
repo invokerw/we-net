@@ -50,10 +50,22 @@ func (e *Engine) releaseEntry(item *sendEntry) {
 	e.storageChanged()
 }
 
-// The replayable interval is (historyFloor(last), last]. During active I/O
-// the same ring can additionally own older entries for delivery and flow control.
+// The ordinary rolling history covers (historyFloor(last), last].
 func (e *Engine) historyFloor(last uint64) uint64 {
 	return last - min(last, uint64(e.limits.ReplayMessages))
+}
+
+// Sends held behind replay can exceed the history depth. Keep the bounded
+// send queue intact across retries until the peer admits the released tail.
+func (e *Engine) pinSendQueue() bool {
+	return e.replayPending || e.txAck < e.deferredLast
+}
+
+func (e *Engine) resumeFloor() uint64 {
+	if e.pinSendQueue() {
+		return e.txFloor
+	}
+	return e.historyFloor(e.txLast)
 }
 
 func (e *Engine) discardThrough(end uint64) int {
@@ -137,13 +149,15 @@ func (e *Engine) enqueue(ctx context.Context, msgs [][]byte, wait bool) (uint64,
 		}
 		var ok bool
 		var global <-chan struct{}
-		if e.state == session.StateDetached || e.txLast-max(e.txFloor, e.txAck) <= uint64(e.limits.SendMessages-len(msgs)) {
-			ok, global = e.appendBatch(msgs, total)
+		rolling := e.state == session.StateDetached && !e.pinSendQueue()
+		if rolling || e.txLast-max(e.txFloor, e.txAck) <= uint64(e.limits.SendMessages-len(msgs)) {
+			ok, global = e.appendBatch(msgs, total, rolling)
 		}
 		if ok {
 			break
 		}
-		if !wait {
+		// The writer cannot drain new sends until the replay handler returns.
+		if !wait || e.state == session.StateRecovering || (e.state == session.StateDetached && !rolling) {
 			return 0, session.ErrWouldBlock
 		}
 		local := e.sendChanged.watch()
@@ -165,11 +179,11 @@ func (e *Engine) enqueue(ctx context.Context, msgs [][]byte, wait bool) (uint64,
 	return e.txLast - uint64(len(msgs)) + 1, nil
 }
 
-// appendBatch holds the engine lock. On a detached session a large batch can
-// itself wrap the history. Only its surviving suffix needs physical storage.
-func (e *Engine) appendBatch(msgs [][]byte, total int) (bool, <-chan struct{}) {
+// appendBatch holds the engine lock. When rolling, a large batch can itself
+// wrap the history. Only its surviving suffix needs physical storage.
+func (e *Engine) appendBatch(msgs [][]byte, total int, rolling bool) (bool, <-chan struct{}) {
 	floor := e.historyFloor(e.txLast + uint64(len(msgs)))
-	if e.state != session.StateDetached {
+	if !rolling {
 		floor = min(floor, e.txAck)
 	}
 	oldEnd := min(floor, e.txLast)

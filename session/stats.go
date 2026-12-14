@@ -10,6 +10,8 @@ const (
 	StateDetached
 	StateResuming
 	StateClosed
+	// StateRecovering has a live link. Only replay DATA and controls can be sent.
+	StateRecovering
 )
 
 // Stats is a snapshot of one logical session. Acked counts messages admitted

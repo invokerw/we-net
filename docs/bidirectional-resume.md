@@ -1,5 +1,19 @@
 # 双向会话恢复验收
 
+## 当前版本的补发完成测试
+
+```sh
+go test -race -count=3 -shuffle=on -run 'Test(ResumeComplete|ResumeDone|Replay|InvalidReplay|TransportRecoveryMatrix|AuthenticatedTakeover|ResumeAcrossDataAndAckCuts)' ./client ./internal/protocol ./server
+```
+
+- [双端回环测试](../client/bidirectional_resume_test.go)在历史深度为 3 时，让双方各排队 4 条新消息。两端都收到累计 ACK 后，暂缓一端的 `OnMessage` 返回，确认新消息仍在队列中。分别在双方尚未完成和仅一端完成时断线，核对恢复后的消息序号、内容和重复计数。
+- [协议测试](../internal/protocol/recovery_test.go)覆盖候选握手中断、单条在途窗口、部分 ACK 后再次断线、满队列、回调错误、异常控制帧和完成帧写入期间的并发读写。
+- [客户端关闭测试](../client/recovery_test.go)在补发回调中先入队回复，再调用 `Client.Close`。检查回调能立即返回、对端收到回复、最后一条消息得到确认后会话正常关闭。
+
+下文保留早期版本的验收记录。
+
+## 历史验收环境
+
 2026-12-09，在本机 macOS 27.0（26A425）、Apple M6、12 个逻辑 CPU、Go 1.27.4 darwin/arm64 上运行。工作分支为 `invokerw/bidirectional-resume`，基线为本地 `main` 的 `7b3e0dc`，实现和测试提交为 `d3a23f137e01`。
 
 ## 在本机验收

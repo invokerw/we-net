@@ -60,13 +60,36 @@ func (s applicationSession) Stats() session.Stats {
 
 func (s applicationSession) Close(ctx context.Context) error {
 	e := s.engine
+	fromHandler := ctx.Value(handlerSessionKey{}) == e
+	_, bounded := ctx.Deadline()
 	e.mu.Lock()
-	if e.drainReason == 0 {
+	first := e.drainReason == 0
+	if first {
 		e.drainReason = session.Normal
 		e.sendChanged.wake()
 	}
 	last := e.txLast
+	// An OnMessage drain can depend on its own return, either directly for
+	// deferred DATA or through the other peer's receive window. Callers can
+	// replace the callback context, so never wait indefinitely in this case.
+	// Before READY we do not yet know the peer's replay boundary.
+	needsHandler := e.state != session.StateRecovering || e.handled < e.active.peerReplayEnd
+	blocked := e.state != session.StateClosed && e.replayPending && last > e.txAck &&
+		needsHandler && (fromHandler || !bounded)
 	e.mu.Unlock()
+	if blocked && ctx.Err() == nil {
+		// Let the callback return without throwing away its enqueued reply.
+		// One drain owns the close, even if multiple callbacks request it.
+		if first {
+			go s.drain(ctx, last)
+		}
+		return session.ErrWouldBlock
+	}
+	return s.drain(ctx, last)
+}
+
+func (s applicationSession) drain(ctx context.Context, last uint64) error {
+	e := s.engine
 	var err error
 	if last > 0 {
 		err = e.WaitAck(ctx, last)

@@ -17,7 +17,9 @@ func controls() []Control {
 		{Kind: Open, Mask: AllowNone | AllowLZ4, MaxPlain: 61440, Credential: []byte("player")},
 		{Kind: OpenOK, Epoch: 1, SID: id, Token: token, Compression: LZ4, MaxPlain: 8192, GraceMS: 120000},
 		{Kind: Resume, Ack: 8, TxAck: 7, TxTried: 9, SID: id, Token: token, Credential: []byte("again")}, {Kind: ResumeOK, Ack: 7, Epoch: 2, TxAck: 6, TxTried: 8},
-		{Kind: Ready, Ack: 8, Epoch: 2}, {Kind: ReadyOK, Ack: 7, Epoch: 2}, {Kind: Reject, Reason: session.Busy}, {Kind: Close, Ack: 9, Reason: session.Normal},
+		{Kind: Ready, Epoch: 1}, {Kind: ReadyOK, Epoch: 1},
+		{Kind: Ready, Ack: 8, Epoch: 2, ReplayEnd: 10}, {Kind: ReadyOK, Ack: 7, Epoch: 2, ReplayEnd: 9},
+		{Kind: ResumeDone, Ack: 10, Epoch: 2}, {Kind: Reject, Reason: session.Busy}, {Kind: Close, Ack: 9, Reason: session.Normal},
 		{Kind: ACK, Ack: 9}, {Kind: ACK, Ack: 8, Flags: Gap}, {Kind: ACK, Ack: 8, Flags: Paused}, {Kind: Ping, Ack: 9, PingID: 55}, {Kind: Pong, Ack: 9, PingID: 55},
 	}
 }
@@ -87,6 +89,27 @@ func TestControlFieldValidation(t *testing.T) {
 	}
 	if _, err := SelectCompression(AllowLZ4, AllowLZ4); err == nil {
 		t.Fatal("accepted missing mandatory none")
+	}
+}
+
+func TestReplayControlLayout(t *testing.T) {
+	for _, kind := range []Kind{Ready, ReadyOK} {
+		b, err := (Control{Kind: kind, Epoch: 2, ReplayEnd: 42}).AppendFrame(nil)
+		if err != nil || len(b) != headerSize+16 || binary.BigEndian.Uint64(b[headerSize+8:]) != 42 {
+			t.Fatal(kind, err, b)
+		}
+		if _, err = DecodeControl(b[:headerSize+8]); err == nil {
+			t.Fatal("accepted resume without a replay boundary")
+		}
+		binary.BigEndian.PutUint64(b[headerSize:], 1)
+		if _, err = DecodeControl(b); err == nil {
+			t.Fatal("accepted initial READY with replay boundary")
+		}
+	}
+	for _, c := range []Control{{Kind: Ready, Epoch: 1, ReplayEnd: 1}, {Kind: ResumeDone}, {Kind: ResumeDone, Epoch: 1}, {Kind: ResumeOK, Epoch: 1}} {
+		if _, err := c.AppendFrame(nil); err == nil {
+			t.Fatal("invalid resume control accepted", c.Kind)
+		}
 	}
 }
 

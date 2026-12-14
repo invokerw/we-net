@@ -180,10 +180,10 @@ func (s *Server) Stats() Stats {
 	st.DetachedSessions = uint64(s.sessions.offline.count)
 	for _, shard := range s.sessions.shards {
 		for _, e := range shard {
-			if e.engine.State() == session.StateActive {
+			stats := e.engine.Stats()
+			if stats.State == session.StateActive || stats.State == session.StateRecovering {
 				st.ActiveSessions++
 			}
-			stats := e.engine.Stats()
 			st.Duplicates += stats.Duplicates
 			st.Retransmits += stats.Retransmits
 		}

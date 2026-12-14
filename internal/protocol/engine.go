@@ -43,13 +43,15 @@ type Engine struct {
 	txLast, txTried, txAck   uint64
 	txFloor                  uint64 // the ring owns (txFloor, txLast]
 	reservedRx, reservedLast uint64 // promises made before READY
+	replayPending            bool   // preserve the cutoff across interrupted replay
+	deferredLast             uint64 // tail released by the last completion, pinned until ACK
 	sendBytes, inflightBytes int
 	entries                  int // includes ring entries pinned by retiring writers
 	sendChanged              notification
 	ackChanged               notification
 
 	recv              []wire.Received
-	rx                uint64
+	rx, handled       uint64 // contiguous admission and successful OnMessage return
 	queued, recvBytes int
 	paused            bool
 	recvChanged       notification
@@ -125,12 +127,24 @@ func (e *Engine) statsLocked() session.Stats {
 // It takes ownership of link on success. Only the committed binding may publish
 // I/O results. Data queued before activation is subject to its first flow ACK.
 func (e *Engine) Activate(link ActiveLink, peerRx uint64) error {
-	return e.Commit(link, peerRx, wire.Control{}, time.Time{})
+	return e.Commit(link, wire.Control{Ack: peerRx}, wire.Control{}, time.Time{})
+}
+
+// Ready reports the outbound tail frozen by Reserve. Sends made while the
+// handshake is in flight must not move either end of the replay interval.
+func (e *Engine) Ready(kind wire.Kind, epoch uint64) wire.Control {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	f := wire.Control{Kind: kind, Epoch: epoch, Ack: e.rx}
+	if e.state == session.StateResuming {
+		f.ReplayEnd = e.reservedLast
+	}
+	return f
 }
 
 // Commit publishes the accepted cursor. A server supplies READY_OK as the
 // writer's first frame so business sends cannot overtake the confirmation.
-func (e *Engine) Commit(link ActiveLink, peerRx uint64, first wire.Control, deadline time.Time) error {
+func (e *Engine) Commit(link ActiveLink, peer, first wire.Control, deadline time.Time) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.state == session.StateClosed {
@@ -142,18 +156,22 @@ func (e *Engine) Commit(link ActiveLink, peerRx uint64, first wire.Control, dead
 	if link == nil {
 		return errors.New("protocol: nil active link")
 	}
+	peerRx := peer.Ack
 	if peerRx < e.txAck || peerRx > e.txTried || peerRx < e.txFloor {
 		return session.CursorMismatch
 	}
 	var replayEnd uint64
 	switch e.state {
 	case session.StateResuming:
-		if peerRx != e.reservedRx {
+		if peerRx != e.reservedRx || peer.ReplayEnd < e.rx {
 			return session.CursorMismatch
+		}
+		if peer.Epoch <= 1 {
+			return session.ProtocolError
 		}
 		replayEnd = e.reservedLast
 	case session.StateDetached:
-		if peerRx < e.historyFloor(e.txLast) {
+		if e.replayPending || peerRx < e.resumeFloor() {
 			return session.CursorMismatch
 		}
 		replayEnd = e.txLast
@@ -162,7 +180,14 @@ func (e *Engine) Commit(link ActiveLink, peerRx uint64, first wire.Control, dead
 	b := newActiveBinding(link, e.rx, peerRx, replayEnd)
 	b.first, b.firstDeadline = first, deadline
 	e.active = b
-	e.transition(session.StateActive, nil)
+	if e.state == session.StateResuming {
+		b.epoch, b.peerReplayEnd = peer.Epoch, peer.ReplayEnd
+		e.transition(session.StateRecovering, nil)
+		// Wake pre-existing capacity waiters, including an in-flight handler.
+		e.sendChanged.wake()
+	} else {
+		e.transition(session.StateActive, nil)
+	}
 	e.resumeReceive(b)
 	e.running++
 	go e.run(b)

@@ -141,7 +141,7 @@ func (b *Binding) ReadActive(ctx context.Context, c *wire.DataCodec) (ActiveFram
 		return ActiveFrame{}, err
 	}
 	switch f.Kind {
-	case wire.ACK, wire.Ping, wire.Pong, wire.Close:
+	case wire.ACK, wire.Ping, wire.Pong, wire.Close, wire.ResumeDone:
 		return ActiveFrame{Control: f}, nil
 	default:
 		return ActiveFrame{}, wire.ErrInvalidFrame

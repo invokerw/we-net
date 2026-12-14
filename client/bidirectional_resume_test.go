@@ -58,6 +58,7 @@ type resumePair struct {
 	svc           *service
 	r             *frameRelay
 	local, remote *observedSession
+	events        chan string
 }
 
 func newResumePair(t *testing.T, ctx context.Context, filter func(context.Context, traceFrame, []byte) bool, options ...Option) *resumePair {
@@ -70,7 +71,7 @@ func newResumePair(t *testing.T, ctx context.Context, filter func(context.Contex
 	limits.ReplayMessages = 3
 	svc := startServiceWithOptions(t, key, nil, []server.Option{server.WithLimits(limits)}, tcp.New())
 	r := startRelay(t, svc.endpoints["tcp"], key, filter)
-	observed := new(observations)
+	observed := &observations{events: make(chan string, 32)}
 	opts := []Option{WithServerPublicKey(key.Public().(ed25519.PublicKey)), WithLimits(limits.Limits), WithReconnect(ReconnectPolicy{time.Millisecond, 5 * time.Millisecond, time.Second})}
 	c, err := New(r.endpoint, observed, append(opts, options...)...)
 	if err != nil {
@@ -98,7 +99,7 @@ func newResumePair(t *testing.T, ctx context.Context, filter func(context.Contex
 	recvRange(t, ctx, local, 0, serverPrefix, 2)
 	awaitAck(t, ctx, local, clientPrefix)
 	awaitAck(t, ctx, remote, serverPrefix)
-	return &resumePair{c, svc, r, local, remote}
+	return &resumePair{c, svc, r, local, remote, observed.events}
 }
 func (p *resumePair) assertReports(t *testing.T, link, clientRx, serverRx int) {
 	t.Helper()
@@ -207,8 +208,15 @@ func TestBidirectionalResume(t *testing.T) {
 			}
 			waitTrace(t, ctx, "resume commit", func() bool { return p.c.Stats().ResumeSuccesses == 1 && p.svc.s.Stats().ResumeSuccesses == 1 })
 			p.assertReports(t, 2, serverPrefix, clientPrefix)
-			recvRange(t, ctx, p.remote, clientPrefix, tc.up+tc.newEach, 1)
-			recvRange(t, ctx, p.local, serverPrefix, tc.down+tc.newEach, 2)
+			// Each receive unblocks the corresponding OnMessage. Both replay
+			// ranges must finish before either side can receive new messages.
+			recvRange(t, ctx, p.remote, clientPrefix, tc.up, 1)
+			recvRange(t, ctx, p.local, serverPrefix, tc.down, 2)
+			waitTrace(t, ctx, "bidirectional completion", func() bool {
+				return p.local.Stats().State == session.StateActive && p.remote.Stats().State == session.StateActive
+			})
+			recvRange(t, ctx, p.remote, clientPrefix+tc.up, tc.newEach, 1)
+			recvRange(t, ctx, p.local, serverPrefix+tc.down, tc.newEach, 2)
 			awaitAck(t, ctx, p.local, uint64(clientPrefix+tc.up+tc.newEach))
 			awaitAck(t, ctx, p.remote, uint64(serverPrefix+tc.down+tc.newEach))
 			p.assertData(t, 2, sequences(clientPrefix, tc.up+tc.newEach), sequences(serverPrefix, tc.down+tc.newEach))
@@ -223,6 +231,119 @@ func TestBidirectionalResume(t *testing.T) {
 		})
 	}
 }
+
+// The unbuffered observations hold both OnMessage callbacks after admission.
+// ACKs can reach both tails while the application is still processing replay.
+func TestResumeCompleteWaitsForBothHandlers(t *testing.T) {
+	for _, interrupt := range []bool{false, true} {
+		t.Run(fmt.Sprintf("interrupt_%t", interrupt), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			defer cancel()
+			p := newResumePair(t, ctx, func(_ context.Context, f traceFrame, _ []byte) bool {
+				return !missingOnFirst(f)
+			})
+			waitEvent(t, ctx, p.events, "OnOpen")
+			sendRange(t, ctx, p.local, clientPrefix, 1, 1)
+			sendRange(t, ctx, p.remote, serverPrefix, 1, 2)
+			p.waitMissing(t, ctx, 1, 1)
+			p.r.cut(1)
+			waitEvent(t, ctx, p.events, "OnDisconnect")
+			waitEvent(t, ctx, p.events, "OnReconnect")
+			awaitAck(t, ctx, p.local, clientPrefix+1)
+			awaitAck(t, ctx, p.remote, serverPrefix+1)
+			// More than the three-entry history can fit in the send queue.
+			// None of these messages has been eligible for transmission yet.
+			const deferred = 4
+			sendRange(t, ctx, p.local, clientPrefix+1, deferred, 1)
+			sendRange(t, ctx, p.remote, serverPrefix+1, deferred, 2)
+			// Let only the server finish processing. Its DONE cannot release
+			// the client writer until the client handler returns as well.
+			recvRange(t, ctx, p.remote, clientPrefix, 1, 1)
+			link := 2
+			checkHeld := func() {
+				t.Helper()
+				waitTrace(t, ctx, "server processing complete", func() bool {
+					return len(p.r.observed(link, false, wire.ResumeDone)) == 1
+				})
+				if len(p.r.observed(link, true, wire.ResumeDone)) != 0 || p.local.Stats().State != session.StateRecovering || p.remote.Stats().State != session.StateRecovering {
+					t.Fatal("released before client handler returned", p.local.Stats(), p.remote.Stats())
+				}
+			}
+			checkHeld()
+			p.assertData(t, 2, []uint64{43}, []uint64{105})
+			if interrupt {
+				p.r.cut(2)
+				waitEvent(t, ctx, p.events, "OnDisconnect")
+				waitEvent(t, ctx, p.events, "OnReconnect")
+				link++
+				checkHeld()
+				p.assertReports(t, 3, 105, 43)
+				p.assertData(t, 3, nil, nil)
+			}
+			recvRange(t, ctx, p.local, serverPrefix, 1, 2)
+			waitEvent(t, ctx, p.events, "OnResumeComplete")
+			recvRange(t, ctx, p.local, serverPrefix+1, deferred, 2)
+			recvRange(t, ctx, p.remote, clientPrefix+1, deferred, 1)
+			if len(p.r.observed(link, true, wire.ResumeDone)) != 1 || p.remote.Stats().Retransmits != 1 || p.local.Stats().Retransmits != 1 {
+				t.Fatal("new sends entered replay", p.remote.Stats(), p.local.Stats())
+			}
+			if err := p.local.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			waitEvent(t, ctx, p.events, "OnClose")
+			if err := p.remote.closeCause(ctx); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"OnOpen", "OnDisconnect", "OnReconnect"}
+			if interrupt {
+				want = append(want, "OnDisconnect", "OnReconnect")
+			}
+			want = append(want, "OnResumeComplete", "OnClose")
+			p.svc.h.mu.Lock()
+			defer p.svc.h.mu.Unlock()
+			if got := p.svc.h.events[p.remote.ID()]; !slices.Equal(got, want) {
+				t.Fatalf("server lifecycle %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// A successful local DONE write cannot guarantee that the remote read it.
+// Drop the link with only the client in Active, before its queued DATA arrives.
+func TestResumeDoneLostAfterLocalCompletion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	p := newResumePair(t, ctx, func(linkCtx context.Context, f traceFrame, _ []byte) bool {
+		if f.link == 2 && f.up && f.kind == wire.ResumeDone {
+			<-linkCtx.Done()
+			return false
+		}
+		return !missingOnFirst(f)
+	})
+	sendRange(t, ctx, p.remote, serverPrefix, 1, 2)
+	p.waitMissing(t, ctx, 0, 1)
+	p.r.cut(1)
+	awaitAck(t, ctx, p.remote, serverPrefix+1)
+	const deferred = 4
+	sendRange(t, ctx, p.local, clientPrefix, deferred, 1)
+	sendRange(t, ctx, p.remote, serverPrefix+1, deferred, 2)
+	recvRange(t, ctx, p.local, serverPrefix, 1, 2)
+	waitTrace(t, ctx, "only the client completed", func() bool {
+		return p.local.Stats().State == session.StateActive && p.remote.Stats().State == session.StateRecovering &&
+			len(p.r.observed(2, true, wire.ResumeDone)) == 1
+	})
+	p.r.cut(2)
+	recvRange(t, ctx, p.remote, clientPrefix, deferred, 1)
+	recvRange(t, ctx, p.local, serverPrefix+1, deferred, 2)
+	awaitAck(t, ctx, p.local, clientPrefix+deferred)
+	awaitAck(t, ctx, p.remote, serverPrefix+1+deferred)
+	p.assertReports(t, 3, serverPrefix+1, clientPrefix)
+	p.assertData(t, 3, sequences(clientPrefix, deferred), sequences(serverPrefix+1, deferred))
+	if p.remote.Stats().Duplicates+p.local.Stats().Duplicates != 0 {
+		t.Fatal("duplicate DATA after a lost completion")
+	}
+}
+
 func TestResumeInterruptedReplay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()

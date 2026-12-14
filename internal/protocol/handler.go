@@ -20,10 +20,14 @@ func IsNilHandler(h session.EventHandler) bool {
 	return false
 }
 
-// RunHandler owns the application receive queue from the first Active binding
+// Callback contexts and their children identify drains that could wait on
+// their own OnMessage return. The same context survives link replacement.
+type handlerSessionKey struct{}
+
+// RunHandler owns the application receive queue from the first binding
 // to the end of the logical session. Each endpoint supplies its OnOpen call.
 func (e *Engine) RunHandler(h session.EventHandler, onOpen func(context.Context, session.Session)) {
-	ctx := e.Lifetime()
+	ctx := context.WithValue(e.Lifetime(), handlerSessionKey{}, e)
 	s := e.Session()
 	onOpen(ctx, s)
 	e.enableRecoveryEvents(h)
@@ -38,8 +42,9 @@ func (e *Engine) RunHandler(h session.EventHandler, onOpen func(context.Context,
 			}
 			break
 		}
-		if err := h.OnMessage(ctx, s, msg.Payload); err != nil {
-			e.mu.Lock()
+		err = h.OnMessage(ctx, s, msg.Payload)
+		e.mu.Lock()
+		if err != nil {
 			if e.state != session.StateClosed {
 				e.terminate(session.Normal)
 				cause = err
@@ -51,6 +56,13 @@ func (e *Engine) RunHandler(h session.EventHandler, onOpen func(context.Context,
 			e.mu.Unlock()
 			break
 		}
+		// An admitted message can still be running when its link is replaced.
+		// Track successful processing for the lifetime of the logical session.
+		e.handled = msg.Seq
+		if b := e.active; e.state == session.StateRecovering && e.handled == b.peerReplayEnd {
+			wake(b.writer)
+		}
+		e.mu.Unlock()
 	}
 	e.ReleaseReceived()
 	<-e.lifecycle.notificationsDone

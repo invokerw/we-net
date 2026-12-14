@@ -65,6 +65,7 @@ func (h *serviceHandler) OnOpen(ctx context.Context, s session.Session, p server
 }
 func (h *serviceHandler) OnDisconnect(s session.Session, _ error) { h.record(s, "OnDisconnect") }
 func (h *serviceHandler) OnReconnect(s session.Session)           { h.record(s, "OnReconnect") }
+func (h *serviceHandler) OnResumeComplete(s session.Session)      { h.record(s, "OnResumeComplete") }
 func (h *serviceHandler) OnClose(s session.Session, cause error) {
 	h.record(s, "OnClose")
 	h.observations.OnClose(s, cause)
@@ -138,6 +139,7 @@ func (o *observations) OnClose(s session.Session, cause error) {
 
 func (o *observations) OnDisconnect(session.Session, error) { o.record("OnDisconnect") }
 func (o *observations) OnReconnect(session.Session)         { o.record("OnReconnect") }
+func (o *observations) OnResumeComplete(session.Session)    { o.record("OnResumeComplete") }
 
 func (o *observations) record(name string) {
 	if o.events != nil {
@@ -381,6 +383,63 @@ func TestApplicationMessageEvents(t *testing.T) {
 	}
 }
 
+func TestReplayCallbackClientClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	svc := startService(t, tcp.New())
+	d := &dialDriver{Driver: tcp.New()}
+	c, events, observed := newPeer(t, svc, d)
+	started, release := make(chan struct{}), make(chan struct{})
+	returned := make(chan error, 1)
+	observed.onMessage = func(callback context.Context, s session.Session, msg []byte) error {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if err := s.Send(callback, msg); err != nil {
+			return err
+		}
+		returned <- c.Close(callback)
+		return nil
+	}
+	s, err := c.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := receiveSession(t, ctx, svc.h)
+	waitEvent(t, ctx, events, "OnOpen")
+	if err := peer.Send(ctx, []byte("last reply")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	d.cut()
+	waitEvent(t, ctx, events, "OnDisconnect")
+	waitEvent(t, ctx, events, "OnReconnect")
+	close(release)
+	select {
+	case err := <-returned:
+		if err != session.ErrWouldBlock {
+			t.Fatalf("unexpected close result %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("client joined its own callback", ctx.Err())
+	}
+	waitEvent(t, ctx, events, "OnResumeComplete")
+	if msg, err := peer.receive(ctx); err != nil || string(msg) != "last reply" {
+		t.Fatal("lost the reply on close", msg, err)
+	}
+	waitEvent(t, ctx, events, "OnClose")
+	if st := observed.get(s).Stats(); st.Acked != 1 || st.CloseReason != session.Normal {
+		t.Fatal(st)
+	}
+}
+
 func TestCloseFromCallback(t *testing.T) {
 	svc := startService(t, tcp.New())
 	for _, name := range []string{"session", "client"} {
@@ -507,6 +566,7 @@ func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver, en
 			d.cut()
 			waitEvent(t, ctx, events, "OnDisconnect")
 			waitEvent(t, ctx, events, "OnReconnect")
+			waitEvent(t, ctx, events, "OnResumeComplete")
 			st := c.Stats()
 			if st.ResumeSuccesses != 1 || st.DialAttempts != 2 {
 				t.Fatal(st)
@@ -544,7 +604,7 @@ func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver, en
 		t.Fatal(err)
 	}
 	svc.h.mu.Lock()
-	want := []string{"OnOpen", "OnDisconnect", "OnReconnect", "OnClose"}
+	want := []string{"OnOpen", "OnDisconnect", "OnReconnect", "OnResumeComplete", "OnClose"}
 	for id, events := range svc.h.events {
 		if !slices.Equal(events, want) {
 			t.Errorf("server session %x events %v", id, events)
@@ -646,6 +706,7 @@ func TestCandidateDisconnects(t *testing.T) {
 					if !opening {
 						waitEvent(t, ctx, events, "OnDisconnect")
 						waitEvent(t, ctx, events, "OnReconnect")
+						waitEvent(t, ctx, events, "OnResumeComplete")
 					}
 					waitEvent(t, ctx, events, "OnClose")
 				})

@@ -36,11 +36,20 @@ sequenceDiagram
         S->>C: RESUME_OK（新 epoch、收发进度）
         C->>C: 检查本端能否补齐缺失消息
     end
-    C->>S: READY（epoch、客户端接收进度）
-    S->>C: READY_OK（epoch、网关接收进度）
+    C->>S: READY（epoch、客户端接收进度、恢复时的上行补发截止序号）
+    S->>C: READY_OK（epoch、网关接收进度、恢复时的下行补发截止序号）
     S->>C: ACK（网关接收状态）
     C->>S: ACK（客户端接收状态）
-    Note over C,S: 各方向收到对端放行后，先补缺失 DATA，再发新 DATA
+    opt 恢复已有会话
+        Note over C,S: OnReconnect，按各自的截止序号补发 DATA
+        par 客户端已发完上行并处理完下行
+            C->>S: RESUME_DONE（epoch、下行截止序号）
+        and 网关已发完下行并处理完上行
+            S->>C: RESUME_DONE（epoch、上行截止序号）
+        end
+        Note over C,S: 各自收发完 RESUME_DONE 时通知 OnResumeComplete
+    end
+    Note over C,S: 按流控发送新 DATA
 ```
 
 TCP 在 `Accept` 后、WS/WSS 在升级完成后即可下发配置。当前 [KCP 驱动](../transport/kcp/kcp.go) 在客户端首次写入后才创建远端连接。v3 的 KCP 客户端在 `Dial` 返回后立即写 `START`，网关在 `Accept` 和接入限额检查后读掉它，再发送 `SERVER_HELLO`。其余传输跳过 `START`。握手记录由协议绑定层处理，`transport.Link` 仅提供有序记录读写。
@@ -128,7 +137,8 @@ record  = AES-128-GCM.Seal(key, nonce, 完整会话帧, AAD=T || nonce)
 
 - **首次登录。** 网关认证并协商压缩，`OPEN_OK` 下发 SID、恢复令牌和初始 `epoch=1`。客户端核对参数并保存会话，再发 `READY`。网关校验后提交绑定，首个出站帧为 `READY_OK`。客户端收到匹配的确认后激活。每个逻辑会话只调用一次 `OnOpen`。
 - **重新连接。** 重新接收 `SERVER_HELLO`，加密链路先核对同一个 Ed25519 身份，随后重新换钥。两端按 SID 保存协议版本、加密模式、是否依赖外层 TLS 及认证要求。客户端在取凭据或提交令牌前检查它们，网关查到 SID 后也要复核。任一项变化都不得沿用旧令牌。压缩算法、双向上限和原宽限期固定，网关必须仍能满足它们。新增 LZ4 支持不会使已选 `none` 的会话切换编码。
-- **双向续传。** 按[双向续传握手](design.md#72-双向续传握手)验证身份、令牌、`rx`、`txAck`、`txTried` 和两端历史。双方通过后再交换 `READY`、`READY_OK` 并各发独立 ACK。各方向收到放行后从对端 `rx+1` 继续。补发复用保留的帧体和原序号，按当前 ACK 重建帧头，用新链路密钥重新加密。恢复触发 `OnReconnect`，保留同一个会话和业务上下文。
+- **双向续传。** 按[双向续传握手](design.md#72-双向续传握手)验证身份、令牌、`rx`、`txAck`、`txTried` 和两端历史。恢复时 `epoch > 1`，`READY`、`READY_OK` 均在 `epoch` 后追加一个大端 `u64 replayEnd`，声明本方向预留的最后一个序号。首次登录的 `epoch=1` 仍只带 `epoch`。恢复原会话时通知 `OnReconnect`，保留业务上下文。各方向收到独立 ACK 放行后，从对端 `rx+1` 补发到自己的 `replayEnd`。补发复用原帧体和序号，按当前 ACK 重建帧头，用新链路密钥重新加密。
+- **双向处理完成。** 各自发完补发区间，且对端截止序号以内的 `OnMessage` 全部成功返回后，发送一次 `0x14 RESUME_DONE`，帧体为 `epoch:u64`，头部 `ack` 等于对端的 `replayEnd`。只有本端写成功且收到匹配的对端确认，才通知 `OnResumeComplete` 并允许新 DATA 上链。两端均无缺包也要确认。补发期间可以入队新的消息，控制帧照常收发。普通 ACK 只报告入队进度。
 - **中途断线。** 尚未取得 `OPEN_OK` 时重试 `OPEN`。取得后即使丢失 `READY_OK` 也走 `RESUME`。换钥失败不得推进水位或关闭已有活动连接。从 `START` 或 `SERVER_HELLO` 到 `READY_OK` 共用现有握手超时，默认 5 s，认证仍受其中的 2 s 上限约束。重试沿用原离线截止时间。
 
 | 失败位置 | 处理 |
@@ -143,7 +153,7 @@ record  = AES-128-GCM.Seal(key, nonce, 完整会话帧, AAD=T || nonce)
 
 ## 5. 接入与验收
 
-两端需要配套发布，升级后新建会话。握手版本固定，不探测旧协议。可运行 `go test -count=1 ./...` 和 `go test -race -count=1 ./...` 验证。
+两端需要配套发布，升级后新建会话。握手版本固定，不探测旧协议。只实现旧版 `we-net/3` 的端点可以建立初始连接，但无法解析扩展的恢复握手。可运行 `go test -count=1 ./...` 和 `go test -race -count=1 ./...` 验证。
 
 [跨语言向量](../internal/protocol/secure/testdata/handshake-v3.json)由 [Node.js 脚本](../internal/protocol/secure/testdata/generate.mjs)生成。二进制字段为十六进制，`up` 和 `down` 依次给出计数器 0、1、2²⁰−1、2²⁰ 的密文。`testPrivateKey` 是公开的测试专用 PKCS#8 私钥，禁止用于部署。
 

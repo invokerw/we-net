@@ -35,6 +35,8 @@ type activeBinding struct {
 	ackNow                             bool
 	ackBy                              time.Time
 	sent, replayEnd                    uint64 // this binding sends (sent, txLast] in order
+	epoch, peerReplayEnd               uint64
+	writingDone, localDone, peerDone   bool
 	pongPending, pingPending           bool
 	pongID, pingID                     uint64
 	pingAt, lastProbe                  time.Time
@@ -131,15 +133,34 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 		b.stop()
 		return false
 	}
-	if f.Ack > b.sent {
+	// Validate both boundaries before a piggybacked ACK can release storage.
+	badDone := f.Kind == wire.ResumeDone && (e.state != session.StateRecovering || b.peerDone ||
+		f.Epoch != b.epoch || f.Ack != b.replayEnd || e.rx != b.peerReplayEnd)
+	newData := f.Kind == wire.Data && e.state == session.StateRecovering && seq > b.peerReplayEnd
+	if f.Ack > b.sent || badDone || (newData && !(b.peerDone && b.writingDone)) {
 		e.terminate(session.ProtocolError)
 		e.mu.Unlock()
 		return false
+	}
+	if newData {
+		// An ordered peer can receive our DONE and send DATA before the local
+		// write returns. Wait for that write to commit or the binding to retire.
+		changed := e.lifecycle.changed.watch()
+		e.mu.Unlock()
+		<-changed
+		e.mu.Lock()
+		if e.active != b || e.state != session.StateActive {
+			e.mu.Unlock()
+			return false
+		}
 	}
 	now := time.Now()
 	b.lastIn = now
 	e.applyACK(b, f, now)
 	switch f.Kind {
+	case wire.ResumeDone:
+		b.peerDone = true
+		e.completeResume(b)
 	case wire.Data:
 		for !e.receive(b, frame.Message, now) {
 			// Keep one authenticated, in-order record at the reader while the
@@ -187,6 +208,18 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 	}
 	e.mu.Unlock()
 	return true
+}
+
+// Called under e.mu after either half of the completion exchange. The writer
+// publishes its half only after WriteControl succeeds on this same binding.
+func (e *Engine) completeResume(b *activeBinding) {
+	if e.state == session.StateRecovering && b.localDone && b.peerDone {
+		e.replayPending = false
+		// The peer may still lose our DONE and the DATA immediately after it.
+		e.deferredLast = e.txLast
+		e.transition(session.StateActive, nil)
+		wake(b.writer)
+	}
 }
 
 func (e *Engine) applyACK(b *activeBinding, f wire.Control, now time.Time) {
@@ -255,7 +288,7 @@ func (e *Engine) writeLoop(b *activeBinding) {
 		case job.item != nil:
 			err := b.writeData(job)
 			e.mu.Lock()
-			if err == nil && e.active == b && e.state == session.StateActive {
+			if err == nil && e.active == b && e.state != session.StateClosed {
 				e.stats.Sent++
 				if job.retry {
 					e.stats.Retransmits++
@@ -278,6 +311,14 @@ func (e *Engine) writeLoop(b *activeBinding) {
 				// record alive until peer EOF or the existing close deadline.
 				<-b.ctx.Done()
 				return
+			}
+			if job.control.Kind == wire.ResumeDone {
+				e.mu.Lock()
+				if e.active == b {
+					b.writingDone, b.localDone = false, true
+					e.completeResume(b)
+				}
+				e.mu.Unlock()
 			}
 		default:
 			select {
@@ -338,6 +379,9 @@ func (e *Engine) nextControl(b *activeBinding, now time.Time) wire.Control {
 	case b.ackNow:
 		b.ackNow = false
 		return wire.Control{Kind: wire.ACK, Flags: e.recvFlags()}
+	case e.state == session.StateRecovering && !b.localDone && b.sent == b.replayEnd && e.handled == b.peerReplayEnd:
+		b.writingDone = true
+		return wire.Control{Kind: wire.ResumeDone, Epoch: b.epoch}
 	case b.pongPending:
 		b.pongPending = false
 		wake(b.pongTaken)
@@ -354,7 +398,7 @@ func (e *Engine) nextControl(b *activeBinding, now time.Time) wire.Control {
 }
 
 func (e *Engine) nextSequence(b *activeBinding) uint64 {
-	if b.flow != flowOpen {
+	if b.flow != flowOpen || (e.state == session.StateRecovering && b.sent >= b.replayEnd) {
 		return 0
 	}
 	if b.sent < e.txTried {
@@ -376,7 +420,7 @@ func (e *Engine) prepare(b *activeBinding, job outbound) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	item.preparing = false
-	if e.active == b && e.state == session.StateActive && item.seq > e.txAck {
+	if e.active == b && e.state != session.StateClosed && item.seq > e.txAck {
 		if err != nil {
 			e.terminate(session.ProtocolError)
 		} else {

@@ -119,7 +119,7 @@ func (c *Client) maintain(l *login) {
 		case session.StateClosed:
 			c.finish(l, status.Reason)
 			return
-		case session.StateActive:
+		case session.StateActive, session.StateRecovering:
 			<-status.Changed
 		default:
 			short := status.Offline.Sub(status.ActiveSince) < c.policy.StableAfter
@@ -163,6 +163,8 @@ func (c *Client) finish(l *login, err error) {
 
 // Close permanently closes the client. It cancels a pending login or drains
 // the published session before waiting for its recovery loop to exit.
+// If Session.Close returns ErrWouldBlock during replay, Close returns that
+// error immediately and the client finishes closing in the background.
 func (c *Client) Close(ctx context.Context) error {
 	c.mu.Lock()
 	c.closed = true
@@ -176,6 +178,10 @@ func (c *Client) Close(ctx context.Context) error {
 	}
 	if l.result != nil {
 		drainErr := l.result.Close(ctx)
+		if drainErr == session.ErrWouldBlock {
+			// Replay still needs this caller to return before it can drain.
+			return drainErr
+		}
 		joinErr := l.engine.WaitForClose(ctx, l.done)
 		if drainErr != nil {
 			return drainErr

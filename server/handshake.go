@@ -101,7 +101,7 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 		err = ready.Reason
 		return
 	}
-	if ready.Kind != wire.Ready || ready.Epoch != reply.Epoch || ready.Ack != req.Ack {
+	if ready.Kind != wire.Ready || ready.Epoch != reply.Epoch || ready.Ack != req.Ack || ready.ReplayEnd < req.TxTried {
 		err = session.ProtocolError
 		s.rejectCandidate(ctx, b, err)
 		return
@@ -117,8 +117,8 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 	case ctx.Err() != nil:
 		err = ctx.Err()
 	default:
-		first := wire.Control{Kind: wire.ReadyOK, Epoch: reply.Epoch, Ack: reply.Ack}
-		err = e.engine.Commit(b, req.Ack, first, deadline)
+		first := e.engine.Ready(wire.ReadyOK, reply.Epoch)
+		err = e.engine.Commit(b, ready, first, deadline)
 		if err == nil {
 			committed = true
 			e.candidate = nil
