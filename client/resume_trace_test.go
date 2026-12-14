@@ -21,6 +21,7 @@ type traceFrame struct {
 	link     int
 	up       bool // client to server
 	kind     wire.Kind
+	flags    byte
 	seq, ack uint64
 	reason   session.Reason
 }
@@ -91,7 +92,7 @@ func (r *frameRelay) bridge(parent context.Context, index int, local transport.L
 			if err != nil || len(p) < 18 {
 				return
 			}
-			f := traceFrame{link: index, up: up, kind: wire.Kind(p[0]), seq: binary.BigEndian.Uint64(p[2:10]), ack: binary.BigEndian.Uint64(p[10:18])}
+			f := traceFrame{link: index, up: up, kind: wire.Kind(p[0]), flags: p[1], seq: binary.BigEndian.Uint64(p[2:10]), ack: binary.BigEndian.Uint64(p[10:18])}
 			if f.kind == wire.Reject {
 				c, err := wire.DecodeControl(p)
 				if err != nil {

@@ -82,7 +82,13 @@ type Control struct {
 }
 
 func (f Control) valid() bool {
-	if f.Kind != ACK && f.Flags != 0 {
+	switch f.Kind {
+	case ACK:
+		return f.Flags == 0 || f.Flags == Gap || f.Flags == Paused
+	case Ready, ReadyOK:
+		return (f.Flags == 0 || f.Flags == Paused) && (f.Epoch > 1 || (f.Epoch == 1 && f.ReplayEnd == 0))
+	}
+	if f.Flags != 0 {
 		return false
 	}
 	switch f.Kind {
@@ -94,16 +100,12 @@ func (f Control) valid() bool {
 		return len(f.Credential) <= MaxCredential && f.TxAck <= f.TxTried
 	case ResumeOK:
 		return f.Epoch > 1 && f.TxAck <= f.TxTried
-	case Ready, ReadyOK:
-		return f.Epoch > 1 || (f.Epoch == 1 && f.ReplayEnd == 0)
 	case ResumeDone:
 		return f.Epoch > 1
 	case Reject:
 		return f.Ack == 0 && f.Reason.Valid()
 	case Close:
 		return f.Reason.Valid()
-	case ACK:
-		return f.Flags == 0 || f.Flags == Gap || f.Flags == Paused
 	case Ping, Pong:
 		return true
 	default:

@@ -28,7 +28,7 @@ type vector struct {
 
 func fixture(t *testing.T) vector {
 	t.Helper()
-	b, err := os.ReadFile("testdata/handshake-v3.json")
+	b, err := os.ReadFile("testdata/handshake-v4.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +209,7 @@ func TestHandshakeRejectsInvalidInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, value := range map[int]byte{4: 2, 5: 0, 6: 2, 10: 0, 47: 1, 50: 1} {
+	for i, value := range map[int]byte{2: 3, 4: 2, 5: 0, 6: 2, 10: 0, 47: 1, 50: 1} {
 		b := bytes.Clone(plain)
 		b[i] = value
 		if _, _, err := policy.acceptHello(b); !errors.Is(err, session.ProtocolError) {
@@ -290,7 +290,7 @@ func TestKCPStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := s.writes[0]
-	if len(b) != 576 || !bytes.Equal(b[:4], []byte{'W', 'N', 3, 4}) || !bytes.Equal(b[4:], make([]byte, 572)) {
+	if len(b) != 576 || !bytes.Equal(b[:4], []byte{'W', 'N', 4, 4}) || !bytes.Equal(b[4:], make([]byte, 572)) {
 		t.Fatal("invalid START")
 	}
 	for _, i := range []int{0, 2, 3, 4, 575} {

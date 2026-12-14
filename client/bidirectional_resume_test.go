@@ -127,6 +127,27 @@ func (p *resumePair) assertData(t *testing.T, link int, up, down []uint64) {
 		t.Fatalf("link %d S->C = %v, want %v", link, got, down)
 	}
 }
+
+// With both receive windows open, the first standalone ACK in either direction
+// must report progress beyond the receive cursor already advertised in READY.
+func (p *resumePair) assertReadyFlow(t *testing.T, link int, clientRx, serverRx uint64) {
+	t.Helper()
+	for _, dir := range []struct {
+		up   bool
+		kind wire.Kind
+		rx   uint64
+	}{{true, wire.Ready, clientRx}, {false, wire.ReadyOK, serverRx}} {
+		if got := p.r.observed(link, dir.up, dir.kind); len(got) != 1 || got[0].ack != dir.rx || got[0].flags != 0 {
+			t.Fatalf("link %d: expected %x with ack=%d, got %v", link, dir.kind, dir.rx, got)
+		}
+		for _, f := range p.r.observed(link, dir.up, wire.ACK) {
+			if f.ack <= dir.rx {
+				t.Fatalf("redundant initial ACK after %x: %+v", dir.kind, f)
+			}
+		}
+	}
+}
+
 func (p *resumePair) waitMissing(t *testing.T, ctx context.Context, up, down int) {
 	t.Helper()
 	waitTrace(t, ctx, "first binding missing suffix", func() bool {
@@ -219,6 +240,8 @@ func TestBidirectionalResume(t *testing.T) {
 			recvRange(t, ctx, p.local, serverPrefix+tc.down, tc.newEach, 2)
 			awaitAck(t, ctx, p.local, uint64(clientPrefix+tc.up+tc.newEach))
 			awaitAck(t, ctx, p.remote, uint64(serverPrefix+tc.down+tc.newEach))
+			p.assertReadyFlow(t, 1, 0, 0)
+			p.assertReadyFlow(t, 2, serverPrefix, clientPrefix)
 			p.assertData(t, 2, sequences(clientPrefix, tc.up+tc.newEach), sequences(serverPrefix, tc.down+tc.newEach))
 			waitTrace(t, ctx, "completed replay writes", func() bool {
 				return p.local.Stats().Retransmits == uint64(tc.up) && p.remote.Stats().Retransmits == uint64(tc.down)
@@ -230,6 +253,55 @@ func TestBidirectionalResume(t *testing.T) {
 			t.Logf("N=3 RESUME.rx=%d RESUME_OK.rx=%d C->S=%v (%d) S->C=%v (%d) new=%v/%v result=Active", serverPrefix, clientPrefix, up[:tc.up], tc.up, down[:tc.down], tc.down, up[tc.up:], down[tc.down:])
 		})
 	}
+}
+
+func TestReceiveReopensWhileWaitingForReadyOK(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	limits := session.DefaultLimits()
+	limits.ReceiveMessages = 1
+	atReadyOK, release := make(chan struct{}), make(chan struct{})
+	p := newResumePair(t, ctx, func(linkCtx context.Context, f traceFrame, _ []byte) bool {
+		if f.link == 2 && f.kind == wire.ReadyOK {
+			close(atReadyOK)
+			select {
+			case <-release:
+			case <-linkCtx.Done():
+				return false
+			}
+		}
+		return true
+	}, WithLimits(limits))
+	// Hold one message in OnMessage and fill the single queue slot with
+	// another. The third message must wait on the server for a flow update.
+	sendRange(t, ctx, p.remote, serverPrefix, 2, 2)
+	awaitAck(t, ctx, p.remote, serverPrefix+2)
+	sendRange(t, ctx, p.remote, serverPrefix+2, 1, 2)
+	p.r.cut(1)
+	select {
+	case <-atReadyOK:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if got := p.r.observed(2, true, wire.Ready); len(got) != 1 || got[0].flags != wire.Paused || got[0].ack != serverPrefix+2 {
+		t.Fatal("expected paused READY", got)
+	}
+	recvRange(t, ctx, p.local, serverPrefix, 2, 2)
+	close(release)
+	recvRange(t, ctx, p.local, serverPrefix+2, 1, 2)
+	waitTrace(t, ctx, "replay after receive queue reopened", func() bool {
+		return p.local.Stats().State == session.StateActive && p.remote.Stats().State == session.StateActive
+	})
+	updates := 0
+	for _, f := range p.r.observed(2, true, wire.ACK) {
+		if f.ack == serverPrefix+2 && f.flags == 0 {
+			updates++
+		}
+	}
+	if updates != 1 {
+		t.Fatalf("expected one flow update for READY, got %d", updates)
+	}
+	p.assertData(t, 2, nil, []uint64{serverPrefix + 3})
 }
 
 // The unbuffered observations hold both OnMessage callbacks after admission.

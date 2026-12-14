@@ -1,4 +1,4 @@
-// Package secure implements the we-net/3 handshake and record protection.
+// Package secure implements the we-net/4 handshake and record protection.
 package secure
 
 import (
@@ -70,7 +70,7 @@ func (d *direction) next(master []byte) error {
 	}
 	nonce := d.aad[sha256.Size:]
 	if d.aead == nil || d.counter%recordsPerKey == 0 {
-		info := append([]byte("we-net/3 traffic"), nonce[:4]...)
+		info := append([]byte("we-net/4 traffic"), nonce[:4]...)
 		info = binary.BigEndian.AppendUint64(info, d.counter/recordsPerKey)
 		key, err := hkdf.Key(sha256.New, master, d.aad[:sha256.Size], string(info), keySize)
 		if err != nil {

@@ -25,10 +25,10 @@ const (
 	helloPrefix = headerSize + 3 + 4 + 4 + 32
 	rsaSize     = 3072 / 8
 	derSize     = 422 // PKIX RSA-3072, e = 65537
-	helloDomain = "we-net/3 hello"
+	helloDomain = "we-net/4 hello"
 )
 
-func header(kind byte) []byte { return []byte{'W', 'N', 3, kind} }
+func header(kind byte) []byte { return []byte{'W', 'N', 4, kind} }
 
 // KCP requires a client write before the server can accept the link. The
 // entire padded record must arrive before the server signs its response.

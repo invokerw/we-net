@@ -181,9 +181,9 @@ func (s *testServer) begin(t testing.TB) (*protocol.Binding, wire.Control) {
 	ok := s.read(t, b, wire.OpenOK)
 	return b, ok
 }
-func (s *testServer) commit(t testing.TB, b *protocol.Binding, ok wire.Control, ack, replayEnd uint64) wire.Control {
+func (s *testServer) commit(t testing.TB, b *protocol.Binding, ok wire.Control, ack, replayEnd uint64, flags byte) wire.Control {
 	t.Helper()
-	s.send(t, b, wire.Control{Kind: wire.Ready, Ack: ack, Epoch: ok.Epoch, ReplayEnd: replayEnd})
+	s.send(t, b, wire.Control{Kind: wire.Ready, Ack: ack, Epoch: ok.Epoch, ReplayEnd: replayEnd, Flags: flags})
 	f := s.read(t, b, wire.ReadyOK)
 	if f.Epoch != ok.Epoch || f.Ack != ok.Ack {
 		t.Fatal("READY_OK mismatch")
@@ -192,8 +192,14 @@ func (s *testServer) commit(t testing.TB, b *protocol.Binding, ok wire.Control, 
 }
 func (s *testServer) openPeer(t testing.TB) (*protocol.Binding, wire.Control, businessSession) {
 	t.Helper()
+	return s.openPeerWithFlow(t, 0)
+}
+func (s *testServer) openPeerWithFlow(t testing.TB, flags byte) (*protocol.Binding, wire.Control, businessSession) {
+	t.Helper()
 	b, ok := s.begin(t)
-	s.commit(t, b, ok, 0, 0)
+	if ready := s.commit(t, b, ok, 0, 0, flags); ready.Flags != 0 {
+		t.Fatal("new session started paused")
+	}
 	select {
 	case app := <-s.h.sessions:
 		if app.ID() != ok.SID {
@@ -281,10 +287,9 @@ func TestAuthenticatedTakeover(t *testing.T) {
 	if two.Epoch <= one.Epoch || two.TxTried != 0 {
 		t.Fatal("epoch/cursor after abort")
 	}
-	if ready := s.commit(t, repl, two, 0, 0); ready.ReplayEnd != 0 {
+	if ready := s.commit(t, repl, two, 0, 0, 0); ready.ReplayEnd != 0 {
 		t.Fatal("send during the failed candidate moved the replay boundary", ready)
 	}
-	s.send(t, repl, wire.Control{Kind: wire.ACK})
 	s.send(t, repl, wire.Control{Kind: wire.ResumeDone, Epoch: two.Epoch})
 	codec, _ := wire.NewDataCodec(8192, s.limits.MaxPlain, wire.None)
 	for {
@@ -331,7 +336,7 @@ func TestOfflineEvictionCompetesWithReady(t *testing.T) {
 	s.reject(t, resumeRequest(oa), session.SessionGone)
 	repl := s.dial(t)
 	s.send(t, repl, resumeRequest(ob))
-	s.commit(t, repl, s.read(t, repl, wire.ResumeOK), 0, 0)
+	s.commit(t, repl, s.read(t, repl, wire.ResumeOK), 0, 0, 0)
 	if v := s.Stats(); v.DetachedEvictions != 1 || v.DetachedBytes != 0 || second.Stats().State != session.StateRecovering || v.ActiveSessions != 1 {
 		t.Fatal(v)
 	}
@@ -428,7 +433,7 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 				}
 				limitCtx, cancel := context.WithTimeout(s.ctx, time.Second)
 				defer cancel()
-				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 3, 1}) {
+				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 4, 1}) {
 					t.Fatal("missing SERVER_HELLO", err)
 				}
 				// Withhold KEY_REQ. The original handshake deadline must still apply.
@@ -516,7 +521,6 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 			if err := app.Session.(session.BatchSender).SendBatch(s.ctx, [][]byte{{21}, {22}}); err != nil {
 				t.Fatal(err)
 			}
-			s.send(t, old, wire.Control{Kind: wire.ACK})
 			until(t, func() bool { return app.Stats().Inflight == 2 })
 			var peerRx uint64
 			if tc.delivered {
@@ -555,15 +559,13 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 			if reply.Ack != peerRx || reply.TxTried != 2 {
 				t.Fatal("incorrect frozen watermarks")
 			}
-			ready := s.commit(t, next, reply, peerRx, 1)
+			ready := s.commit(t, next, reply, peerRx, 1, 0)
 			if ready.ReplayEnd != 3 {
 				t.Fatalf("server replay end = %d", ready.ReplayEnd)
 			}
-			flow, err := next.ReadActive(s.ctx, codec)
-			if err != nil || flow.Control.Kind != wire.ACK || (flow.Control.Flags == wire.Paused) != tc.delivered {
-				t.Fatal("missing current flow", flow.Control.Flags, err)
+			if (ready.Flags == wire.Paused) != tc.delivered {
+				t.Fatal("incorrect READY_OK receive flow", ready.Flags)
 			}
-			s.send(t, next, wire.Control{Kind: wire.ACK, Ack: peerRx})
 			if !tc.delivered {
 				if err := next.WriteData(s.ctx, body, 1, peerRx); err != nil {
 					t.Fatal(err)
@@ -614,7 +616,7 @@ func TestShutdownDeadlineWakesSendersAndRevokes(t *testing.T) {
 	l := DefaultLimits()
 	l.SendMessages = 1
 	s := startServer(t, WithLimits(l))
-	raw, _, app := s.openPeer(t)
+	raw, _, app := s.openPeerWithFlow(t, wire.Paused)
 	if err := app.TrySend(nil); err != nil {
 		t.Fatal(err)
 	}

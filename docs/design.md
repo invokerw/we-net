@@ -212,7 +212,7 @@ type Stats struct {
 | 偏移 | 字段 | 含义 |
 | --- | --- | --- |
 | 0 | `kind u8` | 帧类型。 |
-| 1 | `flags u8` | 位 0 `Compressed` 仅用于 DATA。位 2 `Paused` 仅用于独立 ACK。解码器也识别独立 ACK 的位 1 `Gap`，两者互斥。其余位写 0，非法组合按 `ProtocolError` 处理。 |
+| 1 | `flags u8` | 位 0 `Compressed` 仅用于 DATA。位 2 `Paused` 用于 READY、READY_OK 和独立 ACK。位 1 `Gap` 仅用于独立 ACK，与 `Paused` 互斥。其余位写 0，非法组合按 `ProtocolError` 处理。 |
 | 2 | `seq u64` | 本方向 DATA 序号，从 1 开始；控制帧为 0。 |
 | 10 | `ack u64` | 本端已连续接收入队的对向 DATA 序号，初始 0。 |
 
@@ -222,7 +222,7 @@ type Stats struct {
 | `0x02 OPEN_OK` | `epoch:u64, sid:16B, token:32B, compression:u8, maxPlain:u32, graceMs:u32`。`maxPlain` 为服务端接收上限（C→S）。 |
 | `0x03 RESUME` | `sid:16B, token:32B, txAck:u64, txTried:u64, credential:bytes16`。头部 `ack` 为客户端快照的 `rx`。 |
 | `0x04 RESUME_OK` | `epoch:u64, txAck:u64, txTried:u64`。头部 `ack` 为服务端快照的 `rx`。 |
-| `0x05 READY` / `0x06 READY_OK` | 首次登录携带 `epoch:u64`（值为 1）。恢复时携带 `epoch:u64, replayEnd:u64`，`epoch > 1`，`replayEnd` 是本端补发截止序号。 |
+| `0x05 READY` / `0x06 READY_OK` | 帧头用 `ack` 和 `flags` 通告接收进度和初始流控。首次登录帧体为 `epoch:u64`（值为 1）。恢复时携带 `epoch:u64, replayEnd:u64`，`epoch > 1`，`replayEnd` 是本端补发截止序号。 |
 | `0x07 REJECT` / `0x0F CLOSE` | `reason:u16`。REJECT 只关闭候选链路，CLOSE 结束逻辑会话。 |
 | `0x10 DATA` | 业务帧，帧体自偏移 18 开始。无标志时直接携带一次 `Send` 的原始字节串，长度可为 0。置 `Compressed` 时携带 `plainLen:u16` 和一个独立的原始 LZ4 块（LZ4 block，无帧头、无字典）。 |
 | `0x11 ACK` | 空帧体。`Paused` 暂停该方向的 DATA，flags 为 0 表示放行。收到有效的 `Gap` 时解绑并走 RESUME。 |
@@ -255,16 +255,16 @@ OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。READY 和 READY_OK 分别携带�
 
 ### 5.2 链路握手
 
-#### we-net/3 服务端先发配置
+#### we-net/4 服务端先发配置
 
 网关在每条新链路上先发 `SERVER_HELLO`，一次说明加密方式、压缩能力、是否需要玩家凭据、接收上限和离线宽限期。加密时同一条记录还携带本次选中的 RSA 换钥公钥、Ed25519 身份公钥和签名。TCP、WS、WSS 可直接下发。当前 KCP 驱动需要客户端先写一条 `START` 才能建立对端连接。
 
 | 网关要求 | 客户端收到配置后的动作 | 随后的会话流程 |
 | --- | --- | --- |
-| 关闭协议层加密 | 自动模式直接用 `OPEN` 报告本端能力，重连时发 `RESUME`。严格模式立即拒绝。 | `OPEN_OK` 或 `RESUME_OK` → `READY` → `READY_OK` → 各自通告流控 ACK。 |
+| 关闭协议层加密 | 自动模式直接用 `OPEN` 报告本端能力，重连时发 `RESUME`。严格模式立即拒绝。 | `OPEN_OK` 或 `RESUME_OK` → `READY`（客户端接收状态）→ `READY_OK`（服务端接收状态）。 |
 | RSA + AES-GCM | 验证配置和公钥，发送 `KEY_REQ`，验证 `KEY_ACK` 后启用双向加密。 | 从 `OPEN` 或 `RESUME` 起加密整帧，沿用同一套会话流程。 |
 
-[完整时序、密钥交换与恢复规则](handshake-v3.md) 说明了客户端如何验证网关、拒绝降级，以及断线后如何换密钥并沿用消息序号。
+[完整时序、密钥交换与恢复规则](handshake-v4.md) 说明了客户端如何验证网关、拒绝降级，以及断线后如何换密钥并沿用消息序号。
 
 | 客户端模式 | 首次连接 | 同一次登录的重拨和会话恢复 |
 | --- | --- | --- |
@@ -317,7 +317,9 @@ OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。READY 和 READY_OK 分别携带�
 | `seq ≤ rx` | 丢弃重复载荷、累计重复计数并重报当前 ACK。 |
 | `seq > rx+1` | 立即隔离并关闭物理链路，保持双向水位和此前的接收队列，客户端自动重拨。 |
 
-新绑定先发自己的接收状态，服务端先写 READY_OK。写者等到对端首个独立 ACK 才放行 DATA。独立 `ACK(Paused)` 暂停该方向，等值或更新的零标志 ACK 可重新放行。DATA、PING、PONG、RESUME_DONE 和 CLOSE 捎带累计水位，回退的 ACK 及其流控位失效。PING 触发 PONG 和独立的流控 ACK。
+首次连接和重连时，客户端用 READY 通告下行接收状态，服务端用 READY_OK 通告上行接收状态。提交绑定时按对端的 `flags` 初始化发送状态。`0` 放行，`Paused` 暂停该方向的 DATA（包括补发），控制帧仍可通过。服务端写者先写 READY_OK。流控状态未变时双方省去初始独立 ACK。
+
+本端保存握手帧中的接收状态，提交时在会话锁内重新检查。如果应用在握手期间消费了积压消息，或全局配额恢复使暂停解除，写者会用独立 ACK 更新状态。运行中独立 `ACK(Paused)` 暂停该方向，等值或更新的零标志 ACK 可重新放行。DATA、PING、PONG、RESUME_DONE 和 CLOSE 捎带累计水位，回退的 ACK 及其流控位失效。PING 触发 PONG 和独立的流控 ACK。
 
 ### 6.3 补发与探测
 
@@ -379,11 +381,9 @@ sequenceDiagram
     S->>S: 校验身份与双向水位，预留新 epoch，隔离旧链路
     S->>C: RESUME_OK(epoch, S.rx, S.txAck, S.txTried)
     C->>C: 校验双向水位与本地缓冲连续性
-    C->>S: READY(epoch, C.rx, C.replayEnd)
-    S->>C: READY_OK(epoch, S.rx, S.replayEnd)
+    C->>S: READY(epoch, C.rx, C.replayEnd, 客户端接收状态)
+    S->>C: READY_OK(epoch, S.rx, S.replayEnd, 服务端接收状态)
     Note over C,S: Recovering，通知 OnReconnect
-    S->>C: ACK(S.rx, 当前接收状态)
-    C->>S: ACK(C.rx, 当前接收状态)
     par 上行补发
         C->>S: DATA，序号 S.rx+1 至 C.replayEnd
     and 下行补发
@@ -401,7 +401,7 @@ sequenceDiagram
 
 1. 客户端发送 RESUME，头部 `ack = C.rx` 表示最后连续接收的下行序号。服务端验证令牌、保护方式、固定参数和水位，启用玩家认证时还需核对凭据与原身份。服务端检查自己的历史覆盖完整下行区间 `(C.rx, S.txLast]`。通过后隔离旧链路、预留该区间，响应 RESUME_OK。响应头部的 `ack = S.rx` 表示最后连续接收的上行序号。两端仍核对 `本地.txAck ≤ 对端.rx ≤ 本地.txTried` 及 `对端.txAck ≤ 本地.rx ≤ 对端.txTried`，防止确认回退或超前。
 2. 客户端检查自己的历史覆盖完整上行区间 `(S.rx, C.txLast]`。任一端缺一包就发 `REJECT(CursorMismatch)`。服务端可在 RESUME 后拒绝，客户端可在 RESUME_OK 后用 REJECT 结束候选。两端都通过才交换 READY / READY_OK，在此之前候选不承载业务 DATA。新包在正常配额内追加到预留区间之后，已经承诺的包保持有效。
-3. 两端首次预留时各自固定 `replayEnd = txLast`，通过 READY 和 READY_OK 交换。未完成的恢复重试时沿用原值。对端的截止序号至少覆盖它在 RESUME 或 RESUME_OK 中报告的 `txTried`。服务端收到匹配的 READY 后提交，先写 READY_OK。客户端收到匹配的 READY_OK 后提交。各自进入 `Recovering`，向业务报告 `OnReconnect`，先发独立流控 ACK，再按流控补发 `(对端.rx, 本端.replayEnd]`。`Retransmits` 累计这个区间成功写出的 DATA，包括离线已编号而首次上链的包。
+3. 两端首次预留时各自固定 `replayEnd = txLast`，通过 READY 和 READY_OK 交换。未完成的恢复重试时沿用原值。对端的截止序号至少覆盖它在 RESUME 或 RESUME_OK 中报告的 `txTried`。服务端收到匹配的 READY 后提交，先写 READY_OK。客户端收到匹配的 READY_OK 后提交。各自进入 `Recovering`，向业务报告 `OnReconnect`，按握手通告的流控状态补发 `(对端.rx, 本端.replayEnd]`。`Retransmits` 累计这个区间成功写出的 DATA，包括离线已编号而首次上链的包。
 4. 业务协程按序记录 `OnMessage` 成功返回的最后序号 `handled`。它跨链路保留，可能落后于已经确认入队的 `rx`。写者发完自己的补发区间，且 `handled == 对端.replayEnd` 时，发送一次 RESUME_DONE。即使双方补发区间均为空，也要等待此前已入队的回调处理完并交换确认。ACK、PING、PONG、CLOSE 和流控在此期间正常工作。
 5. 每端等自己的 RESUME_DONE 写成功，并收到对端同一代次的 RESUME_DONE 后进入 `Active`，通知 `OnResumeComplete`，按序发送排队的新消息。确认须覆盖本端截止序号，且对端的补发 DATA 已收齐。错误代次、重复确认、提前确认或提前发送新 DATA 都会导致 `ProtocolError`。校验失败的帧不推进 ACK。
 6. 同一时刻只允许一个候选绑定，其他尝试返回 `Busy`。每次预留的 `epoch` 单调递增。旧链路的 DATA、ACK、RESUME_DONE、写完成和定时器事件不能修改新绑定。若补发途中再次断线，本端放弃未完成的确认，保留原补发截止序号。下次按最新 `rx` 和现存缓存重新校验，已入队的消息无需重复投递。上轮等待发送的新消息仍在原截止序号之后。
@@ -486,7 +486,7 @@ type Diagnostics interface {
 
 #### 线协议版本
 
-当前只支持 `we-net/3`，扩展后的恢复 READY 帧与旧实现不兼容，客户端和服务端须同时升级并建立新会话。直接实现事件接口的类型需补充 `OnResumeComplete`，嵌入 `BuiltinHandler` 的类型可沿用默认空实现。自研客户端可使用[握手与记录测试向量](../internal/protocol/secure/testdata/handshake-v3.json)和第 5.1 节的 [DATA 样例](#51-帧格式)核对实现。
+当前只支持 `we-net/4`。`we-net/3` 要求初始独立 ACK，并拒绝带 `Paused` 的 READY 或 READY_OK。客户端和服务端须配套升级并建立新会话。自研客户端可使用[握手与记录测试向量](../internal/protocol/secure/testdata/handshake-v4.json)和第 5.1 节的 [DATA 样例](#51-帧格式)核对实现。
 
 ### 8.2 server
 
@@ -697,7 +697,7 @@ wenetbench run -endpoint tcp://127.0.0.1:7000 \
 
 ## 14. 关键取舍
 
-- **协议版本**。每条链路都使用 `we-net/3`，拒绝未知版本，不自动回退。
+- **协议版本**。每条链路都使用 `we-net/4`，拒绝未知版本，不自动回退。
 - **逐消息 LZ4** 允许独立重发。启用 AES-GCM 时，未压缩 DATA 固定开销为 34 B（18 B 公共头和 16 B 标签），压缩 DATA 为 36 B 加 LZ4 块长度，两者均另计适配器封装。
 - **网关身份**。TCP、WS、KCP 和 WSS 共用同一个 Ed25519 验签公钥。WSS 可额外用 TLS 保护 HTTP 层。
 - **内存恢复** 依赖原进程仍持有队列、身份和水位。宽限期或容量淘汰结束这项保证。

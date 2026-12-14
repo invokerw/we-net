@@ -24,7 +24,7 @@ func (b *activeBinding) rto() time.Duration {
 func (e *Engine) resetRTO(b *activeBinding, now time.Time) {
 	b.timeouts = 0
 	b.rtoStart = time.Time{}
-	if b.flow == flowOpen && e.txAck < b.sent {
+	if !b.peerPaused && e.txAck < b.sent {
 		b.rtoStart = now
 	}
 	wake(b.timer)
@@ -107,7 +107,7 @@ func (b *activeBinding) deadline(now time.Time) time.Time {
 		if b.lastOut.After(last) {
 			last = b.lastOut
 		}
-		if b.flow != flowOpen && b.lastProbe.Before(last) {
+		if b.peerPaused && b.lastProbe.Before(last) {
 			last = b.lastProbe
 		}
 		due := last.Add(probeInterval)

@@ -86,7 +86,8 @@ func (c *Client) attempt(ctx context.Context, l *login) (err error) {
 	if err != nil {
 		return err
 	}
-	if err = b.WriteControl(handshake, l.engine.Ready(wire.Ready, peer.Epoch)); err != nil {
+	ready := l.engine.Ready(wire.Ready, peer.Epoch)
+	if err = b.WriteControl(handshake, ready); err != nil {
 		return err
 	}
 	ok, err := response(handshake, b, wire.ReadyOK)
@@ -103,7 +104,7 @@ func (c *Client) attempt(ctx context.Context, l *login) (err error) {
 	// the outcome under the same lock that Stats uses to snapshot the binding.
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	err = l.engine.Commit(b, ok, wire.Control{}, time.Time{})
+	err = l.engine.Commit(b, ok, ready, time.Time{})
 	if resuming && err == nil {
 		c.totals.ResumeSuccesses++
 	}

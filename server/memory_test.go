@@ -57,9 +57,9 @@ func TestDetachedStorm(t *testing.T) {
 	}
 	links := make([]*protocol.Binding, 0, connections)
 	for range connections {
-		b, _, app := s.openPeer(t)
+		b, _, app := s.openPeerWithFlow(t, wire.Paused)
 		links = append(links, b)
-		// No independent flow ACK: every outbound payload stays in its send ring.
+		// READY(Paused) keeps every outbound payload in its send ring.
 		if err := app.Session.(session.BatchSender).SendBatch(s.ctx, batch); err != nil {
 			t.Fatal(err)
 		}

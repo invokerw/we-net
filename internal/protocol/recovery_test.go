@@ -43,6 +43,61 @@ func observeReplay(e *Engine, h *replayHandler) {
 	}, nil, nil, nil)
 }
 
+// Each READY advertises the local receiver. Neither a change to our receiver
+// nor a piggybacked ACK can reopen the peer's paused receiver.
+func TestResumeReadyFlow(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		local, peer wire.Kind
+	}{
+		{"client", wire.Ready, wire.ReadyOK},
+		{"server", wire.ReadyOK, wire.Ready},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				limits := session.DefaultLimits()
+				limits.ReceiveMessages = 1
+				e := testEngine(t, limits, wire.None, nil, nil)
+				defer e.Close(t.Context())
+				old := newTap()
+				startTap(t, e, old, 0, 0)
+				old.data(1, nil)
+				old.want(t, wire.ACK, 0, 1, wire.Paused)
+				e.Detach()
+				if _, err := e.TrySend(nil); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.Reserve(wire.Control{TxTried: 1}); err != nil {
+					t.Fatal(err)
+				}
+				local := e.Ready(tc.local, 2)
+				if local.Flags != wire.Paused || local.Ack != 1 || local.ReplayEnd != 1 {
+					t.Fatal(local)
+				}
+				// The application drains the queue after the snapshot, without
+				// an active writer that could report the change immediately.
+				if _, err := e.Recv(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				p := newTap()
+				peer := wire.Control{Kind: tc.peer, Epoch: 2, Flags: wire.Paused, ReplayEnd: 1}
+				if err := e.Commit(p, peer, local, time.Now().Add(time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if tc.local == wire.ReadyOK {
+					p.want(t, wire.ReadyOK, 0, 1, wire.Paused)
+				}
+				p.want(t, wire.ACK, 0, 1, 0)
+				p.inject(wire.Control{Kind: wire.Pong})
+				p.quiet(t)
+				p.ack(0, 0)
+				p.want(t, wire.Data, 1, 1, 0)
+				p.quiet(t)
+			})
+		})
+	}
+}
+
 func TestReplayCallbackSends(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		limits := session.DefaultLimits()
@@ -75,14 +130,13 @@ func TestReplayCallbackSends(t *testing.T) {
 			},
 		}
 		observeReplay(e, h)
-		startTap(t, e, newTap(), 0, 0, 0)
+		startTap(t, e, newTap(), 0, 0)
 		e.Detach()
 		if err := e.Session().TrySend([]byte{1}); err != nil {
 			t.Fatal(err)
 		}
 		p := newTap()
 		resumeTap(t, e, p, 2, 0, 1)
-		p.ack(0, 0)
 		p.want(t, wire.Data, 1, 0, 0)
 		p.data(1, nil)
 		if f := p.want(t, wire.ResumeDone, 0, 1, 0); f.Epoch != 2 {
@@ -123,7 +177,7 @@ func TestReplayWakesBlockedHandlerAndRejectsFailure(t *testing.T) {
 		}}
 		observeReplay(e, h)
 		old := newTap()
-		startTap(t, e, old, 0, 0, 0)
+		startTap(t, e, old, 0, 0)
 		if err := e.Session().TrySend(nil); err != nil {
 			t.Fatal(err)
 		}
@@ -137,7 +191,7 @@ func TestReplayWakesBlockedHandlerAndRejectsFailure(t *testing.T) {
 		if _, err := e.Reserve(wire.Control{TxTried: 1}); err != nil {
 			t.Fatal(err)
 		}
-		if err := e.Commit(p, wire.Control{Epoch: 2, ReplayEnd: 1}, wire.Control{}, time.Time{}); err != nil {
+		if err := e.Commit(p, wire.Control{Kind: wire.ReadyOK, Epoch: 2, ReplayEnd: 1}, e.Ready(wire.Ready, 2), time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -168,14 +222,13 @@ func TestInvalidReplayFrames(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				e := testEngine(t, session.DefaultLimits(), wire.None, nil, nil)
 				defer e.Close(t.Context())
-				startTap(t, e, newTap(), 0, 0, 0)
+				startTap(t, e, newTap(), 0, 0)
 				e.Detach()
 				if err := e.Session().TrySend(nil); err != nil {
 					t.Fatal(err)
 				}
 				p := newTap()
 				resumeTap(t, e, p, 2, 0, tc.peerEnd)
-				p.ack(0, 0)
 				p.want(t, wire.Data, 1, 0, 0)
 				p.in <- tc.frame
 				synctest.Wait()
@@ -195,7 +248,7 @@ func TestReplayQueueAcrossFailedReadyAndPartialAck(t *testing.T) {
 		quota := NewBudget(5)
 		e := testEngine(t, limits, wire.None, quota, nil)
 		defer e.Close(t.Context())
-		startTap(t, e, newTap(), 0, 0, 0)
+		startTap(t, e, newTap(), 0, 0)
 		e.Detach()
 		if _, err := e.SendBatch(t.Context(), messages(2, 1)); err != nil {
 			t.Fatal(err)
@@ -215,7 +268,6 @@ func TestReplayQueueAcrossFailedReadyAndPartialAck(t *testing.T) {
 		}
 		p := newTap()
 		resumeTap(t, e, p, 3, 0, 0)
-		p.ack(0, 0)
 		p.want(t, wire.Data, 1, 0, 0)
 		p.ack(1, 0)
 		p.want(t, wire.Data, 2, 0, 0)
@@ -223,7 +275,6 @@ func TestReplayQueueAcrossFailedReadyAndPartialAck(t *testing.T) {
 		e.Detach()
 		p = newTap()
 		resumeTap(t, e, p, 4, 1, 0)
-		p.ack(1, 0)
 		p.want(t, wire.Data, 2, 0, 0)
 		p.want(t, wire.ResumeDone, 0, 0, 0)
 		p.ack(2, 0)
@@ -260,11 +311,10 @@ func TestReplayCallbackCloseWithDeferredReply(t *testing.T) {
 					return nil
 				}}
 				observeReplay(e, h)
-				startTap(t, e, newTap(), 0, 0, 0)
+				startTap(t, e, newTap(), 0, 0)
 				e.Detach()
 				p := newTap()
 				resumeTap(t, e, p, 2, 0, 1)
-				p.ack(0, 0)
 				p.data(1, nil)
 				p.want(t, wire.ResumeDone, 0, 1, 0)
 				if err := <-closed; !errors.Is(err, session.ErrWouldBlock) {
@@ -299,11 +349,10 @@ func TestReplayCallbackCloseHonorsDeadline(t *testing.T) {
 			}
 			return nil
 		}})
-		startTap(t, e, newTap(), 0, 0, 0)
+		startTap(t, e, newTap(), 0, 0)
 		e.Detach()
 		p := newTap()
 		resumeTap(t, e, p, 2, 0, 1)
-		p.ack(0, 0)
 		p.data(1, nil)
 		p.want(t, wire.ResumeDone, 0, 1, 0)
 		// The peer never confirms processing. The original deadline still
@@ -332,11 +381,10 @@ func TestReplayExternalCloseDrainsDeferredReply(t *testing.T) {
 				return ctx.Err()
 			}
 		}})
-		startTap(t, e, newTap(), 0, 0, 0)
+		startTap(t, e, newTap(), 0, 0)
 		e.Detach()
 		p := newTap()
 		resumeTap(t, e, p, 2, 0, 1)
-		p.ack(0, 0)
 		p.data(1, nil)
 		p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2})
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -363,7 +411,7 @@ func TestResumeDoneOnlyOncePerRecovery(t *testing.T) {
 		defer e.Close(t.Context())
 		h := new(replayHandler)
 		observeReplay(e, h)
-		startTap(t, e, newTap(), 0, 0, 0)
+		startTap(t, e, newTap(), 0, 0)
 		e.Detach()
 		p := newTap()
 		resumeTap(t, e, p, 2, 0, 0)
@@ -401,18 +449,16 @@ func TestResumeDoneWriteInFlight(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			e := testEngine(t, session.DefaultLimits(), wire.None, nil, nil)
 			defer e.Close(t.Context())
-			startTap(t, e, newTap(), 0, 0, 0)
+			startTap(t, e, newTap(), 0, 0)
 			e.Detach()
 			if _, err := e.Reserve(wire.Control{}); err != nil {
 				t.Fatal(err)
 			}
 			p := &heldDoneLink{newTap(), make(chan struct{})}
-			if err := e.Commit(p, wire.Control{Epoch: 2}, wire.Control{}, time.Time{}); err != nil {
+			if err := e.Commit(p, wire.Control{Kind: wire.ReadyOK, Epoch: 2}, e.Ready(wire.Ready, 2), time.Time{}); err != nil {
 				t.Fatal(err)
 			}
-			p.want(t, wire.ACK, 0, 0, 0)
 			p.want(t, wire.ResumeDone, 0, 0, 0)
-			p.ack(0, 0)
 			p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2})
 			p.data(1, nil)
 			if e.State() != session.StateRecovering || e.Stats().Received != 0 {

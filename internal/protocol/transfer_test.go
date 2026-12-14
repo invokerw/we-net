@@ -219,14 +219,7 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 		if err := e.Activate(local, 0); err != nil {
 			t.Fatal(err)
 		}
-		if f, err := peer.ReadActive(ctx, e.codec); err != nil || f.Control.Kind != wire.ACK {
-			t.Fatal(f, err)
-		}
 		<-capture // KEY_REQ
-		<-capture // initial flow advertisement
-		if err := peer.WriteControl(ctx, wire.Control{Kind: wire.ACK}); err != nil {
-			t.Fatal(err)
-		}
 		f, err := peer.ReadActive(ctx, e.codec)
 		if err != nil || f.Message.Seq != 1 || !bytes.Equal(payload, f.Message.Payload) {
 			t.Fatal(round, f.Control, err)

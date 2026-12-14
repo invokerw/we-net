@@ -123,28 +123,28 @@ func (e *Engine) statsLocked() session.Stats {
 	return s
 }
 
-// Activate commits a fresh authenticated binding and the peer's receive cursor.
-// It takes ownership of link on success. Only the committed binding may publish
-// I/O results. Data queued before activation is subject to its first flow ACK.
+// Activate binds a link without a READY exchange, assuming both directions open.
 func (e *Engine) Activate(link ActiveLink, peerRx uint64) error {
 	return e.Commit(link, wire.Control{Ack: peerRx}, wire.Control{}, time.Time{})
 }
 
-// Ready reports the outbound tail frozen by Reserve. Sends made while the
-// handshake is in flight must not move either end of the replay interval.
+// Ready reports the current receive flow and the outbound tail frozen by Reserve.
+// Keep this snapshot until Commit, even if the application consumes more DATA.
 func (e *Engine) Ready(kind wire.Kind, epoch uint64) wire.Control {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	f := wire.Control{Kind: kind, Epoch: epoch, Ack: e.rx}
+	// Global receive quota may have become available while detached.
+	e.resumeReceive(nil)
+	f := wire.Control{Kind: kind, Epoch: epoch, Ack: e.rx, Flags: e.recvFlags()}
 	if e.state == session.StateResuming {
 		f.ReplayEnd = e.reservedLast
 	}
 	return f
 }
 
-// Commit publishes the accepted cursor. A server supplies READY_OK as the
-// writer's first frame so business sends cannot overtake the confirmation.
-func (e *Engine) Commit(link ActiveLink, peer, first wire.Control, deadline time.Time) error {
+// Commit publishes the peer's cursor and receive flow. The client has already
+// sent its local READY. The server must write its local READY_OK before DATA.
+func (e *Engine) Commit(link ActiveLink, peer, local wire.Control, deadline time.Time) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.state == session.StateClosed {
@@ -178,7 +178,13 @@ func (e *Engine) Commit(link ActiveLink, peer, first wire.Control, deadline time
 	}
 	e.acknowledge(peerRx)
 	b := newActiveBinding(link, e.rx, peerRx, replayEnd)
-	b.first, b.firstDeadline = first, deadline
+	b.peerPaused = peer.Flags == wire.Paused
+	if local.Kind == wire.ReadyOK {
+		b.first, b.firstDeadline = local, deadline
+	}
+	// A dequeue between Ready and Commit can reopen a paused receiver while
+	// there is no writer to notify. Only advertise again if the snapshot changed.
+	b.ackNow = local.Flags != e.recvFlags()
 	e.active = b
 	if e.state == session.StateResuming {
 		b.epoch, b.peerReplayEnd = peer.Epoch, peer.ReplayEnd

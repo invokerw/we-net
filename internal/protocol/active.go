@@ -10,14 +10,6 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-type peerFlow uint8
-
-const (
-	awaitFlow peerFlow = iota
-	flowOpen
-	flowPaused
-)
-
 // All mutable protocol fields below are protected by Engine.mu. A fresh
 // pointer on each activation fences even a late completion on a closed link.
 type activeBinding struct {
@@ -29,7 +21,7 @@ type activeBinding struct {
 
 	first                              wire.Control
 	firstDeadline                      time.Time
-	flow                               peerFlow
+	peerPaused                         bool
 	readBlocked                        bool // reader holds the next DATA until receive space opens
 	advertised                         uint64
 	ackNow                             bool
@@ -51,9 +43,9 @@ func newActiveBinding(link ActiveLink, rx, peerRx, replayEnd uint64) *activeBind
 	return &activeBinding{
 		link: link, ctx: ctx, cancel: cancel,
 		writer: make(chan struct{}, 1), timer: make(chan struct{}, 1),
-		pongTaken: make(chan struct{}, 1), flow: awaitFlow,
-		advertised: rx, ackNow: true,
-		sent: peerRx, replayEnd: replayEnd,
+		pongTaken:  make(chan struct{}, 1),
+		advertised: rx,
+		sent:       peerRx, replayEnd: replayEnd,
 		lastIn: now, lastOut: now, lastProbe: now,
 	}
 }
@@ -228,14 +220,11 @@ func (e *Engine) applyACK(b *activeBinding, f wire.Control, now time.Time) {
 	}
 	progress := f.Ack > e.txAck
 	e.acknowledge(f.Ack)
-	previous := b.flow
+	wasPaused := b.peerPaused
 	if f.Kind == wire.ACK {
-		b.flow = flowOpen
-		if f.Flags == wire.Paused {
-			b.flow = flowPaused
-		}
+		b.peerPaused = f.Flags == wire.Paused
 	}
-	if progress || previous != b.flow {
+	if progress || wasPaused != b.peerPaused {
 		e.resetRTO(b, now)
 	}
 	if progress || f.Kind == wire.ACK {
@@ -398,7 +387,7 @@ func (e *Engine) nextControl(b *activeBinding, now time.Time) wire.Control {
 }
 
 func (e *Engine) nextSequence(b *activeBinding) uint64 {
-	if b.flow != flowOpen || (e.state == session.StateRecovering && b.sent >= b.replayEnd) {
+	if b.peerPaused || (e.state == session.StateRecovering && b.sent >= b.replayEnd) {
 		return 0
 	}
 	if b.sent < e.txTried {

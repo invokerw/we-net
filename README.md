@@ -55,7 +55,7 @@ c, err := client.New("tcp://127.0.0.1:7111", client.BuiltinHandler{})
 
 **首次连接的安全边界**　自动模式直接信任首次收到的配置。在 TCP、WS 或 KCP 上，中间人可能替换整个首包，诱导客户端接受伪造的公钥或明文模式。明文会暴露凭据、恢复令牌和业务消息。公网可使用严格模式，或使用验证证书和主机名且信任 TLS 终止点的 WSS。`WithTrustedWSS()` 可额外要求内置 WSS 驱动开启证书验证。
 
-服务端在开启加密时默认生成一对仅存于内存的 RSA-3072 密钥，可用 `server.WithRSAKeyPoolSize(n)` 调整数量，用 `srv.RotateRSAKeys()` 轮换。RSA 换钥不提供逐连接前向保密。[握手与恢复时序](docs/handshake-v3.md)
+服务端在开启加密时默认生成一对仅存于内存的 RSA-3072 密钥，可用 `server.WithRSAKeyPoolSize(n)` 调整数量，用 `srv.RotateRSAKeys()` 轮换。RSA 换钥不提供逐连接前向保密。[握手与恢复时序](docs/handshake-v4.md)
 
 服务端所有玩家共享一个 handler。可以在 `OnOpen(ctx, s, principal)` 中调用 `s.SetContext(player)` 保存玩家对象，在 `OnMessage` 或 `OnClose` 中用 `s.Context()` 取回。这个值随逻辑会话跨链路恢复。客户端的 `OnOpen(ctx, s)` 同样可以设置本端的会话数据。
 
@@ -83,7 +83,9 @@ c, err := client.New("tcp://127.0.0.1:7111", client.BuiltinHandler{})
 
 要排空回复再关闭，建议在 `OnResumeComplete` 中用带超时的上下文调用 `Close`。补发回调内用回调上下文关闭时，若还有待确认消息，`Session.Close` 和 `Client.Close` 会停止接受新消息，返回 `session.ErrWouldBlock`，并在原上下文有效期间继续在后台排空。还有补发消息待处理时，使用 `context.Background()` 等无截止时间的上下文关闭也采用这一规则。请在回调内处理这个错误并返回 `nil`。直接从 `OnMessage` 返回错误会终止会话，取消关闭用的上下文也会中断排空。
 
-当前使用 `we-net/3`。这次恢复握手扩展了 `READY` 和 `READY_OK`，新增 `RESUME_DONE`，请配套升级两端并新建会话。嵌入 `BuiltinHandler` 的业务已获得空实现，直接实现事件接口的类型需增加 `OnResumeComplete(s session.Session)`。
+当前使用 `we-net/4`。首次连接和断线恢复都通过 `READY` 和 `READY_OK` 交换接收进度和流控状态。双方允许接收时，可以直接发送 DATA，每条链路省去两帧初始 ACK。恢复时仍需先完成双向补发并交换 `RESUME_DONE`，才能发送新消息。
+
+**升级提示**　`we-net/3` 仍会等待初始 ACK，无法与 `we-net/4` 互通。请配套升级客户端和服务端并新建会话。已有的 Go 业务接口保持不变。
 
 ## 文档与实测
 

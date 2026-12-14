@@ -113,6 +113,38 @@ func TestReplayControlLayout(t *testing.T) {
 	}
 }
 
+func TestReadyFlowFlags(t *testing.T) {
+	for _, kind := range []Kind{Ready, ReadyOK} {
+		for _, c := range []Control{
+			{Kind: kind, Epoch: 1},
+			{Kind: kind, Epoch: 2, Ack: 7, ReplayEnd: 12},
+		} {
+			plain, err := c.AppendFrame(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Flags = Paused
+			paused, err := c.AppendFrame(nil)
+			plain[1] = Paused
+			if err != nil || !bytes.Equal(plain, paused) {
+				t.Fatalf("paused %x changed the wire layout: %x, %v", kind, paused, err)
+			}
+			if got, err := DecodeControl(paused); err != nil || !reflect.DeepEqual(got, c) {
+				t.Fatalf("paused %x round trip: %+v, %v", kind, got, err)
+			}
+			for _, flags := range []byte{compressed, Gap, Paused | Gap, 0x80} {
+				c.Flags, paused[1] = flags, flags
+				if _, err := c.AppendFrame(nil); !errors.Is(err, ErrInvalidFrame) {
+					t.Fatalf("encoded %x with flags %x", kind, flags)
+				}
+				if _, err := DecodeControl(paused); !errors.Is(err, ErrInvalidFrame) {
+					t.Fatalf("decoded %x with flags %x", kind, flags)
+				}
+			}
+		}
+	}
+}
+
 func FuzzControl(f *testing.F) {
 	for _, c := range controls() {
 		b, err := c.AppendFrame(nil)
