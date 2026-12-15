@@ -31,8 +31,9 @@ func WithTrustedWSS() Option {
 	}
 }
 
-// WithCredentials supplies player credentials when the server requests them
-// during login or recovery. Without a provider the server receives an empty credential.
+// WithCredentials registers a [Credentials] provider for server requests.
+// Without a provider the server receives an empty credential.
+// The provider must not synchronously call Connect or Close on the same client.
 func WithCredentials(fn Credentials) Option {
 	return func(c *Client) error {
 		if fn == nil {

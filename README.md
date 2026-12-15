@@ -45,6 +45,8 @@ c, err := client.New("tcp://127.0.0.1:7111", client.BuiltinHandler{})
 | DATA 压缩 | `server.WithCompression(true)` | 自动协商 LZ4。`client.WithCompression(false)` 可要求双向都使用未压缩 DATA。 |
 | RSA 换钥与 AES-GCM | `server.WithEncryption(true)` | 默认根据 `SERVER_HELLO` 自动换钥。传入 `client.WithServerPublicKey(publicKey)` 可启用严格模式，强制加密并校验网关身份。 |
 
+`WithCredentials` 的回调在登录或恢复握手中同步执行。回调可以读取 `c.Stats()`，但请勿同步调用同一客户端的 `Connect` 或 `Close`，否则可能与握手流程相互等待。
+
 **服务端开启加密**只需 `server.New(listen, handler, server.WithEncryption(true))`。每个实例自动生成一对仅存于内存的 Ed25519 身份密钥，所有监听地址和重连共用这对密钥。重启后身份会改变。
 
 **固定服务端身份**时，单独传入 `server.WithServerKey(privateKey)` 即可开启加密。每次启动时传入同一把 Ed25519 私钥即可保持身份，进程重启后玩家仍需重新登录。

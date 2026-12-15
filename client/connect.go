@@ -51,16 +51,32 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 			c.mu.Unlock()
 			return nil, errors.New("client: call New before Connect")
 		}
-		l := c.current
-		if l == nil {
-			initial, cancel := context.WithCancel(ctx)
-			l = &login{security: c.security, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), base: c.policy.Initial}
-			c.current = l
+		var discard context.CancelFunc
+		if c.current == nil {
+			// WithCancel can call back into the client through the parent
+			// context. Recheck both Close and competing logins afterward.
 			c.mu.Unlock()
-			return c.start(initial, l)
+			initial, cancel := context.WithCancel(ctx)
+			c.mu.Lock()
+			if c.closed {
+				c.mu.Unlock()
+				cancel()
+				return nil, net.ErrClosed
+			}
+			if c.current == nil {
+				l := &login{security: c.security, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), base: c.policy.Initial}
+				c.current = l
+				c.mu.Unlock()
+				return c.start(initial, l)
+			}
+			discard = cancel
 		}
+		l := c.current
 		closed := l.result != nil && l.engine.State() == session.StateClosed
 		c.mu.Unlock()
+		if discard != nil {
+			discard()
+		}
 		if closed {
 			select {
 			case <-l.done:
@@ -97,7 +113,7 @@ func (c *Client) start(ctx context.Context, l *login) (session.Session, error) {
 			err = status.Reason
 		}
 	}
-	l.cancel()
+	cancel := l.cancel
 	l.cancel = nil
 	if err == nil {
 		l.result = l.engine.Session()
@@ -106,6 +122,7 @@ func (c *Client) start(ctx context.Context, l *login) (session.Session, error) {
 		go c.maintain(l)
 	}
 	c.mu.Unlock()
+	cancel()
 	if err != nil {
 		c.finish(l, err)
 	}
@@ -169,15 +186,17 @@ func (c *Client) Close(ctx context.Context) error {
 	c.mu.Lock()
 	c.closed = true
 	l := c.current
-	if l != nil && l.cancel != nil {
-		l.cancel()
-	}
-	c.mu.Unlock()
 	if l == nil {
+		c.mu.Unlock()
 		return nil
 	}
-	if l.result != nil {
-		drainErr := l.result.Close(ctx)
+	cancel, result := l.cancel, l.result
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if result != nil {
+		drainErr := result.Close(ctx)
 		if drainErr == session.ErrWouldBlock {
 			// Replay still needs this caller to return before it can drain.
 			return drainErr

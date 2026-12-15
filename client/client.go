@@ -19,6 +19,9 @@ import (
 	"github.com/invokerw/we-net/transport/ws"
 )
 
+// Credentials supplies player credentials synchronously during login or recovery.
+// The provider may call [Client.Stats], but must not wait for [Client.Connect]
+// or [Client.Close] on the same client. Both can wait for the provider to return.
 type Credentials func(context.Context) ([]byte, error)
 
 // EventHandler handles events for the client's logical sessions.
@@ -63,6 +66,9 @@ type Client struct {
 	handler     EventHandler
 	logger      *slog.Logger
 
+	// mu protects closed, current, totals and login.cancel. It also guards
+	// publication of login.engine, login.result and login.err. When both
+	// locks are needed, acquire Client.mu before Engine.mu.
 	mu      sync.Mutex
 	closed  bool
 	current *login

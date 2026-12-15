@@ -284,6 +284,64 @@ func TestCanceledConnectStopsSingleDialWorker(t *testing.T) {
 	})
 }
 
+type doneHookContext struct {
+	context.Context
+	onDone func()
+}
+
+func (ctx doneHookContext) Done() <-chan struct{} {
+	ctx.onDone()
+	return ctx.Context.Done()
+}
+
+func TestConnectContextReentry(t *testing.T) {
+	for _, tc := range []struct {
+		action  string
+		wantErr error
+		dials   uint64
+	}{
+		{"Close", net.ErrClosed, 0},
+		{"Connect", session.AuthDenied, 1},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				driver := scriptDriver{tcp.New(), func(context.Context, string) (transport.Link, error) {
+					time.Sleep(time.Second) // Keep the other login pending until this caller joins it.
+					return nil, session.AuthDenied
+				}}
+				c, err := New("tcp://test:1", BuiltinHandler{}, WithDriver(driver))
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx := doneHookContext{t.Context(), sync.OnceFunc(func() {
+					// Fail immediately instead of deadlocking on reentry.
+					if !c.mu.TryLock() {
+						t.Error("client mutex held while deriving login context")
+						return
+					}
+					c.mu.Unlock()
+					if tc.action == "Close" {
+						if err := c.Close(t.Context()); err != nil {
+							t.Error(err)
+						}
+						return
+					}
+					go func() {
+						if _, err := c.Connect(t.Context()); err != session.AuthDenied {
+							t.Error("other login", err)
+						}
+					}()
+					synctest.Wait()
+				})}
+				_, err = c.Connect(ctx)
+				if dials := c.Stats().DialAttempts; !errors.Is(err, tc.wantErr) || dials != tc.dials {
+					t.Fatalf("Connect returned %v with %d dials, want %v with %d", err, dials, tc.wantErr, tc.dials)
+				}
+			})
+		})
+	}
+}
+
 func TestConnectWaiterAndClientClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		driver := scriptDriver{tcp.New(), func(ctx context.Context, _ string) (transport.Link, error) {
@@ -307,6 +365,19 @@ func TestConnectWaiterAndClientClose(t *testing.T) {
 		if len(owner) != 0 || c.Stats().DialAttempts != 1 {
 			t.Fatal("waiter affected the shared login", c.Stats())
 		}
+		// The dial is blocked until cancellation. A custom parent context can
+		// run its own cleanup synchronously when the login is canceled.
+		c.mu.Lock()
+		cancelLogin := c.current.cancel
+		c.current.cancel = func() {
+			if c.mu.TryLock() {
+				c.mu.Unlock()
+			} else {
+				t.Error("client mutex held while canceling login")
+			}
+			cancelLogin()
+		}
+		c.mu.Unlock()
 		if err := c.Close(t.Context()); err != nil {
 			t.Fatal(err)
 		}

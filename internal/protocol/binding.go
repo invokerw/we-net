@@ -3,6 +3,7 @@ package protocol
 
 import (
 	"context"
+	"slices"
 
 	"github.com/invokerw/we-net/internal/protocol/secure"
 	"github.com/invokerw/we-net/internal/protocol/wire"
@@ -47,7 +48,7 @@ func ClientBinding(ctx context.Context, link transport.Link, scheme string, poli
 		link.Close()
 		return nil, err
 	}
-	return &Binding{channel: channel, Offer: Offer{Hello: h, WSS: scheme == transport.SchemeWSS}}, nil
+	return &Binding{channel: channel, Hello: h, WSS: scheme == transport.SchemeWSS}, nil
 }
 
 func ServerBinding(ctx context.Context, link transport.Link, scheme string, pool *secure.KeyPool, h secure.Hello) (*Binding, error) {
@@ -63,7 +64,7 @@ func ServerBinding(ctx context.Context, link transport.Link, scheme string, pool
 		link.Close()
 		return nil, err
 	}
-	return &Binding{channel: channel, Offer: Offer{Hello: h, WSS: scheme == transport.SchemeWSS}}, nil
+	return &Binding{channel: channel, Hello: h, WSS: scheme == transport.SchemeWSS}, nil
 }
 
 func (b *Binding) Close() error { return b.channel.Close() }
@@ -103,10 +104,8 @@ func (b *Binding) ReadCandidate(ctx context.Context, expected ...wire.Kind) (wir
 		return wire.Control{}, err
 	}
 	if f.Kind >= wire.Open && f.Kind <= wire.Reject {
-		for _, k := range expected {
-			if f.Kind == k {
-				return f, nil
-			}
+		if slices.Contains(expected, f.Kind) {
+			return f, nil
 		}
 	}
 	return wire.Control{}, wire.ErrInvalidFrame
