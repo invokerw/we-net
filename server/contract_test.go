@@ -29,7 +29,11 @@ var _ interface {
 	Stats() client.Stats
 } = (*client.Client)(nil)
 var _ server.EventHandler = server.BuiltinHandler{}
-var _ client.EventHandler = client.BuiltinHandler{}
+var _ session.EventHandler = server.BuiltinHandler{}
+var _ client.EventHandler = session.BuiltinHandler{}
+var _ interface {
+	OnOpen(context.Context, session.Session)
+} = (session.EventHandler)(nil)
 var _ func(string, client.EventHandler, ...client.Option) (*client.Client, error) = client.New
 
 func TestPublicContract(t *testing.T) {
@@ -40,8 +44,7 @@ func TestPublicContract(t *testing.T) {
 	listen := []string{"tcp://127.0.0.1:0", "ws://127.0.0.1:0/game"}
 	serverHandler := server.BuiltinHandler{}
 	clientHandler := client.BuiltinHandler{}
-	authenticate := func(context.Context, []byte) (server.Principal, error) { return server.Principal{}, nil }
-	s, err := server.New(listen, serverHandler, server.WithAuthenticator(authenticate), server.WithServerKey(key),
+	s, err := server.New(listen, serverHandler, server.WithServerKey(key),
 		server.WithDriver(tcp.New()),
 		server.WithGracePeriod(time.Minute), server.WithLimits(server.DefaultLimits()), server.WithLogger(slog.Default()),
 	)
@@ -50,7 +53,6 @@ func TestPublicContract(t *testing.T) {
 	}
 	endpoint := "wss://localhost:7001/game"
 	c, err := client.New(endpoint, clientHandler, client.WithServerPublicKey(key.Public().(ed25519.PublicKey)),
-		client.WithCredentials(func(context.Context) ([]byte, error) { return nil, nil }),
 		client.WithReconnect(client.ReconnectPolicy{Initial: time.Millisecond, Maximum: time.Second, StableAfter: time.Minute}),
 		client.WithLimits(session.DefaultLimits()), client.WithTLSConfig(&tls.Config{}),
 		client.WithLogger(slog.Default()),
@@ -89,9 +91,6 @@ func TestPublicContract(t *testing.T) {
 		if _, err := client.New(endpoint, h); err == nil {
 			t.Errorf("client.New accepted nil event handler %T", h)
 		}
-	}
-	if _, err := server.New(listen, serverHandler, server.WithAuthenticator(nil)); err == nil {
-		t.Error("server.New accepted a nil authenticator")
 	}
 	for _, invalid := range []ed25519.PrivateKey{nil, {1}, make(ed25519.PrivateKey, 64)} {
 		if _, err := server.New(listen, serverHandler, server.WithServerKey(invalid)); err == nil {

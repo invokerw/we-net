@@ -1,5 +1,7 @@
 # Server 与 Engine 职责迁移
 
+> 本文记录 v4 时期的 Server 与 Engine 重构。后续的接口、认证与报文变更见 [we-net/5](handshake-v5.md)。
+
 迁移基线为 `aac9a62`。保持 `server`、`client`、`session` 公开 API、`we-net/4` 报文和现有重连语义。沿用原有包和每条链路的读写模型。
 
 ## 目标结构

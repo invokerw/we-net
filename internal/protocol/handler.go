@@ -25,12 +25,12 @@ func IsNilHandler(h session.EventHandler) bool {
 type handlerSessionKey struct{}
 
 // Run owns the application receive queue from the first binding
-// to the end of the logical session. Each endpoint supplies its OnOpen call.
-func (d *Dispatcher) Run(s session.Session, h session.EventHandler, onOpen func(context.Context, session.Session)) {
+// to the end of the logical session.
+func (d *Dispatcher) Run(s session.Session, h session.EventHandler) {
 	e := d.engine
 	<-d.started
 	ctx := context.WithValue(e.Lifetime(), handlerSessionKey{}, e)
-	onOpen(ctx, s)
+	h.OnOpen(ctx, s)
 	d.session, d.handler = s, h
 	close(d.handlerReady)
 	var cause error
@@ -72,7 +72,7 @@ func (d *Dispatcher) Run(s session.Session, h session.EventHandler, onOpen func(
 	h.OnClose(s, cause)
 }
 
-// Discard releases events and data for a login closed before publication.
+// Discard releases events and data for a session closed before publication.
 func (d *Dispatcher) Discard() {
 	d.handler = session.BuiltinHandler{}
 	close(d.handlerReady)

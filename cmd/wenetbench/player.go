@@ -87,7 +87,6 @@ func connectPlayer(ctx context.Context, c runConfig, key ed25519.PublicKey, run 
 	opts := []client.Option{
 		client.WithCompression(c.Compression == "lz4"),
 		client.WithLimits(limits),
-		client.WithCredentials(func(context.Context) ([]byte, error) { return credential(run, id), nil }),
 	}
 	if key != nil {
 		opts = append(opts, client.WithServerPublicKey(key))
@@ -113,6 +112,9 @@ func connectPlayer(ctx context.Context, c runConfig, key ed25519.PublicKey, run 
 	dial, cancel := context.WithTimeout(ctx, c.ConnectTimeout)
 	defer cancel()
 	s, err := p.c.Connect(dial)
+	if err == nil {
+		err = s.Send(dial, benchLogin{run, id}.encode())
+	}
 	if err != nil {
 		p.close()
 		return nil, err

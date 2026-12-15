@@ -16,7 +16,7 @@ import (
 )
 
 // The test owns the test signing key. This TCP relay changes only frames
-// selected by the scenario, and records no credentials or resume tokens.
+// selected by the scenario, and records no resume tokens.
 type traceFrame struct {
 	link     int
 	up       bool // client to server

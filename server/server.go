@@ -16,36 +16,29 @@ import (
 	"github.com/invokerw/we-net/transport/drivers"
 )
 
-type Principal struct{ TenantID, PlayerID string }
-type Authenticator func(context.Context, []byte) (Principal, error)
-
 // EventHandler handles server lifecycle events and is shared by all sessions.
 type EventHandler interface {
 	session.EventHandler
 	OnBoot(*Server)
 	OnShutdown(*Server)
-	// OnOpen runs once for the logical session. Anonymous sessions receive a
-	// zero Principal. The context survives recovery and is cancelled at close.
-	OnOpen(ctx context.Context, s session.Session, principal Principal)
 }
 
 // BuiltinHandler can be embedded to implement only the events of interest.
 type BuiltinHandler struct{ session.BuiltinHandler }
 
-func (BuiltinHandler) OnBoot(*Server)                                     {}
-func (BuiltinHandler) OnShutdown(*Server)                                 {}
-func (BuiltinHandler) OnOpen(context.Context, session.Session, Principal) {}
+func (BuiltinHandler) OnBoot(*Server)     {}
+func (BuiltinHandler) OnShutdown(*Server) {}
 
 type serverConfig struct {
-	compression  bool
-	endpoints    []string
-	overrides    []transport.Driver
-	handler      EventHandler
-	authenticate Authenticator
-	encryption   encryptionConfig // used only during New
-	limits       Limits
-	grace        time.Duration
-	logger       *slog.Logger
+	compression bool
+	endpoints   []string
+	overrides   []transport.Driver
+	handler     EventHandler
+
+	encryption encryptionConfig // used only during New
+	limits     Limits
+	grace      time.Duration
+	logger     *slog.Logger
 }
 
 type Server struct {
@@ -67,7 +60,7 @@ type Server struct {
 type Option func(*Server) error
 
 // New creates a server with one handler for all listen endpoints and sessions.
-// By default it accepts anonymous sessions with uncompressed DATA and uses the transport directly.
+// Application login runs after the handshake. Compression and encryption are off by default.
 func New(listen []string, handler EventHandler, opts ...Option) (*Server, error) {
 	if len(listen) == 0 {
 		return nil, errors.New("server: at least one listen endpoint required")

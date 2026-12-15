@@ -42,7 +42,6 @@ type testHandler struct {
 type businessSession struct {
 	session.Session
 	ctx      context.Context
-	p        Principal
 	start    func()
 	messages chan []byte
 	closed   chan error
@@ -51,9 +50,9 @@ type businessSession struct {
 func (s businessSession) Stats() session.Stats { return s.Session.(session.Diagnostics).Stats() }
 
 func (h *testHandler) OnBoot(*Server) { close(h.boot) }
-func (h *testHandler) OnOpen(ctx context.Context, s session.Session, p Principal) {
+func (h *testHandler) OnOpen(ctx context.Context, s session.Session) {
 	start := make(chan struct{})
-	app := businessSession{s, ctx, p, sync.OnceFunc(func() { close(start) }), make(chan []byte), make(chan error, 1)}
+	app := businessSession{s, ctx, sync.OnceFunc(func() { close(start) }), make(chan []byte), make(chan error, 1)}
 	s.SetContext(app)
 	h.sessions <- app
 	// Some tests inspect receive quotas before the application starts consuming.
@@ -98,13 +97,6 @@ type testServer struct {
 
 func startServer(t testing.TB, opts ...Option) *testServer {
 	t.Helper()
-	return startServerWithAuth(t, func(_ context.Context, c []byte) (Principal, error) {
-		return Principal{TenantID: "t", PlayerID: string(c)}, nil
-	}, opts...)
-}
-
-func startServerWithAuth(t testing.TB, authenticate Authenticator, opts ...Option) *testServer {
-	t.Helper()
 	pub, k, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -112,9 +104,6 @@ func startServerWithAuth(t testing.TB, authenticate Authenticator, opts ...Optio
 	d := &testDriver{Driver: tcp.New()}
 	h := &testHandler{boot: make(chan struct{}), sessions: make(chan businessSession, 1)}
 	defaults := []Option{WithServerKey(k), WithDriver(d)}
-	if authenticate != nil {
-		defaults = append(defaults, WithAuthenticator(authenticate))
-	}
 	s, err := New([]string{"tcp://127.0.0.1:0"}, h, append(defaults, opts...)...)
 	if err != nil {
 		t.Fatal(err)
@@ -177,7 +166,7 @@ func (s *testServer) read(t testing.TB, b *protocol.Binding, kind wire.Kind) wir
 func (s *testServer) begin(t testing.TB) (*protocol.Binding, wire.Control) {
 	t.Helper()
 	b := s.dial(t)
-	s.send(t, b, wire.Control{Kind: wire.Open, Mask: wire.AllowNone, MaxPlain: 8192, Credential: []byte("a")})
+	s.send(t, b, wire.Control{Kind: wire.Open, Mask: wire.AllowNone, MaxPlain: 8192})
 	ok := s.read(t, b, wire.OpenOK)
 	return b, ok
 }
@@ -212,7 +201,7 @@ func (s *testServer) openPeerWithFlow(t testing.TB, flags byte) (*protocol.Bindi
 	}
 }
 func resumeRequest(ok wire.Control) wire.Control {
-	return wire.Control{Kind: wire.Resume, SID: ok.SID, Token: ok.Token, Credential: []byte("a")}
+	return wire.Control{Kind: wire.Resume, SID: ok.SID, Token: ok.Token}
 }
 func (s *testServer) reject(t testing.TB, req wire.Control, want session.Reason) {
 	t.Helper()
@@ -234,26 +223,23 @@ func until(t testing.TB, predicate func() bool) {
 	}
 }
 
-func TestAnonymousResumeChecksToken(t *testing.T) {
-	s := startServerWithAuth(t, nil)
+func TestResumeChecksToken(t *testing.T) {
+	s := startServer(t)
 	_, ok, app := s.openPeer(t)
 	req := resumeRequest(ok)
 	req.Token[0] ^= 1
 	s.reject(t, req, session.AuthDenied)
-	if app.p != (Principal{}) || app.Stats().State != session.StateActive {
-		t.Fatal("invalid token disturbed the anonymous session")
+	if app.Stats().State != session.StateActive {
+		t.Fatal("invalid token disturbed the active session")
 	}
 }
 
-func TestAuthenticatedTakeover(t *testing.T) {
+func TestResumeTakeover(t *testing.T) {
 	s := startServer(t)
 	old, ok, app := s.openPeer(t)
 	req := resumeRequest(ok)
 	wrong := req
 	wrong.Token[0] ^= 1
-	s.reject(t, wrong, session.AuthDenied)
-	wrong = req
-	wrong.Credential = []byte("other")
 	s.reject(t, wrong, session.AuthDenied)
 	wrong = req
 	wrong.Ack = 1
@@ -262,7 +248,7 @@ func TestAuthenticatedTakeover(t *testing.T) {
 	wrong.TxAck = 1
 	wrong.TxTried = 2
 	s.reject(t, wrong, session.CursorMismatch)
-	if app.Stats().State != session.StateActive || app.p.PlayerID != "a" {
+	if app.Stats().State != session.StateActive {
 		t.Fatal("rejected candidate disturbed owner")
 	}
 	repl := s.dial(t)
@@ -309,7 +295,7 @@ func TestAuthenticatedTakeover(t *testing.T) {
 	s.reject(t, req, session.SessionGone)
 	until(t, func() bool {
 		v := s.Stats()
-		return v.ResumeAttempts == 8 && v.ResumeSuccesses == 1 && v.ResumeFailures == 7
+		return v.ResumeAttempts == 7 && v.ResumeSuccesses == 1 && v.ResumeFailures == 6
 	})
 }
 
@@ -433,7 +419,7 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 				}
 				limitCtx, cancel := context.WithTimeout(s.ctx, time.Second)
 				defer cancel()
-				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 4, 1}) {
+				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 5, 1}) {
 					t.Fatal("missing SERVER_HELLO", err)
 				}
 				// Withhold KEY_REQ. The original handshake deadline must still apply.
@@ -449,18 +435,14 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 			s.openPeer(t)
 		})
 	}
-	t.Run("authentication deadline", func(t *testing.T) {
-		l := DefaultLimits()
-		l.AuthTimeout = 30 * time.Millisecond
-		l.HandshakeTimeout = time.Second
+	t.Run("resume token redaction", func(t *testing.T) {
 		var logs bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-		authenticate := func(ctx context.Context, _ []byte) (Principal, error) {
-			<-ctx.Done()
-			return Principal{}, errors.New("private provider error")
-		}
-		s := startServerWithAuth(t, authenticate, WithLimits(l), WithLogger(logger))
-		s.reject(t, wire.Control{Kind: wire.Open, Mask: wire.AllowNone, MaxPlain: 8, Credential: []byte("private-credential")}, session.AuthDenied)
+		s := startServer(t, WithLogger(logger))
+		_, ok, _ := s.openPeer(t)
+		req := resumeRequest(ok)
+		copy(req.Token[:], "private-token")
+		s.reject(t, req, session.AuthDenied)
 		if err := s.Shutdown(s.ctx); err != nil {
 			t.Fatal(err)
 		}

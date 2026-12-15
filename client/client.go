@@ -2,7 +2,6 @@
 package client
 
 import (
-	"context"
 	"crypto/tls"
 	"errors"
 	"log/slog"
@@ -19,23 +18,11 @@ import (
 	"github.com/invokerw/we-net/transport/ws"
 )
 
-// Credentials supplies player credentials synchronously during login or recovery.
-// The provider may call [Client.Stats], but must not wait for [Client.Connect]
-// or [Client.Close] on the same client. Both can wait for the provider to return.
-type Credentials func(context.Context) ([]byte, error)
-
 // EventHandler handles events for the client's logical sessions.
-type EventHandler interface {
-	session.EventHandler
-	// OnOpen runs once when the client publishes a new session. Its context
-	// survives link recovery and is cancelled when the logical session ends.
-	OnOpen(ctx context.Context, s session.Session)
-}
+type EventHandler = session.EventHandler
 
 // BuiltinHandler can be embedded to implement only the events of interest.
-type BuiltinHandler struct{ session.BuiltinHandler }
-
-func (BuiltinHandler) OnOpen(context.Context, session.Session) {}
+type BuiltinHandler = session.BuiltinHandler
 
 type Limits = session.Limits
 type ReconnectPolicy struct{ Initial, Maximum, StableAfter time.Duration }
@@ -59,19 +46,19 @@ type Client struct {
 	overrides   []transport.Driver
 	security    secure.ClientPolicy
 	trustedWSS  bool
-	credentials Credentials
-	policy      ReconnectPolicy
-	limits      Limits
-	tls         *tls.Config
-	handler     EventHandler
-	logger      *slog.Logger
 
-	// mu protects closed, current, totals and login.cancel. It also guards
-	// publication of login.engine, login.result and login.err. When both
+	policy  ReconnectPolicy
+	limits  Limits
+	tls     *tls.Config
+	handler EventHandler
+	logger  *slog.Logger
+
+	// mu protects closed, current, totals and current.cancel. It also guards
+	// publication of current.engine, current.result and current.err. When both
 	// locks are needed, acquire Client.mu before Engine.mu.
 	mu      sync.Mutex
 	closed  bool
-	current *login
+	current *logicalSession
 	totals  Stats
 }
 

@@ -28,7 +28,12 @@ type vector struct {
 
 func fixture(t *testing.T) vector {
 	t.Helper()
-	b, err := os.ReadFile("testdata/handshake-v4.json")
+	return readVector(t, "testdata/handshake-v5.json")
+}
+
+func readVector(t *testing.T, path string) vector {
+	t.Helper()
+	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +92,7 @@ func TestInterop(t *testing.T) {
 	v := fixture(t)
 	h, q, a := unhex(t, v.Hello), unhex(t, v.Req), unhex(t, v.Ack)
 	offer, public, err := (&ClientPolicy{Pinned: unhex(t, v.Pinned)}).acceptHello(h)
-	if err != nil || offer != (Hello{Encrypted: true, RequestsCredentials: true, CompressionMask: 3, MaxPlain: 61440, GraceMS: 120000}) {
+	if err != nil || offer != (Hello{Encrypted: true, CompressionMask: 3, MaxPlain: 61440, GraceMS: 120000}) {
 		t.Fatal(offer, err)
 	}
 	priv, err := x509.ParsePKCS8PrivateKey(unhex(t, v.TestPrivateKey))
@@ -189,11 +194,20 @@ func TestToken(t *testing.T) {
 	}
 }
 
+func TestRejectV4BeforeKeyExchange(t *testing.T) {
+	v := readVector(t, "testdata/handshake-v4.json")
+	s := &script{reads: [][]byte{unhex(t, v.Hello)}}
+	policy := ClientPolicy{Pinned: unhex(t, v.Pinned)}
+	if _, _, err := policy.Handshake(t.Context(), s); !errors.Is(err, session.ProtocolError) || len(s.writes) != 0 {
+		t.Fatal("legacy SERVER_HELLO", err, len(s.writes))
+	}
+}
+
 func TestHandshakeRejectsInvalidInput(t *testing.T) {
 	v := fixture(t)
 	h, q, a := unhex(t, v.Hello), unhex(t, v.Req), unhex(t, v.Ack)
 	var policy ClientPolicy
-	for _, i := range []int{0, 2, 3, 4, 5, 6, 8, 12, 15, 47, 100, 471, 503, len(h) - 1} {
+	for _, i := range []int{0, 2, 3, 4, 5, 6, 8, 12, 14, 46, 100, 470, 502, len(h) - 1} {
 		b := bytes.Clone(h)
 		b[i] ^= 1
 		if _, _, err := policy.acceptHello(b); err == nil {
@@ -209,7 +223,7 @@ func TestHandshakeRejectsInvalidInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, value := range map[int]byte{2: 3, 4: 2, 5: 0, 6: 2, 10: 0, 47: 1, 50: 1} {
+	for i, value := range map[int]byte{2: 4, 4: 2, 5: 0, 6: 2, 9: 0, 46: 1, 49: 1} {
 		b := bytes.Clone(plain)
 		b[i] = value
 		if _, _, err := policy.acceptHello(b); !errors.Is(err, session.ProtocolError) {
@@ -290,7 +304,7 @@ func TestKCPStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := s.writes[0]
-	if len(b) != 576 || !bytes.Equal(b[:4], []byte{'W', 'N', 4, 4}) || !bytes.Equal(b[4:], make([]byte, 572)) {
+	if len(b) != 576 || !bytes.Equal(b[:4], []byte{'W', 'N', 5, 4}) || !bytes.Equal(b[4:], make([]byte, 572)) {
 		t.Fatal("invalid START")
 	}
 	for _, i := range []int{0, 2, 3, 4, 575} {
@@ -309,7 +323,7 @@ func TestLostKeyAckDoesNotPermitPlaintextRetry(t *testing.T) {
 	if _, _, err := policy.Handshake(t.Context(), first); !errors.Is(err, io.EOF) || len(first.writes) != 1 {
 		t.Fatal("missing KEY_ACK", err)
 	}
-	plain, _, err := encodeHello(Hello{MaxPlain: 1, CompressionMask: 1, RequestsCredentials: true}, nil)
+	plain, _, err := encodeHello(Hello{MaxPlain: 1, CompressionMask: 1}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

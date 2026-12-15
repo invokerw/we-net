@@ -32,7 +32,7 @@ func (r *sessionRegistry) reconcile(now time.Time) {
 		case v.Offline.IsZero():
 			r.removeOffline(e)
 		default:
-			held := v.Held + int64(unsafe.Sizeof(*e)) + int64(len(e.principal.TenantID)) + int64(len(e.principal.PlayerID))
+			held := v.Held + int64(unsafe.Sizeof(*e))
 			if e.pending == nil { // the first commit also allocated the application handle
 				held += int64(unsafe.Sizeof(serverSession{}))
 			}

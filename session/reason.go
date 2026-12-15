@@ -4,7 +4,7 @@ package session
 type Reason uint16
 
 const (
-	AuthDenied Reason = iota + 1
+	AuthDenied Reason = iota + 1 // invalid session recovery token
 	SessionGone
 	CursorMismatch
 	Incompatible

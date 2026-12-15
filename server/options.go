@@ -23,7 +23,6 @@ type Limits struct {
 	HandshakesPerIP    int
 	Handshakes         int
 	HandshakeTimeout   time.Duration
-	AuthTimeout        time.Duration
 	ControlRate        int
 	ControlBurst       int
 }
@@ -34,8 +33,8 @@ func DefaultLimits() Limits {
 		GlobalSendBytes: 256 << 20, GlobalReceiveBytes: 256 << 20,
 		DetachedBytes: 64 << 20, DetachedSessions: 4096,
 		ConnectionsPerIP: 128, HandshakesPerIP: 8, Handshakes: 256,
-		HandshakeTimeout: 5 * time.Second, AuthTimeout: 2 * time.Second,
-		ControlRate: 256, ControlBurst: 512,
+		HandshakeTimeout: 5 * time.Second,
+		ControlRate:      256, ControlBurst: 512,
 	}
 }
 
@@ -100,18 +99,6 @@ func WithRSAKeyPoolSize(n int) Option {
 	}
 }
 
-// WithAuthenticator enables player authentication on OPEN and RESUME. The
-// verifier decides which credentials to accept, including an empty credential.
-func WithAuthenticator(fn Authenticator) Option {
-	return func(s *Server) error {
-		if fn == nil {
-			return errors.New("server: nil authenticator")
-		}
-		s.authenticate = fn
-		return nil
-	}
-}
-
 func WithDriver(d transport.Driver) Option {
 	return func(s *Server) error { s.overrides = append(s.overrides, d); return nil }
 }
@@ -142,7 +129,7 @@ func WithLimits(l Limits) Option {
 		if l.GlobalSendBytes < 1 || l.GlobalReceiveBytes < int64(l.MaxPlain) || l.DetachedBytes < 0 || l.DetachedSessions < 0 {
 			return errors.New("server: invalid buffer capacity")
 		}
-		if l.ConnectionsPerIP < 1 || l.HandshakesPerIP < 1 || l.Handshakes < 1 || l.HandshakeTimeout <= 0 || l.AuthTimeout <= 0 {
+		if l.ConnectionsPerIP < 1 || l.HandshakesPerIP < 1 || l.Handshakes < 1 || l.HandshakeTimeout <= 0 {
 			return errors.New("server: invalid handshake limit")
 		}
 		if l.ControlRate < 1 || l.ControlBurst < 1 {

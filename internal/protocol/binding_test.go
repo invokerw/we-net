@@ -79,7 +79,7 @@ func testBindings(t *testing.T, key ed25519.PrivateKey) {
 				}
 			}
 			cb, sb, first := connect(t, ctx, clients, ln, ep, key, pool)
-			open := wire.Control{Kind: wire.Open, Mask: wire.AllowNone | wire.AllowLZ4, MaxPlain: 60 * 1024, Credential: []byte("test-player")}
+			open := wire.Control{Kind: wire.Open, Mask: wire.AllowNone | wire.AllowLZ4, MaxPlain: 60 * 1024}
 			if err = cb.WriteControl(ctx, open); err != nil {
 				t.Fatal(err)
 			}
@@ -89,20 +89,20 @@ func testBindings(t *testing.T, key ed25519.PrivateKey) {
 			}
 			writes := first.writes
 			if scheme == "kcp" {
-				if len(writes) == 0 || len(writes[0]) != 576 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 4, 4}) {
+				if len(writes) == 0 || len(writes[0]) != 576 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 5, 4}) {
 					t.Fatal("missing KCP START")
 				}
 				writes = writes[1:]
 			}
 			if key == nil {
-				if len(first.hello) != 51 || len(writes) != 1 || !bytes.Equal(writes[0], frame) {
+				if len(first.hello) != 50 || len(writes) != 1 || !bytes.Equal(writes[0], frame) {
 					t.Fatal("expected only a plaintext OPEN")
 				}
-			} else if len(first.hello) != 569 || len(writes) != 2 || len(writes[0]) != 388 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 4, 2}) || len(writes[1]) != len(frame)+16 || bytes.Contains(writes[1], open.Credential) {
+			} else if len(first.hello) != 568 || len(writes) != 2 || len(writes[0]) != 388 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 5, 2}) || len(writes[1]) != len(frame)+16 || bytes.Contains(writes[1], frame) {
 				t.Fatal("expected KEY_REQ followed by encrypted OPEN")
 			}
 			offer, err := sb.ReadCandidate(ctx, wire.Open, wire.Resume)
-			if err != nil || !bytes.Equal(open.Credential, offer.Credential) {
+			if err != nil || open != offer {
 				t.Fatal("OPEN", err)
 			}
 			compression, err := wire.SelectCompression(offer.Mask, wire.AllowNone|wire.AllowLZ4)
@@ -178,7 +178,7 @@ func connect(t *testing.T, ctx context.Context, clients *transport.Registry, ln 
 			server <- accepted{err: err}
 			return
 		}
-		b, err := protocol.ServerBinding(ctx, l, cd.Scheme(), pool, secure.Hello{CompressionMask: 3, MaxPlain: 8192, RequestsCredentials: true})
+		b, err := protocol.ServerBinding(ctx, l, cd.Scheme(), pool, secure.Hello{CompressionMask: 3, MaxPlain: 8192})
 		server <- accepted{b, err}
 	}()
 	l, err := cd.Dial(ctx, ep)

@@ -1,7 +1,6 @@
 package wire
 
 import (
-	"bytes"
 	"encoding/binary"
 
 	"github.com/invokerw/we-net/session"
@@ -27,7 +26,6 @@ const (
 const (
 	Gap            byte = 2
 	Paused         byte = 4
-	MaxCredential       = 2048
 	maxControlBody      = 4096
 )
 
@@ -62,7 +60,7 @@ func SelectCompression(client, server CompressionMask) (Compression, error) {
 }
 
 // Control carries the fields of one control frame, in host byte order. Only the
-// fields specified for Kind are serialized. DecodeControl owns its credential bytes.
+// fields specified for Kind are serialized.
 type Control struct {
 	Kind           Kind
 	Flags          byte
@@ -76,7 +74,6 @@ type Control struct {
 	MaxPlain       uint32
 	GraceMS        uint32
 	TxAck, TxTried uint64
-	Credential     []byte
 	Reason         session.Reason
 	PingID         uint64
 }
@@ -93,11 +90,11 @@ func (f Control) valid() bool {
 	}
 	switch f.Kind {
 	case Open:
-		return f.Ack == 0 && f.Mask.valid() && validMax(f.MaxPlain) && len(f.Credential) <= MaxCredential
+		return f.Ack == 0 && f.Mask.valid() && validMax(f.MaxPlain)
 	case OpenOK:
 		return f.Ack == 0 && f.Epoch != 0 && f.Compression <= LZ4 && validMax(f.MaxPlain)
 	case Resume:
-		return len(f.Credential) <= MaxCredential && f.TxAck <= f.TxTried
+		return f.TxAck <= f.TxTried
 	case ResumeOK:
 		return f.Epoch > 1 && f.TxAck <= f.TxTried
 	case ResumeDone:
@@ -115,10 +112,6 @@ func (f Control) valid() bool {
 
 func validMax(n uint32) bool { return n >= 1 && n <= MaxPlain }
 
-func appendCredential(dst, b []byte) []byte {
-	return append(binary.BigEndian.AppendUint16(dst, uint16(len(b))), b...)
-}
-
 func (f Control) AppendFrame(dst []byte) ([]byte, error) {
 	if !f.valid() {
 		return dst, ErrInvalidFrame
@@ -129,7 +122,6 @@ func (f Control) AppendFrame(dst []byte) ([]byte, error) {
 	case Open:
 		dst = append(dst, byte(f.Mask))
 		dst = be.AppendUint32(dst, f.MaxPlain)
-		dst = appendCredential(dst, f.Credential)
 	case OpenOK:
 		dst = be.AppendUint64(dst, f.Epoch)
 		dst = append(dst, f.SID[:]...)
@@ -142,7 +134,6 @@ func (f Control) AppendFrame(dst []byte) ([]byte, error) {
 		dst = append(dst, f.Token[:]...)
 		dst = be.AppendUint64(dst, f.TxAck)
 		dst = be.AppendUint64(dst, f.TxTried)
-		dst = appendCredential(dst, f.Credential)
 	case ResumeOK:
 		dst = be.AppendUint64(dst, f.Epoch)
 		dst = be.AppendUint64(dst, f.TxAck)
@@ -168,16 +159,6 @@ func appendHeader(dst []byte, kind, flags byte, seq, ack uint64) []byte {
 	return binary.BigEndian.AppendUint64(dst, ack)
 }
 
-func credential(b []byte) ([]byte, bool) {
-	if len(b) < 2 || len(b)-2 > MaxCredential || int(binary.BigEndian.Uint16(b)) != len(b)-2 {
-		return nil, false
-	}
-	if len(b) == 2 {
-		return nil, true
-	}
-	return bytes.Clone(b[2:]), true
-}
-
 func DecodeControl(frame []byte) (Control, error) {
 	be := binary.BigEndian
 	if len(frame) < headerSize || len(frame) > headerSize+maxControlBody || be.Uint64(frame[2:10]) != 0 {
@@ -187,16 +168,11 @@ func DecodeControl(frame []byte) (Control, error) {
 	b := frame[headerSize:]
 	switch f.Kind {
 	case Open:
-		if len(b) < 7 {
+		if len(b) != 5 {
 			return Control{}, ErrInvalidFrame
 		}
 		f.Mask = CompressionMask(b[0])
 		f.MaxPlain = be.Uint32(b[1:5])
-		var ok bool
-		f.Credential, ok = credential(b[5:])
-		if !ok {
-			return Control{}, ErrInvalidFrame
-		}
 	case OpenOK:
 		if len(b) != 65 {
 			return Control{}, ErrInvalidFrame
@@ -208,18 +184,13 @@ func DecodeControl(frame []byte) (Control, error) {
 		f.MaxPlain = be.Uint32(b[57:61])
 		f.GraceMS = be.Uint32(b[61:65])
 	case Resume:
-		if len(b) < 66 {
+		if len(b) != 64 {
 			return Control{}, ErrInvalidFrame
 		}
 		copy(f.SID[:], b[:16])
 		copy(f.Token[:], b[16:48])
 		f.TxAck = be.Uint64(b[48:56])
 		f.TxTried = be.Uint64(b[56:64])
-		var ok bool
-		f.Credential, ok = credential(b[64:])
-		if !ok {
-			return Control{}, ErrInvalidFrame
-		}
 	case ResumeOK:
 		if len(b) != 24 {
 			return Control{}, ErrInvalidFrame

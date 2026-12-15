@@ -14,9 +14,9 @@ func controls() []Control {
 	id := session.ID{15: 1}
 	token := [32]byte{31: 99}
 	return []Control{
-		{Kind: Open, Mask: AllowNone | AllowLZ4, MaxPlain: 61440, Credential: []byte("player")},
+		{Kind: Open, Mask: AllowNone | AllowLZ4, MaxPlain: 61440},
 		{Kind: OpenOK, Epoch: 1, SID: id, Token: token, Compression: LZ4, MaxPlain: 8192, GraceMS: 120000},
-		{Kind: Resume, Ack: 8, TxAck: 7, TxTried: 9, SID: id, Token: token, Credential: []byte("again")}, {Kind: ResumeOK, Ack: 7, Epoch: 2, TxAck: 6, TxTried: 8},
+		{Kind: Resume, Ack: 8, TxAck: 7, TxTried: 9, SID: id, Token: token}, {Kind: ResumeOK, Ack: 7, Epoch: 2, TxAck: 6, TxTried: 8},
 		{Kind: Ready, Epoch: 1}, {Kind: ReadyOK, Epoch: 1},
 		{Kind: Ready, Ack: 8, Epoch: 2, ReplayEnd: 10}, {Kind: ReadyOK, Ack: 7, Epoch: 2, ReplayEnd: 9},
 		{Kind: ResumeDone, Ack: 10, Epoch: 2}, {Kind: Reject, Reason: session.Busy}, {Kind: Close, Ack: 9, Reason: session.Normal},
@@ -53,6 +53,25 @@ func TestControlFrames(t *testing.T) {
 	}
 }
 
+func TestV5CandidateLengths(t *testing.T) {
+	frames := controls()
+	for _, tc := range []struct {
+		candidate Control
+		size      int
+	}{{frames[0], 23}, {frames[2], 82}} {
+		b, err := tc.candidate.AppendFrame(nil)
+		if err != nil || len(b) != tc.size {
+			t.Fatalf("kind %x length %d, err %v", tc.candidate.Kind, len(b), err)
+		}
+		// Even an empty v4 credential adds two bytes to a candidate.
+		for _, suffix := range [][]byte{{0, 0}, {0, 1, 'x'}} {
+			if _, err := DecodeControl(append(b, suffix...)); !errors.Is(err, ErrInvalidFrame) {
+				t.Fatalf("kind %x accepted v4 suffix %x", tc.candidate.Kind, suffix)
+			}
+		}
+	}
+}
+
 func TestControlFieldValidation(t *testing.T) {
 	open, ok := controls()[0], controls()[1]
 	for _, bad := range []Control{{Kind: ACK, Flags: Gap | Paused}, {Kind: Open, Mask: AllowNone, MaxPlain: MaxPlain + 1}, {Kind: Open, Ack: 1, Mask: AllowNone, MaxPlain: 1}, {Kind: OpenOK, Epoch: 1, MaxPlain: 1, Compression: 2}, {Kind: Resume, TxAck: 1}, {Kind: Ready}, {Kind: Reject, Reason: 99}, {Kind: Kind(0xff)}} {
@@ -60,23 +79,6 @@ func TestControlFieldValidation(t *testing.T) {
 			t.Fatalf("invalid control kind %x accepted", bad.Kind)
 		}
 	}
-	open.Credential = make([]byte, MaxCredential)
-	b, err := open.AppendFrame(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := DecodeControl(b); err != nil {
-		t.Fatal(err)
-	}
-	binary.BigEndian.PutUint16(b[headerSize+5:], 1)
-	if _, err := DecodeControl(b); err == nil {
-		t.Fatal("credential length mismatch accepted")
-	}
-	open.Credential = make([]byte, MaxCredential+1)
-	if _, err := open.AppendFrame(nil); err == nil {
-		t.Fatal("oversize credential accepted")
-	}
-	open.Credential = nil
 	open.Mask = AllowNone
 	if _, err := NegotiatedData(open, ok, true); err == nil {
 		t.Fatal("accepted unoffered algorithm")

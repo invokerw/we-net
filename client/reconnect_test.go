@@ -66,7 +66,7 @@ func (d scriptDriver) Dial(ctx context.Context, ep string) (transport.Link, erro
 	return d.dial(ctx, ep)
 }
 
-func TestSecurityModeMismatchBeforeCredentials(t *testing.T) {
+func TestSecurityModeMismatchBeforeOpen(t *testing.T) {
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -93,11 +93,7 @@ func TestSecurityModeMismatchBeforeCredentials(t *testing.T) {
 			local, remote := pair()
 			defer local.Close()
 			driver := scriptDriver{tcp.New(), func(context.Context, string) (transport.Link, error) { return local, nil }}
-			opts := []Option{WithDriver(driver), WithCredentials(func(context.Context) ([]byte, error) {
-				t.Error("requested credentials after a mode mismatch")
-				return nil, nil
-			})}
-			opts = append(opts, WithServerPublicKey(tc.pinned))
+			opts := []Option{WithDriver(driver), WithServerPublicKey(tc.pinned)}
 			c, err := New("tcp://test:1", BuiltinHandler{}, opts...)
 			if err != nil {
 				t.Fatal(err)
@@ -105,7 +101,7 @@ func TestSecurityModeMismatchBeforeCredentials(t *testing.T) {
 			defer c.Close(ctx)
 			done := make(chan error, 1)
 			go func() {
-				_, err := protocol.ServerBinding(ctx, remote, "tcp", tc.server, secure.Hello{MaxPlain: 1024, CompressionMask: 1, RequestsCredentials: true})
+				_, err := protocol.ServerBinding(ctx, remote, "tcp", tc.server, secure.Hello{MaxPlain: 1024, CompressionMask: 1})
 				remote.Close()
 				done <- err
 			}()
@@ -147,7 +143,7 @@ func TestRetryTiming(t *testing.T) {
 			trace <- attempt{time.Now(), local}
 			go func() {
 				defer remote.Close()
-				b, err := protocol.ServerBinding(ctx, remote, "tcp", pool, secure.Hello{MaxPlain: 1024, GraceMS: 120000, CompressionMask: 1, RequestsCredentials: true})
+				b, err := protocol.ServerBinding(ctx, remote, "tcp", pool, secure.Hello{MaxPlain: 1024, GraceMS: 120000, CompressionMask: 1})
 				if err != nil {
 					return
 				}

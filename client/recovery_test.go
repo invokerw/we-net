@@ -45,7 +45,7 @@ func (d *listenDriver) Listen(ctx context.Context, ep string) (transport.Listene
 
 type serviceHandler struct {
 	*observations
-	open           func(context.Context, session.Session, server.Principal)
+	open           func(context.Context, session.Session)
 	boot, shutdown chan struct{}
 	sessions       chan *observedSession
 	mu             sync.Mutex
@@ -55,11 +55,11 @@ type serviceHandler struct {
 
 func (h *serviceHandler) OnBoot(*server.Server)     { close(h.boot) }
 func (h *serviceHandler) OnShutdown(*server.Server) { close(h.shutdown) }
-func (h *serviceHandler) OnOpen(ctx context.Context, s session.Session, p server.Principal) {
+func (h *serviceHandler) OnOpen(ctx context.Context, s session.Session) {
 	h.calls.Add(1)
 	h.record(s, "OnOpen")
 	if h.open != nil {
-		h.open(ctx, s, p)
+		h.open(ctx, s)
 	}
 	h.sessions <- h.get(s)
 }
@@ -182,10 +182,7 @@ func startService(t *testing.T, ds ...transport.Driver) *service {
 }
 func startKeyedService(t *testing.T, key ed25519.PrivateKey, ds ...transport.Driver) *service {
 	t.Helper()
-	auth := server.WithAuthenticator(func(_ context.Context, credential []byte) (server.Principal, error) {
-		return server.Principal{PlayerID: string(credential)}, nil
-	})
-	return startServiceWithOptions(t, key, nil, []server.Option{auth}, ds...)
+	return startServiceWithOptions(t, key, nil, nil, ds...)
 }
 func startServiceWithOptions(t *testing.T, key ed25519.PrivateKey, configure func(*serviceHandler), options []server.Option, ds ...transport.Driver) *service {
 	t.Helper()
@@ -285,7 +282,6 @@ func newPeer(t *testing.T, svc *service, d *dialDriver, extra ...Option) (*Clien
 	observed := &observations{events: events}
 	opts := []Option{
 		WithDriver(d),
-		WithCredentials(func(context.Context) ([]byte, error) { return []byte("player"), nil }),
 		WithReconnect(ReconnectPolicy{time.Millisecond, 8 * time.Millisecond, time.Second}),
 	}
 	c, err := New(svc.endpoints[d.Scheme()], observed, append(opts, extra...)...)
@@ -494,34 +490,21 @@ func TestTransportRecoveryMatrix(t *testing.T) {
 	wss := ws.NewTLS(ws.WithTLSConfig(&tls.Config{Certificates: cert.TLS.Certificates, RootCAs: roots}))
 	ds := []transport.Driver{tcp.New(), ws.New(), wss, kcp.New()}
 	for _, tc := range []struct {
-		name          string
-		encrypt, auth bool
+		name                 string
+		encrypt, compression bool
 	}{
-		{"AES-GCM/auth", true, true}, {"plaintext/auth", false, true},
-		{"AES-GCM/anonymous", true, false}, {"plaintext/anonymous", false, false},
+		{"AES-GCM/uncompressed", true, false}, {"plaintext/uncompressed", false, false},
+		{"AES-GCM/LZ4", true, true}, {"plaintext/LZ4", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var calls atomic.Int32
 			options := []server.Option{server.WithEncryption(tc.encrypt), server.WithCompression(true)}
-			if tc.auth {
-				options = append(options, server.WithAuthenticator(func(_ context.Context, credential []byte) (server.Principal, error) {
-					calls.Add(1)
-					if string(credential) != "player" {
-						return server.Principal{}, session.AuthDenied
-					}
-					return server.Principal{PlayerID: "player"}, nil
-				}))
-			}
 			svc := startServiceWithOptions(t, nil, nil, options, ds...)
-			testTransportRecovery(t, svc, ds, tc.encrypt, tc.auth)
-			if tc.auth && int(calls.Load()) != 2*len(ds) {
-				t.Fatalf("authenticated %d times across %d logins and resumes", calls.Load(), len(ds))
-			}
+			testTransportRecovery(t, svc, ds, tc.encrypt, tc.compression)
 		})
 	}
 }
 
-func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver, encrypt, auth bool) {
+func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver, encrypt, compression bool) {
 	t.Helper()
 	var identity ed25519.PublicKey
 	for _, driver := range ds {
@@ -529,16 +512,7 @@ func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver, en
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
 			d := &dialDriver{Driver: driver}
-			// Exercise both LZ4 and an explicit opt-out on every transport.
-			compression := !auth
-			opts := []Option{WithCompression(compression)}
-			if !auth {
-				opts = append(opts, WithCredentials(func(context.Context) ([]byte, error) {
-					t.Error("anonymous handshake requested credentials")
-					return nil, session.AuthDenied
-				}))
-			}
-			c, events, observed := newPeer(t, svc, d, opts...)
+			c, events, observed := newPeer(t, svc, d, WithCompression(compression))
 			var opens atomic.Int32
 			observed.onOpen = func(context.Context, session.Session) { opens.Add(1) }
 			originalCalls := svc.h.calls.Load()
@@ -934,7 +908,7 @@ func TestEncryptionMismatchOnResume(t *testing.T) {
 	}
 }
 
-func TestAnonymousOpenAndResume(t *testing.T) {
+func TestBuiltinHandlerOpenAndResume(t *testing.T) {
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -946,15 +920,9 @@ func TestAnonymousOpenAndResume(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
-			principals := make(chan server.Principal, 1)
-			svc := startServiceWithOptions(t, tc.key, func(h *serviceHandler) {
-				h.open = func(_ context.Context, _ session.Session, p server.Principal) { principals <- p }
-			}, nil, tcp.New())
+			svc := startServiceWithOptions(t, tc.key, nil, nil, tcp.New())
 			d := &dialDriver{Driver: tcp.New()}
-			opts := []Option{WithDriver(d), WithCredentials(func(context.Context) ([]byte, error) {
-				t.Error("anonymous server requested credentials")
-				return nil, session.AuthDenied
-			})}
+			opts := []Option{WithDriver(d)}
 			if svc.pub != nil {
 				opts = append(opts, WithServerPublicKey(svc.pub))
 			}
@@ -967,84 +935,53 @@ func TestAnonymousOpenAndResume(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			select {
-			case p := <-principals:
-				if p != (server.Principal{}) {
-					t.Fatalf("anonymous principal %+v", p)
-				}
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
+			if peer := receiveSession(t, ctx, svc.h); peer.ID() != s.ID() || peer.Context() != nil {
+				t.Fatal("unexpected initial server session")
 			}
 			d.cut()
-			waitTrace(t, ctx, "anonymous resume", func() bool { return c.Stats().ResumeSuccesses == 1 })
+			waitTrace(t, ctx, "resume", func() bool { return c.Stats().ResumeSuccesses == 1 })
 			if again, err := c.Connect(ctx); err != nil || again != s {
-				t.Fatal("anonymous session changed", err)
+				t.Fatal("session changed", err)
 			}
 		})
 	}
 }
 
-func TestAuthDeniedOnOpenAndResume(t *testing.T) {
+func TestInvalidTokenEndsRecovery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
-	auth := server.WithAuthenticator(func(_ context.Context, credential []byte) (server.Principal, error) {
-		if string(credential) != "valid" {
-			return server.Principal{}, session.AuthDenied
-		}
-		return server.Principal{PlayerID: "player"}, nil
-	})
-	svc := startServiceWithOptions(t, nil, nil, []server.Option{auth}, tcp.New())
-	ep := svc.endpoints["tcp"]
-	anonymous, err := New(ep, BuiltinHandler{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer anonymous.Close(ctx)
-	if _, err := anonymous.Connect(ctx); !errors.Is(err, session.AuthDenied) || anonymous.Stats().DialAttempts != 1 {
-		t.Fatalf("missing credential: %v, stats %+v", err, anonymous.Stats())
-	}
+	svc := startServiceWithOptions(t, nil, nil, nil, tcp.New())
 	d := &dialDriver{Driver: tcp.New()}
-	o := new(observations)
-	var revoked atomic.Bool
-	c, err := New(ep, o, WithDriver(d), WithCredentials(func(context.Context) ([]byte, error) {
-		if revoked.Load() {
-			return []byte("expired"), nil
-		}
-		return []byte("valid"), nil
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close(ctx)
+	c, _, o := newPeer(t, svc, d)
 	s, err := c.Connect(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	revoked.Store(true)
+	c.mu.Lock()
+	c.current.token[0] ^= 1
+	c.mu.Unlock()
 	d.cut()
-	if err := o.get(s).closeCause(ctx); !errors.Is(err, session.AuthDenied) {
-		t.Fatalf("revoked credential on resume: %v", err)
+	if err := o.get(s).closeCause(ctx); !errors.Is(err, session.AuthDenied) || c.Stats().ResumeAttempts != 1 {
+		t.Fatalf("invalid resume token: %v, stats %+v", err, c.Stats())
 	}
 }
 
 func TestSharedHandlerKeepsPlayerContextAcrossResume(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
-	auth := server.WithAuthenticator(func(_ context.Context, credential []byte) (server.Principal, error) {
-		return server.Principal{PlayerID: string(credential)}, nil
-	})
 	svc := startServiceWithOptions(t, nil, func(h *serviceHandler) {
-		h.open = func(_ context.Context, s session.Session, p server.Principal) {
-			s.SetContext(p)
-		}
-		h.onMessage = func(ctx context.Context, s session.Session, _ []byte) error {
-			p, ok := s.Context().(server.Principal)
-			if !ok {
-				return errors.New("missing player context")
+		h.onMessage = func(ctx context.Context, s session.Session, payload []byte) error {
+			name, loggedIn := s.Context().(string)
+			if !loggedIn {
+				if len(payload) == 0 {
+					return errors.New("missing player name")
+				}
+				s.SetContext(string(payload))
+				return nil
 			}
-			return s.Send(ctx, []byte(p.PlayerID))
+			return s.Send(ctx, []byte(name))
 		}
-	}, []server.Option{auth}, tcp.New())
+	}, nil, tcp.New())
 
 	first := &dialDriver{Driver: tcp.New()}
 	players := make(map[string]*observedSession)
@@ -1055,15 +992,16 @@ func TestSharedHandlerKeepsPlayerContextAcrossResume(t *testing.T) {
 			}
 			s.SetContext(name)
 		}}
-		c, err := New(svc.endpoints["tcp"], h, WithDriver(d), WithCredentials(func(context.Context) ([]byte, error) {
-			return []byte(name), nil
-		}))
+		c, err := New(svc.endpoints["tcp"], h, WithDriver(d))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer c.Close(ctx)
 		s, err := c.Connect(ctx)
 		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Send(ctx, []byte(name)); err != nil {
 			t.Fatal(err)
 		}
 		players[name] = h.get(s)
@@ -1104,7 +1042,7 @@ func TestCloseDeliversQueuedMessages(t *testing.T) {
 				t.Fatal(err)
 			}
 			svc := startServiceWithOptions(t, key, func(h *serviceHandler) {
-				h.open = func(context.Context, session.Session, server.Principal) { <-release }
+				h.open = func(context.Context, session.Session) { <-release }
 				h.onMessage = func(_ context.Context, _ session.Session, payload []byte) error {
 					received = append(received, payload)
 					return nil

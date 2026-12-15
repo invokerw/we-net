@@ -39,7 +39,7 @@ func (h *replayHandler) OnResumeComplete(s session.Session) {
 
 func observeReplay(e *Engine, h *replayHandler) {
 	events := e.Subscribe(nil)
-	go events.Run(e.Session(), h, func(context.Context, session.Session) { h.events = append(h.events, "open") })
+	go events.Run(e.Session(), h)
 }
 
 // Each READY advertises the local receiver. Neither a change to our receiver

@@ -34,8 +34,9 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 		}
 	}()
 	binding, err := protocol.ServerBinding(ctx, link, scheme, s.keys, secure.Hello{
-		RequestsCredentials: s.authenticate != nil, CompressionMask: byte(wire.OfferedCompression(s.compression)),
-		MaxPlain: uint32(s.limits.MaxPlain), GraceMS: uint32(s.grace / time.Millisecond),
+		CompressionMask: byte(wire.OfferedCompression(s.compression)),
+		MaxPlain:        uint32(s.limits.MaxPlain),
+		GraceMS:         uint32(s.grace / time.Millisecond),
 	})
 	if err != nil {
 		return
@@ -50,19 +51,7 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 	if resuming {
 		s.sessions.resumeAttempted()
 	}
-	var principal Principal
-	if s.authenticate != nil {
-		authCtx, stop := context.WithTimeout(ctx, s.limits.AuthTimeout)
-		principal, err = s.authenticate(authCtx, req.Credential)
-		authErr := authCtx.Err()
-		stop()
-		if err != nil || authErr != nil {
-			s.rejectCandidate(ctx, b, session.AuthDenied)
-			return
-		}
-	}
-	req.Credential = nil
-	cand, reply, err := s.sessions.reserve(ctx, cancel, binding.Offer, req, principal)
+	cand, reply, err := s.sessions.reserve(ctx, cancel, binding.Offer, req)
 	if err != nil {
 		s.rejectCandidate(ctx, b, err)
 		return

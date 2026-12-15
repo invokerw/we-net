@@ -16,7 +16,7 @@ import (
 const keySize = 16
 const nonceSize = 12
 
-// ClientPolicy belongs to one logical login. The zero value follows the
+// ClientPolicy belongs to one logical session. The zero value follows the
 // server's offer. A configured or learned pin always requires encryption.
 type ClientPolicy struct {
 	Pinned ed25519.PublicKey

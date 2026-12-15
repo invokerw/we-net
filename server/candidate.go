@@ -19,7 +19,7 @@ type candidate struct {
 	resume bool
 }
 
-func (r *sessionRegistry) reserve(ctx context.Context, cancel context.CancelFunc, offer protocol.Offer, req wire.Control, p Principal) (*candidate, wire.Control, error) {
+func (r *sessionRegistry) reserve(ctx context.Context, cancel context.CancelFunc, offer protocol.Offer, req wire.Control) (*candidate, wire.Control, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.reconcile(time.Now())
@@ -30,13 +30,13 @@ func (r *sessionRegistry) reserve(ctx context.Context, cancel context.CancelFunc
 		return nil, wire.Control{}, err
 	}
 	if req.Kind == wire.Open {
-		return r.open(cancel, offer, req, p)
+		return r.open(cancel, offer, req)
 	}
 	e := r.shard(req.SID)[req.SID]
 	if e == nil {
 		return nil, wire.Control{}, session.SessionGone
 	}
-	if !e.digest.Matches(req.Token) || e.principal != p {
+	if !e.digest.Matches(req.Token) {
 		return nil, wire.Control{}, session.AuthDenied
 	}
 	if err := e.offer.CheckResume(offer, e.compression); err != nil {
@@ -59,7 +59,7 @@ func (r *sessionRegistry) reserve(ctx context.Context, cancel context.CancelFunc
 	return cand, wire.Control{Kind: wire.ResumeOK, Epoch: e.epoch, Ack: cur.Rx, TxAck: cur.TxAck, TxTried: cur.TxTried}, nil
 }
 
-func (r *sessionRegistry) open(cancel context.CancelFunc, offer protocol.Offer, req wire.Control, p Principal) (*candidate, wire.Control, error) {
+func (r *sessionRegistry) open(cancel context.CancelFunc, offer protocol.Offer, req wire.Control) (*candidate, wire.Control, error) {
 	compression, err := wire.SelectCompression(req.Mask, wire.CompressionMask(offer.CompressionMask))
 	if err != nil {
 		return nil, wire.Control{}, session.Incompatible
@@ -81,7 +81,7 @@ func (r *sessionRegistry) open(cancel context.CancelFunc, offer protocol.Offer, 
 	if err != nil {
 		return nil, wire.Control{}, err
 	}
-	e := &entry{engine: eng, digest: digest, principal: p, epoch: 1, offer: offer, compression: compression}
+	e := &entry{engine: eng, digest: digest, epoch: 1, offer: offer, compression: compression}
 	e.candidate = &candidate{entry: e, cancel: cancel}
 	r.register(e)
 	return e.candidate, ok, nil

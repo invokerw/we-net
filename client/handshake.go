@@ -26,7 +26,7 @@ func response(ctx context.Context, b *protocol.Binding, expected wire.Kind) (wir
 	return f, nil
 }
 
-func (c *Client) attempt(ctx context.Context, l *login) (err error) {
+func (c *Client) attempt(ctx context.Context, l *logicalSession) (err error) {
 	resuming := l.engine != nil
 	c.mu.Lock()
 	c.totals.DialAttempts++
@@ -52,25 +52,13 @@ func (c *Client) attempt(ctx context.Context, l *login) (err error) {
 	if err != nil {
 		return err
 	}
-	if resuming {
+	var peer wire.Control
+	if !resuming {
+		peer, err = c.open(handshake, b, l)
+	} else {
 		if err := l.offer.CheckResume(b.Offer, l.compression); err != nil {
 			return err
 		}
-	}
-	var credential []byte
-	if b.RequestsCredentials && c.credentials != nil {
-		credential, err = c.credentials(handshake)
-		if handshake.Err() != nil {
-			return handshake.Err()
-		}
-		if err != nil || len(credential) > wire.MaxCredential {
-			return session.AuthDenied
-		}
-	}
-	var peer wire.Control
-	if !resuming {
-		peer, err = c.open(handshake, b, l, credential)
-	} else {
 		c.mu.Lock()
 		c.totals.ResumeAttempts++
 		c.mu.Unlock()
@@ -81,7 +69,7 @@ func (c *Client) attempt(ctx context.Context, l *login) (err error) {
 				c.mu.Unlock()
 			}
 		}()
-		peer, err = l.resume(handshake, b, credential)
+		peer, err = l.resume(handshake, b)
 	}
 	if err != nil {
 		return err
@@ -111,8 +99,8 @@ func (c *Client) attempt(ctx context.Context, l *login) (err error) {
 	return err
 }
 
-func (c *Client) open(ctx context.Context, b *protocol.Binding, l *login, credential []byte) (wire.Control, error) {
-	req := wire.Control{Kind: wire.Open, Mask: wire.OfferedCompression(c.compression), MaxPlain: uint32(c.limits.MaxPlain), Credential: credential}
+func (c *Client) open(ctx context.Context, b *protocol.Binding, l *logicalSession) (wire.Control, error) {
+	req := wire.Control{Kind: wire.Open, Mask: wire.OfferedCompression(c.compression), MaxPlain: uint32(c.limits.MaxPlain)}
 	if err := b.WriteControl(ctx, req); err != nil {
 		return wire.Control{}, err
 	}
@@ -143,9 +131,9 @@ func (c *Client) open(ctx context.Context, b *protocol.Binding, l *login, creden
 	return ok, nil
 }
 
-func (l *login) resume(ctx context.Context, b *protocol.Binding, credential []byte) (wire.Control, error) {
+func (l *logicalSession) resume(ctx context.Context, b *protocol.Binding) (wire.Control, error) {
 	cur := l.engine.Cursors()
-	req := wire.Control{Kind: wire.Resume, SID: l.engine.ID(), Token: l.token, Credential: credential, Ack: cur.Rx, TxAck: cur.TxAck, TxTried: cur.TxTried}
+	req := wire.Control{Kind: wire.Resume, SID: l.engine.ID(), Token: l.token, Ack: cur.Rx, TxAck: cur.TxAck, TxTried: cur.TxTried}
 	if err := b.WriteControl(ctx, req); err != nil {
 		return wire.Control{}, err
 	}

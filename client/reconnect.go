@@ -9,7 +9,7 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-func (c *Client) backoff(ctx context.Context, l *login) {
+func (c *Client) backoff(ctx context.Context, l *logicalSession) {
 	half := l.base / 2
 	timer := time.NewTimer(half + time.Duration(rand.Int64N(int64(l.base-half)+1)))
 	defer timer.Stop()
@@ -22,7 +22,7 @@ func (c *Client) backoff(ctx context.Context, l *login) {
 
 // Each outage has one deadline, including all backoff and handshake attempts.
 // An initial OPEN has no grace deadline until it has received OPEN_OK.
-func (c *Client) dialWithRetry(ctx context.Context, l *login, delay bool) error {
+func (c *Client) dialWithRetry(ctx context.Context, l *logicalSession, delay bool) error {
 	var cancel context.CancelFunc
 	for {
 		if l.engine != nil && cancel == nil {

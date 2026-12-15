@@ -191,3 +191,40 @@ func TestBenchmark(t *testing.T) {
 		})
 	}
 }
+
+func (s *recordedSends) Close(context.Context) error { return nil }
+
+func TestBenchLogin(t *testing.T) {
+	login := benchLogin{run: 17, player: 1}
+	msg := login.encode()
+	if got, ok := decodeLogin(msg); !ok || got != login {
+		t.Fatal(got, ok)
+	}
+	badVersion := slices.Clone(msg)
+	badVersion[1]--
+	for _, b := range [][]byte{nil, {probeMsg}, msg[:13], append(msg, 0), badVersion} {
+		if _, ok := decodeLogin(b); ok {
+			t.Errorf("accepted malformed login %x", b)
+		}
+	}
+	// A different run or player must never be allowed to start traffic.
+	for _, wrong := range []benchLogin{{17, 2}, {18, 1}} {
+		w := workload{Run: wrong.run, Player: wrong.player, Scenario: "echo", Duration: time.Second, Payload: 64, Batch: 1, Pattern: "mixed", Compression: "none"}
+		if err := w.validate(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := newInbox(2)
+		q.messages <- msg
+		q.messages <- append([]byte{startMsg}, data...)
+		q.OnClose(nil, nil)
+		s := &recordedSends{}
+		new(service).runSession(t.Context(), newBenchSession(s, q))
+		if s.singles != 0 {
+			t.Fatal("accepted mismatched workload", wrong)
+		}
+	}
+}

@@ -70,9 +70,9 @@ type admissionObserver struct {
 	counts chan uint64
 }
 
-func (h *admissionObserver) OnOpen(ctx context.Context, s session.Session, p Principal) {
+func (h *admissionObserver) OnOpen(ctx context.Context, s session.Session) {
 	h.counts <- h.server.Stats().HandshakesInFlight
-	h.EventHandler.OnOpen(ctx, s, p)
+	h.EventHandler.OnOpen(ctx, s)
 }
 
 func TestCommitReleasesSlotBeforeOnOpen(t *testing.T) {

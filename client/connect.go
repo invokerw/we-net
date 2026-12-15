@@ -12,17 +12,17 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// A login owns one logical session from the first dial through all recoveries.
+// A logicalSession owns the client state from the first dial through all recoveries.
 // Closing ready publishes the Connect result. Closing done completes cleanup.
-type login struct {
+type logicalSession struct {
 	cancel      context.CancelFunc
 	ready, done chan struct{}
 	result      session.Session
 	err         error
 
-	security secure.ClientPolicy // persists across all retries of this login
+	security secure.ClientPolicy // persists across all retries of this session
 
-	// OPEN_OK establishes the identity, even if READY_OK is lost.
+	// OPEN_OK establishes the session ID, even if READY_OK is lost.
 	offer       protocol.Offer
 	compression wire.Compression
 	engine      *protocol.Engine
@@ -34,10 +34,11 @@ type login struct {
 	base        time.Duration
 }
 
-// Connect waits for the initial handshake. Concurrent callers share the same
-// login and session. The first caller's context bounds login. Other callers
-// can cancel their own wait without interrupting it. After a session ends,
-// Connect starts a new login at the same endpoint.
+// Connect waits for the initial handshake. Concurrent callers share a session.
+// The first caller's context bounds the handshake. Other callers can cancel
+// their own wait independently. After a session ends, Connect starts a new
+// session at the same endpoint. Application login is handled separately by
+// the caller. Connect may return before OnOpen runs.
 func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -55,7 +56,7 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 		var discard context.CancelFunc
 		if c.current == nil {
 			// WithCancel can call back into the client through the parent
-			// context. Recheck both Close and competing logins afterward.
+			// context. Recheck both Close and competing Connect calls afterward.
 			c.mu.Unlock()
 			initial, cancel := context.WithCancel(ctx)
 			c.mu.Lock()
@@ -65,7 +66,7 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 				return nil, net.ErrClosed
 			}
 			if c.current == nil {
-				l := &login{security: c.security, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), base: c.policy.Initial}
+				l := &logicalSession{security: c.security, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), base: c.policy.Initial}
 				c.current = l
 				c.mu.Unlock()
 				return c.start(initial, l)
@@ -95,7 +96,7 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 	}
 }
 
-func (c *Client) start(ctx context.Context, l *login) (session.Session, error) {
+func (c *Client) start(ctx context.Context, l *logicalSession) (session.Session, error) {
 	err := c.dialWithRetry(ctx, l, false)
 	if err == nil {
 		select {
@@ -119,7 +120,7 @@ func (c *Client) start(ctx context.Context, l *login) (session.Session, error) {
 	if err == nil {
 		l.result = l.engine.Session()
 		close(l.ready)
-		go l.events.Run(l.result, c.handler, c.handler.OnOpen)
+		go l.events.Run(l.result, c.handler)
 		go c.maintain(l)
 	}
 	c.mu.Unlock()
@@ -130,7 +131,7 @@ func (c *Client) start(ctx context.Context, l *login) (session.Session, error) {
 	return l.result, err
 }
 
-func (c *Client) maintain(l *login) {
+func (c *Client) maintain(l *logicalSession) {
 	for {
 		status := l.engine.Status()
 		switch status.State {
@@ -152,7 +153,7 @@ func (c *Client) maintain(l *login) {
 	}
 }
 
-func (c *Client) finish(l *login, err error) {
+func (c *Client) finish(l *logicalSession, err error) {
 	if l.engine != nil {
 		var reason session.Reason
 		if !errors.As(err, &reason) {
@@ -179,7 +180,7 @@ func (c *Client) finish(l *login, err error) {
 	close(l.done)
 }
 
-// Close permanently closes the client. It cancels a pending login or drains
+// Close permanently closes the client. It cancels a pending Connect or drains
 // the published session before waiting for its recovery loop to exit.
 // If Session.Close returns ErrWouldBlock during replay, Close returns that
 // error immediately and the client finishes closing in the background.

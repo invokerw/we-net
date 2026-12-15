@@ -31,19 +31,6 @@ func WithTrustedWSS() Option {
 	}
 }
 
-// WithCredentials registers a [Credentials] provider for server requests.
-// Without a provider the server receives an empty credential.
-// The provider must not synchronously call Connect or Close on the same client.
-func WithCredentials(fn Credentials) Option {
-	return func(c *Client) error {
-		if fn == nil {
-			return errors.New("client: nil credential provider")
-		}
-		c.credentials = fn
-		return nil
-	}
-}
-
 func WithReconnect(p ReconnectPolicy) Option {
 	return func(c *Client) error {
 		if p.Initial <= 0 || p.Maximum < p.Initial || p.StableAfter <= 0 {

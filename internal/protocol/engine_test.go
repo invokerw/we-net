@@ -145,10 +145,17 @@ func messages(n, size int) [][]byte {
 type linkRecorder struct {
 	session.BuiltinHandler
 	events     []string
+	openGate   <-chan struct{}
 	disconnect error
 	closed     error
 }
 
+func (h *linkRecorder) OnOpen(context.Context, session.Session) {
+	if h.openGate != nil {
+		<-h.openGate
+	}
+	h.events = append(h.events, "open")
+}
 func (h *linkRecorder) OnDisconnect(_ session.Session, cause error) {
 	h.events = append(h.events, "disconnect")
 	h.disconnect = cause
@@ -166,10 +173,8 @@ func TestRecoveryEventsWaitForOnOpen(t *testing.T) {
 		h := new(linkRecorder)
 		ready := make(chan struct{})
 		events := e.Subscribe(nil)
-		go events.Run(e.Session(), h, func(context.Context, session.Session) {
-			<-ready
-			h.events = append(h.events, "open")
-		})
+		h.openGate = ready
+		go events.Run(e.Session(), h)
 		startTap(t, e, newTap(), 0, 0)
 		e.Detach()
 		for range 3 {

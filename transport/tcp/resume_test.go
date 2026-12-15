@@ -73,7 +73,7 @@ type resumeHandler struct {
 	messages chan []byte
 }
 
-func (h *resumeHandler) OnOpen(_ context.Context, s session.Session, _ server.Principal) {
+func (h *resumeHandler) OnOpen(_ context.Context, s session.Session) {
 	h.opened <- s
 }
 
@@ -91,10 +91,7 @@ func TestResumePartialTCPWrite(t *testing.T) {
 	}
 	d := &truncateDriver{Driver: tcp.New(), listening: make(chan string, 1), written: make(chan int, 1)}
 	h := &resumeHandler{opened: make(chan session.Session, 1), messages: make(chan []byte, 1)}
-	authenticate := func(context.Context, []byte) (server.Principal, error) {
-		return server.Principal{PlayerID: "player"}, nil
-	}
-	s, err := server.New([]string{"tcp://127.0.0.1:0"}, h, server.WithAuthenticator(authenticate), server.WithServerKey(key), server.WithDriver(d))
+	s, err := server.New([]string{"tcp://127.0.0.1:0"}, h, server.WithServerKey(key), server.WithDriver(d))
 	if err != nil {
 		t.Fatal(err)
 	}

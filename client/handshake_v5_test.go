@@ -66,51 +66,27 @@ func TestOpenMatchesServerHello(t *testing.T) {
 	}
 }
 
-// The second endpoint asks for credentials. A changed offer must be rejected
-// before calling the provider or sending even one session frame to it.
-func TestRecoveryChecksOfferBeforeCredentials(t *testing.T) {
+func TestRecoveryRejectsDowngradeBeforeResume(t *testing.T) {
 	encrypted := startService(t, tcp.New())
-	anonymous := startServiceWithOptions(t, nil, nil, nil, tcp.New())
-	var received atomic.Int32
-	auth := server.WithAuthenticator(func(context.Context, []byte) (server.Principal, error) {
-		received.Add(1)
-		return server.Principal{}, nil
-	})
-	plain := startServiceWithOptions(t, nil, nil, []server.Option{auth}, tcp.New())
-	for _, tc := range []struct {
-		name      string
-		first     *service
-		wantCalls int32
-	}{
-		{"encrypted to plaintext", encrypted, 1}, {"anonymous to authenticated", anonymous, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
-			defer cancel()
-			var redirect atomic.Bool
-			var calls atomic.Int32
-			d := &dialDriver{Driver: scriptDriver{tcp.New(), func(ctx context.Context, ep string) (transport.Link, error) {
-				if redirect.Load() {
-					ep = plain.endpoints["tcp"]
-				}
-				return tcp.New().Dial(ctx, ep)
-			}}}
-			o := new(observations)
-			c, err := New(tc.first.endpoints["tcp"], o, WithDriver(d), WithCredentials(func(context.Context) ([]byte, error) { calls.Add(1); return []byte("player"), nil }))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer c.Close(ctx)
-			s, err := c.Connect(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			redirect.Store(true)
-			d.cut()
-			if cause := o.get(s).closeCause(ctx); !errors.Is(cause, session.EncryptionMismatch) || calls.Load() != tc.wantCalls || received.Load() != 0 || plain.s.Stats().ResumeAttempts != 0 {
-				t.Fatalf("cause %v, credential calls %d, peer attempts %d", cause, calls.Load(), received.Load())
-			}
-		})
+	plain := startServiceWithOptions(t, nil, nil, nil, tcp.New())
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	var redirect atomic.Bool
+	d := &dialDriver{Driver: scriptDriver{tcp.New(), func(ctx context.Context, ep string) (transport.Link, error) {
+		if redirect.Load() {
+			ep = plain.endpoints["tcp"]
+		}
+		return tcp.New().Dial(ctx, ep)
+	}}}
+	c, _, o := newPeer(t, encrypted, d)
+	s, err := c.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redirect.Store(true)
+	d.cut()
+	if cause := o.get(s).closeCause(ctx); !errors.Is(cause, session.EncryptionMismatch) || plain.s.Stats().ResumeAttempts != 0 || c.Stats().ResumeAttempts != 0 {
+		t.Fatalf("cause %v, peer attempts %d", cause, plain.s.Stats().ResumeAttempts)
 	}
 }
 
@@ -149,7 +125,7 @@ func TestServerEncryptionIdentity(t *testing.T) {
 	}
 }
 
-func TestGatewayIdentityAcrossLogins(t *testing.T) {
+func TestGatewayIdentityAcrossSessions(t *testing.T) {
 	first, replacement := startService(t, tcp.New()), startService(t, tcp.New())
 	for _, mode := range []string{"auto", "strict"} {
 		t.Run(mode, func(t *testing.T) {
@@ -162,11 +138,7 @@ func TestGatewayIdentityAcrossLogins(t *testing.T) {
 				}
 				return tcp.New().Dial(ctx, ep)
 			}}}
-			var calls atomic.Int32
-			opts := []Option{WithCredentials(func(context.Context) ([]byte, error) {
-				calls.Add(1)
-				return []byte("player"), nil
-			})}
+			var opts []Option
 			if mode == "strict" {
 				opts = append(opts, WithServerPublicKey(first.pub))
 			}
@@ -177,19 +149,19 @@ func TestGatewayIdentityAcrossLogins(t *testing.T) {
 			}
 			redirect.Store(true)
 			d.cut()
-			if cause := observed.get(old).closeCause(ctx); !errors.Is(cause, session.EncryptionMismatch) || calls.Load() != 1 || replacement.s.Stats().ResumeAttempts != 0 {
-				t.Fatalf("changed gateway on resume: %v, credentials requested %d times", cause, calls.Load())
+			if cause := observed.get(old).closeCause(ctx); !errors.Is(cause, session.EncryptionMismatch) || replacement.s.Stats().ResumeAttempts != 0 {
+				t.Fatal("changed gateway on resume", cause)
 			}
-			// Only an explicit new login can learn a different signing identity.
+			// Only an explicit new session can learn a different signing identity.
 			fresh, err := c.Connect(ctx)
 			if mode == "strict" {
-				if !errors.Is(err, session.EncryptionMismatch) || calls.Load() != 1 {
-					t.Fatal("configured key lost on new login", err)
+				if !errors.Is(err, session.EncryptionMismatch) {
+					t.Fatal("configured key lost on new session", err)
 				}
 				return
 			}
-			if err != nil || fresh.ID() == old.ID() || calls.Load() != 2 {
-				t.Fatal("new login retained old identity", err)
+			if err != nil || fresh.ID() == old.ID() {
+				t.Fatal("new session retained old identity", err)
 			}
 			exchange(t, ctx, fresh, receiveSession(t, ctx, replacement.h), 1)
 		})

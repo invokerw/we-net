@@ -5,14 +5,12 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"strconv"
 	"time"
 
 	"github.com/invokerw/we-net/server"
@@ -21,23 +19,6 @@ import (
 	"github.com/invokerw/we-net/transport/drivers"
 	"github.com/invokerw/we-net/transport/ws"
 )
-
-func credential(run uint64, player uint32) []byte {
-	b := make([]byte, 13)
-	b[0] = benchVersion
-	binary.BigEndian.PutUint64(b[1:], run)
-	binary.BigEndian.PutUint32(b[9:], player)
-	return b
-}
-func identity(run uint64, player uint32) server.Principal {
-	return server.Principal{TenantID: strconv.FormatUint(run, 16), PlayerID: strconv.FormatUint(uint64(player), 10)}
-}
-func benchAuth(_ context.Context, b []byte) (server.Principal, error) {
-	if len(b) != 13 || b[0] != benchVersion {
-		return server.Principal{}, session.AuthDenied
-	}
-	return identity(binary.BigEndian.Uint64(b[1:]), binary.BigEndian.Uint32(b[9:])), nil
-}
 
 type service struct {
 	server.BuiltinHandler
@@ -69,12 +50,12 @@ type serviceSession struct {
 	done chan struct{}
 }
 
-func (h *service) OnOpen(ctx context.Context, s session.Session, p server.Principal) {
+func (h *service) OnOpen(ctx context.Context, s session.Session) {
 	app := &serviceSession{inbox: newInbox(16), done: make(chan struct{})} // one maximum echo batch
 	s.SetContext(app)
 	go func() {
 		defer close(app.done)
-		h.runSession(ctx, p, newBenchSession(s, app.inbox))
+		h.runSession(ctx, newBenchSession(s, app.inbox))
 	}()
 }
 
@@ -88,13 +69,23 @@ func (*service) OnClose(s session.Session, cause error) {
 	<-app.done
 }
 
-func (h *service) runSession(ctx context.Context, p server.Principal, s *benchSession) {
+func (h *service) runSession(ctx context.Context, s *benchSession) {
 	defer func() {
 		closeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		_ = s.Close(closeCtx)
 	}()
-	if p.PlayerID == "0" {
+	loginCtx, cancelLogin := context.WithTimeout(ctx, 5*time.Second)
+	msg, err := s.read(loginCtx)
+	cancelLogin()
+	if err != nil {
+		return
+	}
+	login, ok := decodeLogin(msg)
+	if !ok {
+		return
+	}
+	if login.player == 0 {
 		for {
 			req, err := s.read(ctx)
 			if err != nil || req[0] != probeMsg {
@@ -106,7 +97,7 @@ func (h *service) runSession(ctx context.Context, p server.Principal, s *benchSe
 		}
 	}
 	var w workload
-	if receiveJSON(ctx, s, startMsg, &w) != nil || w.validate() != nil || p != identity(w.Run, w.Player) {
+	if receiveJSON(ctx, s, startMsg, &w) != nil || w.validate() != nil || login != (benchLogin{w.Run, w.Player}) {
 		return
 	}
 	if sendJSON(ctx, s, readyMsg, benchVersion) != nil {
@@ -223,7 +214,7 @@ func serve(ctx context.Context, c serveConfig, ready func([]string), output io.W
 			seen[d.Scheme()] = true
 		}
 	}
-	opts = append(opts, server.WithServerKey(key), server.WithAuthenticator(benchAuth),
+	opts = append(opts, server.WithServerKey(key),
 		server.WithCompression(true), server.WithLimits(c.limits))
 	h.srv, err = server.New(c.listen, h, opts...)
 	if err != nil {

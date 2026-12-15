@@ -3,7 +3,7 @@
 ## 当前版本的补发完成测试
 
 ```sh
-go test -race -count=3 -shuffle=on -run 'Test(ResumeComplete|ResumeDone|Replay|InvalidReplay|TransportRecoveryMatrix|AuthenticatedTakeover|ResumeAcrossDataAndAckCuts)' ./client ./internal/protocol ./server
+go test -race -count=3 -shuffle=on -run 'Test(ResumeComplete|ResumeDone|Replay|InvalidReplay|TransportRecoveryMatrix|ResumeTakeover|ResumeAcrossDataAndAckCuts)' ./client ./internal/protocol ./server
 ```
 
 - [双端回环测试](../client/bidirectional_resume_test.go)在历史深度为 3 时，让双方各排队 4 条新消息。两端都收到累计 ACK 后，暂缓一端的 `OnMessage` 返回，确认新消息仍在队列中。分别在双方尚未完成和仅一端完成时断线，核对恢复后的消息序号、内容和重复计数。
@@ -85,7 +85,7 @@ N=3 RESUME.rx=104 RESUME_OK.rx=42 C->S=[43 44 45] (3) S->C=[105] (1) new=[]/[] r
 
 ## 兼容性
 
-默认配置每端 N=16，正值通过 `ReplayMessages` 分别设置。以下历史测量的两个提交都使用 `we-net/1`。当前 `we-net/4` 需要两端同时升级。测量时将基线与 `d3a23f137e01` 的 `wenetbench` 各编译为独立进程，做 1 玩家、20 条/秒、2 秒、每 500 ms 断链并在 TCP / WS 间轮换的混合版本实测。新客户端连旧服务端、旧客户端连新服务端两组各恢复 4/4 次，各收齐 40 条上行和 40 条回显，缺失、重复、乱序和内容错误均为 0，客户端命令分别用时 3.223 s 和 2.728 s。旧端仍有其在线重传行为，表中的精确补发与整次拒绝用两端均升级的组合验收。[协议与配置边界](design.md#64-流控与预算)
+默认配置每端 N=16，正值通过 `ReplayMessages` 分别设置。以下历史测量的两个提交都使用 `we-net/1`。当前 `we-net/5` 需要两端同时升级。测量时将基线与 `d3a23f137e01` 的 `wenetbench` 各编译为独立进程，做 1 玩家、20 条/秒、2 秒、每 500 ms 断链并在 TCP / WS 间轮换的混合版本实测。新客户端连旧服务端、旧客户端连新服务端两组各恢复 4/4 次，各收齐 40 条上行和 40 条回显，缺失、重复、乱序和内容错误均为 0，客户端命令分别用时 3.223 s 和 2.728 s。旧端仍有其在线重传行为，表中的精确补发与整次拒绝用两端均升级的组合验收。[协议与配置边界](design.md#64-流控与预算)
 
 <details>
 <summary>复现混合版本双进程实测</summary>

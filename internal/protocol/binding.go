@@ -27,7 +27,7 @@ type Offer struct {
 // CheckResume runs on both endpoints before using the old session. The data
 // codec stays fixed even if the server starts offering additional algorithms.
 func (o Offer) CheckResume(next Offer, selected wire.Compression) error {
-	if o.Encrypted != next.Encrypted || o.WSS != next.WSS || o.RequestsCredentials != next.RequestsCredentials {
+	if o.Encrypted != next.Encrypted || o.WSS != next.WSS {
 		return session.EncryptionMismatch
 	}
 	if o.MaxPlain != next.MaxPlain || o.GraceMS != next.GraceMS || next.CompressionMask&(1<<selected) == 0 {

@@ -107,7 +107,7 @@ func (e *Engine) Drain(ctx context.Context, last uint64) error {
 }
 
 // Lifetime is canceled at logical close, including a business Close while a
-// reconnect is blocked in a dial, credential provider or backoff.
+// reconnect is blocked in a dial or backoff.
 func (e *Engine) Lifetime() context.Context {
 	e.mu.Lock()
 	defer e.mu.Unlock()

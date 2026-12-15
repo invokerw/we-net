@@ -8,11 +8,16 @@ import (
 
 type ID [16]byte
 
-// EventHandler contains the events shared by client and server handlers.
+// EventHandler handles one or more logical sessions on either endpoint.
 // OnOpen runs first and OnClose runs last for each logical session. Recovery
 // notifications run in order and can overlap OnMessage. Different sessions
 // can call the same handler concurrently.
 type EventHandler interface {
+	// OnOpen runs once after the first binding, even when established via
+	// RESUME. Its context survives recovery and is cancelled at logical close.
+	// Return before waiting for application replies delivered by OnMessage.
+	OnOpen(ctx context.Context, s Session)
+
 	// OnMessage receives one decoded payload, which the application may retain
 	// or modify. Returning an error ends the session and passes it to OnClose.
 	OnMessage(ctx context.Context, s Session, payload []byte) error
@@ -24,7 +29,7 @@ type EventHandler interface {
 	OnReconnect(s Session)
 	// OnResumeComplete follows OnReconnect once both peers have successfully
 	// handled all messages through their replay boundaries. An interrupted
-	// recovery has no completion event. Initial login only calls OnOpen.
+	// recovery has no completion event. The initial binding only calls OnOpen.
 	OnResumeComplete(s Session)
 	// OnClose runs once when an opened session ends, including failed recovery.
 	// A normal close has a nil cause.
@@ -34,6 +39,7 @@ type EventHandler interface {
 // BuiltinHandler provides the default implementations shared by both endpoints.
 type BuiltinHandler struct{}
 
+func (BuiltinHandler) OnOpen(context.Context, Session)                  {}
 func (BuiltinHandler) OnMessage(context.Context, Session, []byte) error { return nil }
 func (BuiltinHandler) OnClose(Session, error)                           {}
 func (BuiltinHandler) OnDisconnect(Session, error)                      {}

@@ -15,7 +15,6 @@ import (
 type entry struct {
 	engine      *protocol.Engine
 	pending     *protocol.Dispatcher // until the first successful commit
-	principal   Principal
 	digest      secure.TokenDigest
 	offer       protocol.Offer
 	compression wire.Compression
@@ -77,9 +76,7 @@ func (r *sessionRegistry) startHandler(e *entry) {
 	e.pending = nil
 	r.handlers.Go(func() {
 		s := newServerSession(e.engine, r)
-		events.Run(s, r.handler, func(ctx context.Context, handle session.Session) {
-			r.handler.OnOpen(ctx, handle, e.principal)
-		})
+		events.Run(s, r.handler)
 		s.registry.Store(nil)
 		// An evicted entry can still have a retiring writer holding quota.
 		// Join it before the server publishes OnShutdown.

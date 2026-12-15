@@ -1,6 +1,8 @@
 # we-net/4 链路握手与恢复
 
-[Go 客户端和服务端](design.md#52-链路握手)只使用 `we-net/4`。下文的网关指接收 `transport.Link` 并持有会话的 `server.Server`。一个网关可监听多个地址，每个客户端仍只重拨自己的原地址。
+> 本文归档了旧版握手。当前实现和升级步骤见 [we-net/5](handshake-v5.md)。
+
+当时的 Go 客户端和服务端只使用 `we-net/4`。下文的网关指接收 `transport.Link` 并持有会话的 `server.Server`。一个网关可监听多个地址，每个客户端仍只重拨自己的原地址。
 
 网关先用一条 `SERVER_HELLO` 下发配置。客户端默认自动适配。配置 `WithServerPublicKey` 后启用严格模式，强制加密并校验网关身份。两条路径随后都用 `OPEN` 报告本地能力，或用 `RESUME` 报告已有会话的收发进度。这样明文路径省去了单独的客户端 Hello，公钥通知也合并到了网关的首条消息里。
 
@@ -157,7 +159,7 @@ record  = AES-128-GCM.Seal(key, nonce, 完整会话帧, AAD=T || nonce)
 
 两端需要配套发布，升级后新建会话。`we-net/3` 会等待初始独立 ACK，并拒绝携带 `Paused` 的 READY 和 READY_OK。`we-net/4` 在链路握手阶段检查版本，不自动回退。可运行 `go test -count=1 ./...` 和 `go test -race -count=1 ./...` 验证。
 
-[跨语言向量](../internal/protocol/secure/testdata/handshake-v4.json)由 [Node.js 脚本](../internal/protocol/secure/testdata/generate.mjs)生成。二进制字段为十六进制，`up` 和 `down` 依次给出计数器 0、1、2²⁰−1、2²⁰ 的密文。`testPrivateKey` 是公开的测试专用 PKCS#8 私钥，禁止用于部署。
+[跨语言向量](../internal/protocol/secure/testdata/handshake-v4.json)由当时的 Node.js 脚本生成。二进制字段为十六进制，`up` 和 `down` 依次给出计数器 0、1、2²⁰−1、2²⁰ 的密文。`testPrivateKey` 是公开的测试专用 PKCS#8 私钥，禁止用于部署。
 
 | 改动位置 | 验收要点 |
 | --- | --- |

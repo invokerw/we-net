@@ -138,7 +138,7 @@ func (e *Engine) RecvBatch(ctx context.Context, dst []wire.Received) (int, error
 }
 
 // ReleaseReceived gives up the receive queue when its dispatcher exits or
-// when an initial login ends before it publishes a dispatcher.
+// when an initial handshake ends before it publishes a dispatcher.
 func (e *Engine) ReleaseReceived() {
 	e.mu.Lock()
 	defer e.mu.Unlock()

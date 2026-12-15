@@ -9,7 +9,7 @@ import (
 )
 
 // Control and measurement records are application messages, carried by the
-// same authenticated session as the traffic under test.
+// same logical session as the traffic under test.
 const (
 	startMsg byte = iota + 1
 	readyMsg
@@ -20,10 +20,30 @@ const (
 	resultMsg
 	probeMsg
 	sampleMsg
+	loginMsg
 )
-const benchVersion = 2
+const benchVersion = 3
 const headerBytes = 21
 const maxPayload = 60 * 1024
+
+// The first application record identifies the run and role. Player zero is
+// the monitor. This consistency check assumes a trusted benchmark network.
+type benchLogin struct {
+	run    uint64
+	player uint32
+}
+
+func (l benchLogin) encode() []byte {
+	b := binary.BigEndian.AppendUint64([]byte{loginMsg, benchVersion}, l.run)
+	return binary.BigEndian.AppendUint32(b, l.player)
+}
+
+func decodeLogin(b []byte) (benchLogin, bool) {
+	if len(b) != 14 || b[0] != loginMsg || b[1] != benchVersion {
+		return benchLogin{}, false
+	}
+	return benchLogin{binary.BigEndian.Uint64(b[2:]), binary.BigEndian.Uint32(b[10:])}, true
+}
 
 type workload struct {
 	Run         uint64        `json:"run"`

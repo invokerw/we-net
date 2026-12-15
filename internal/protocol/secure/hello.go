@@ -22,13 +22,13 @@ const (
 	keyAck      = 3
 	start       = 4
 	headerSize  = 4
-	helloPrefix = headerSize + 3 + 4 + 4 + 32
+	helloPrefix = headerSize + 2 + 4 + 4 + 32
 	rsaSize     = 3072 / 8
 	derSize     = 422 // PKIX RSA-3072, e = 65537
-	helloDomain = "we-net/4 hello"
+	helloDomain = "we-net/5 hello"
 )
 
-func header(kind byte) []byte { return []byte{'W', 'N', 4, kind} }
+func header(kind byte) []byte { return []byte{'W', 'N', 5, kind} }
 
 // KCP requires a client write before the server can accept the link. The
 // entire padded record must arrive before the server signs its response.
@@ -51,9 +51,9 @@ func ReadStart(ctx context.Context, link RecordLink) error {
 
 // Hello contains the server's fixed settings, excluding per-link randomness.
 type Hello struct {
-	Encrypted, RequestsCredentials bool
-	CompressionMask                byte
-	MaxPlain, GraceMS              uint32
+	Encrypted         bool
+	CompressionMask   byte
+	MaxPlain, GraceMS uint32
 }
 
 func (h Hello) valid() bool {
@@ -111,12 +111,9 @@ func encodeHello(h Hello, pool *KeyPool) ([]byte, *rsa.PrivateKey, error) {
 	b := make([]byte, helloPrefix)
 	copy(b, header(serverHello))
 	b[5] = h.CompressionMask
-	if h.RequestsCredentials {
-		b[6] = 1
-	}
-	binary.BigEndian.PutUint32(b[7:], h.MaxPlain)
-	binary.BigEndian.PutUint32(b[11:], h.GraceMS)
-	rand.Read(b[15:])
+	binary.BigEndian.PutUint32(b[6:], h.MaxPlain)
+	binary.BigEndian.PutUint32(b[10:], h.GraceMS)
+	rand.Read(b[14:])
 	if pool == nil {
 		return append(b, 0, 0, 0, 0), nil, nil
 	}
@@ -135,11 +132,11 @@ func encodeHello(h Hello, pool *KeyPool) ([]byte, *rsa.PrivateKey, error) {
 }
 
 func (p *ClientPolicy) acceptHello(b []byte) (Hello, *rsa.PublicKey, error) {
-	if len(b) < helloPrefix+4 || !bytes.HasPrefix(b, header(serverHello)) || b[4] > 1 || b[6] > 1 {
+	if len(b) < helloPrefix+4 || !bytes.HasPrefix(b, header(serverHello)) || b[4] > 1 {
 		return Hello{}, nil, session.ProtocolError
 	}
-	h := Hello{Encrypted: b[4] == 1, CompressionMask: b[5], RequestsCredentials: b[6] == 1,
-		MaxPlain: binary.BigEndian.Uint32(b[7:]), GraceMS: binary.BigEndian.Uint32(b[11:])}
+	h := Hello{Encrypted: b[4] == 1, CompressionMask: b[5],
+		MaxPlain: binary.BigEndian.Uint32(b[6:]), GraceMS: binary.BigEndian.Uint32(b[10:])}
 	if !h.valid() {
 		return Hello{}, nil, session.ProtocolError
 	}
