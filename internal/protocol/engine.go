@@ -2,7 +2,6 @@ package protocol
 
 import (
 	"context"
-	"errors"
 	"net"
 	"sync"
 	"time"
@@ -25,37 +24,27 @@ var _ ActiveLink = (*Binding)(nil)
 // Engine owns one endpoint of both ordered streams. The mutex is the commit
 // point for enqueue, acknowledgement, quota accounting and binding changes.
 type Engine struct {
-	mu                     sync.Mutex
-	id                     session.ID
-	appContext             any
-	limits                 session.Limits
-	codec                  *wire.DataCodec
-	sendBudget, recvBudget *Budget
-	state                  session.State
-	reason                 session.Reason
-	active                 *activeBinding
-	running                int // includes retired bindings finishing I/O
-	idle                   notification
-	lifecycle              lifecycle
-	drainReason            session.Reason
+	mu          sync.Mutex
+	id          session.ID
+	appContext  any
+	codec       *wire.DataCodec
+	state       session.State
+	reason      session.Reason
+	active      *activeBinding
+	running     int // includes retired bindings finishing I/O
+	idle        notification
+	lifecycle   lifecycle
+	events      *Dispatcher
+	changes     *Changes
+	drainReason session.Reason
 
-	tx                       []*sendEntry
-	txLast, txTried, txAck   uint64
-	txFloor                  uint64 // the ring owns (txFloor, txLast]
+	tx sendBuffer
+	rx recvBuffer
+
 	reservedRx, reservedLast uint64 // promises made before READY
 	replayPending            bool   // preserve the cutoff across interrupted replay
 	deferredLast             uint64 // tail released by the last completion, pinned until ACK
-	sendBytes, inflightBytes int
-	entries                  int // includes ring entries pinned by retiring writers
-	sendChanged              notification
-	ackChanged               notification
-
-	recv              []wire.Received
-	rx, handled       uint64 // contiguous admission and successful OnMessage return
-	queued, recvBytes int
-	paused            bool
-	recvChanged       notification
-	stats             session.Stats
+	stats                    session.Stats
 }
 
 func NewEngine(id session.ID, limits session.Limits, codec *wire.DataCodec, sendBudget, recvBudget *Budget) (*Engine, error) {
@@ -80,10 +69,9 @@ func NewEngine(id session.ID, limits session.Limits, codec *wire.DataCodec, send
 		return nil, session.Incompatible
 	}
 	return &Engine{
-		id: id, limits: limits, codec: codec, state: session.StateOpening,
-		sendBudget: sendBudget, recvBudget: recvBudget,
-		tx:   make([]*sendEntry, max(limits.SendMessages, limits.ReplayMessages)),
-		recv: make([]wire.Received, limits.ReceiveMessages),
+		id: id, codec: codec, state: session.StateOpening,
+		tx: newSendBuffer(limits, sendBudget),
+		rx: newRecvBuffer(limits, recvBudget),
 	}, nil
 }
 
@@ -94,15 +82,6 @@ func (e *Engine) State() session.State {
 	return e.state
 }
 
-// Cursors is the coherent snapshot used by the endpoint's binding handshake.
-type Cursors struct{ TxLast, TxTried, TxAck, Rx uint64 }
-
-func (e *Engine) Cursors() Cursors {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return Cursors{e.txLast, e.txTried, e.txAck, e.rx}
-}
-
 func (e *Engine) Stats() session.Stats {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -111,11 +90,11 @@ func (e *Engine) Stats() session.Stats {
 
 func (e *Engine) statsLocked() session.Stats {
 	s := e.stats
-	s.State, s.CloseReason, s.Enqueued = e.state, e.reason, e.txLast
-	s.Acked, s.Received = e.txAck, e.rx
-	s.SendBufBytes, s.RecvBufBytes = uint64(e.sendBytes), uint64(e.recvBytes)
+	s.State, s.CloseReason, s.Enqueued = e.state, e.reason, e.tx.last
+	s.Acked, s.Received = e.tx.ack, e.rx.received
+	s.SendBufBytes, s.RecvBufBytes = uint64(e.tx.bytes), uint64(e.rx.bytes)
 	if e.state != session.StateClosed {
-		s.Inflight = e.txTried - e.txAck
+		s.Inflight = e.tx.tried - e.tx.ack
 	}
 	if e.active != nil {
 		s.RTT = e.active.srtt
@@ -126,78 +105,6 @@ func (e *Engine) statsLocked() session.Stats {
 // Activate binds a link without a READY exchange, assuming both directions open.
 func (e *Engine) Activate(link ActiveLink, peerRx uint64) error {
 	return e.Commit(link, wire.Control{Ack: peerRx}, wire.Control{}, time.Time{})
-}
-
-// Ready reports the current receive flow and the outbound tail frozen by Reserve.
-// Keep this snapshot until Commit, even if the application consumes more DATA.
-func (e *Engine) Ready(kind wire.Kind, epoch uint64) wire.Control {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	// Global receive quota may have become available while detached.
-	e.resumeReceive(nil)
-	f := wire.Control{Kind: kind, Epoch: epoch, Ack: e.rx, Flags: e.recvFlags()}
-	if e.state == session.StateResuming {
-		f.ReplayEnd = e.reservedLast
-	}
-	return f
-}
-
-// Commit publishes the peer's cursor and receive flow. The client has already
-// sent its local READY. The server must write its local READY_OK before DATA.
-func (e *Engine) Commit(link ActiveLink, peer, local wire.Control, deadline time.Time) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.state == session.StateClosed {
-		return e.reason
-	}
-	if e.active != nil {
-		return session.Busy
-	}
-	if link == nil {
-		return errors.New("protocol: nil active link")
-	}
-	peerRx := peer.Ack
-	if peerRx < e.txAck || peerRx > e.txTried || peerRx < e.txFloor {
-		return session.CursorMismatch
-	}
-	var replayEnd uint64
-	switch e.state {
-	case session.StateResuming:
-		if peerRx != e.reservedRx || peer.ReplayEnd < e.rx {
-			return session.CursorMismatch
-		}
-		if peer.Epoch <= 1 {
-			return session.ProtocolError
-		}
-		replayEnd = e.reservedLast
-	case session.StateDetached:
-		if e.replayPending || peerRx < e.resumeFloor() {
-			return session.CursorMismatch
-		}
-		replayEnd = e.txLast
-	}
-	e.acknowledge(peerRx)
-	b := newActiveBinding(link, e.rx, peerRx, replayEnd)
-	b.peerPaused = peer.Flags == wire.Paused
-	if local.Kind == wire.ReadyOK {
-		b.first, b.firstDeadline = local, deadline
-	}
-	// A dequeue between Ready and Commit can reopen a paused receiver while
-	// there is no writer to notify. Only advertise again if the snapshot changed.
-	b.ackNow = local.Flags != e.recvFlags()
-	e.active = b
-	if e.state == session.StateResuming {
-		b.epoch, b.peerReplayEnd = peer.Epoch, peer.ReplayEnd
-		e.transition(session.StateRecovering, nil)
-		// Wake pre-existing capacity waiters, including an in-flight handler.
-		e.sendChanged.wake()
-	} else {
-		e.transition(session.StateActive, nil)
-	}
-	e.resumeReceive(b)
-	e.running++
-	go e.run(b)
-	return nil
 }
 
 // Detach fences the current reader, writer and timer before interrupting I/O.
@@ -245,18 +152,13 @@ func (e *Engine) finish(reason session.Reason, deliverReceived bool) {
 	}
 	e.reason = reason
 	e.transition(session.StateClosed, reason)
-	for _, item := range e.tx {
-		if item != nil {
-			e.releaseEntry(item)
-		}
+	e.tx.discard()
+	if !deliverReceived || e.rx.queued == 0 {
+		e.rx.discard()
 	}
-	e.tx, e.inflightBytes = nil, 0
-	if !deliverReceived || e.queued == 0 {
-		e.discardReceived()
-	}
-	e.sendChanged.wake()
-	e.recvChanged.wake()
-	e.ackChanged.wake()
+	e.tx.changed.wake()
+	e.rx.changed.wake()
+	e.tx.ackChanged.wake()
 	if b := e.active; b != nil {
 		b.closeBy = time.Now().Add(closeGrace)
 		wake(b.writer)

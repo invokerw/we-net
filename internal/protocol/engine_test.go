@@ -165,12 +165,11 @@ func TestRecoveryEventsWaitForOnOpen(t *testing.T) {
 		defer e.Close(t.Context())
 		h := new(linkRecorder)
 		ready := make(chan struct{})
-		e.Observe(func() {
-			go e.RunHandler(h, func(context.Context, session.Session) {
-				<-ready
-				h.events = append(h.events, "open")
-			})
-		}, nil, nil, nil)
+		events := e.Subscribe(nil)
+		go events.Run(e.Session(), h, func(context.Context, session.Session) {
+			<-ready
+			h.events = append(h.events, "open")
+		})
 		startTap(t, e, newTap(), 0, 0)
 		e.Detach()
 		for range 3 {
@@ -808,7 +807,7 @@ func TestConcurrentBatchSequences(t *testing.T) {
 		}
 		seen[first] = true
 		for seq := first; seq < first+3; seq++ {
-			if id := e.tx[e.txSlot(seq)].payload[0]; id != byte(i+1) {
+			if id := e.tx.lookup(seq).payload[0]; id != byte(i+1) {
 				t.Fatal(i, seq, id)
 			}
 		}
@@ -883,12 +882,12 @@ func TestRollingReplayStorage(t *testing.T) {
 			t.Fatal(first, err)
 		}
 		for i, seq := range []uint64{11, 12, 13} {
-			if item := e.tx[e.txSlot(seq)]; item.seq != seq || item.payload[0] != byte(i+3) {
+			if item := e.tx.lookup(seq); item.seq != seq || item.payload[0] != byte(i+3) {
 				t.Fatalf("wrong history slot at %d", seq)
 			}
 		}
-		if e.txFloor != 10 || e.entries != 3 || quota.Used() != 6 || e.Stats().Acked != 7 {
-			t.Fatal(e.txFloor, e.entries, e.Stats(), quota.Used())
+		if e.tx.floor != 10 || e.tx.entries != 3 || quota.Used() != 6 || e.Stats().Acked != 7 {
+			t.Fatal(e.tx.floor, e.tx.entries, e.Stats(), quota.Used())
 		}
 		if _, err := e.Reserve(wire.Control{Ack: 7}); !errors.Is(err, session.CursorMismatch) || e.State() != session.StateDetached {
 			t.Fatal(err, e.State())
@@ -907,8 +906,8 @@ func TestReplayCapacityNegotiation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close(t.Context())
-	if e.limits.ReplayMessages != session.DefaultReplayMessages {
-		t.Fatal(e.limits)
+	if e.tx.history != session.DefaultReplayMessages {
+		t.Fatal(e.tx.history)
 	}
 	l.ReplayMessages = -1
 	if err := l.Validate(); err == nil {
@@ -924,8 +923,8 @@ func TestReplayCapacityNegotiation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer other.Close(t.Context())
-	if other.limits.ReplayMessages != 2 {
-		t.Fatal(other.limits)
+	if other.tx.history != 2 {
+		t.Fatal(other.tx.history)
 	}
 }
 

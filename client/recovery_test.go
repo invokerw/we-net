@@ -862,15 +862,9 @@ func TestShutdownBeforeConnectReturns(t *testing.T) {
 	// Connect still owns this candidate and no application handler exists.
 	c.mu.Lock()
 	l := c.current
-	c.mu.Unlock()
 	release := make(chan struct{})
-	l.engine.Observe(func() {
-		select {
-		case <-release:
-		case <-ctx.Done():
-		}
-		close(l.notified)
-	}, nil, nil, nil)
+	l.notified = release
+	c.mu.Unlock()
 	close(sendReady)
 	receiveSession(t, ctx, a.h)
 	if err := a.s.Shutdown(ctx); err != nil {

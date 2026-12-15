@@ -75,12 +75,17 @@ var errControlLimit = errors.New("server: control rate exceeded")
 // Only the candidate reader, followed by the active reader, uses this bucket.
 type limitedBinding struct {
 	*protocol.Binding
+	admitted               *admittedLink
 	rate, capacity, tokens float64
 	last                   time.Time
 }
 
-func newLimitedBinding(b *protocol.Binding, l Limits) *limitedBinding {
-	return &limitedBinding{b, float64(l.ControlRate), float64(l.ControlBurst), float64(l.ControlBurst), time.Now()}
+func newLimitedBinding(b *protocol.Binding, link *admittedLink, l Limits) *limitedBinding {
+	return &limitedBinding{
+		Binding: b, admitted: link,
+		rate: float64(l.ControlRate), capacity: float64(l.ControlBurst),
+		tokens: float64(l.ControlBurst), last: time.Now(),
+	}
 }
 func (b *limitedBinding) control() error {
 	now := time.Now()

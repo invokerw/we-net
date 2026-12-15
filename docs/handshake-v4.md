@@ -163,5 +163,5 @@ record  = AES-128-GCM.Seal(key, nonce, 完整会话帧, AAD=T || nonce)
 | --- | --- |
 | `internal/protocol/secure` 与 `binding.go` | 固定向量验证签名、OAEP 标签、GCM、两个方向的密钥和第 2²⁰ 条记录前后。验证签名篡改、重连更换身份、重放旧请求和修改标签时的拒绝行为。 |
 | `client/handshake.go`、`server/handshake.go` | 明文只下发一次配置，首个会话请求直接携带本地信息。加密时只有 `KEY_REQ`、`KEY_ACK` 增加一次往返。匿名跳过凭据回调，要求加密时在验签和换钥完成前不取凭据、不发令牌。 |
-| `server/registry.go`、`client/connect.go` | 首次登录及恢复均检查保护模式。验证换钥途中断开、`READY_OK` 丢失、挂起时追加消息、历史不足、恢复后续发和旧链路迟到事件。 |
+| `server/candidate.go`、`client/handshake.go`、`internal/protocol/recovery.go` | 首次登录及恢复均检查保护模式。验证换钥途中断开、`READY_OK` 丢失、挂起时追加消息、历史不足、恢复后续发和旧链路迟到事件。 |
 | TCP、WS、WSS、KCP | 每种传输覆盖明文与加密、启用与关闭认证、LZ4 交集与拒绝压缩。验证 KCP 无首包互等，首轮下发受限，重拨仍使用原端点。 |

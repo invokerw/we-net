@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"math"
 	"slices"
 	"sync"
 	"time"
@@ -37,44 +36,32 @@ func (BuiltinHandler) OnBoot(*Server)                                     {}
 func (BuiltinHandler) OnShutdown(*Server)                                 {}
 func (BuiltinHandler) OnOpen(context.Context, session.Session, Principal) {}
 
-type Stats struct {
-	ActiveSessions     uint64 `json:"active_sessions"`
-	DetachedSessions   uint64 `json:"detached_sessions"`
-	DetachedBytes      uint64 `json:"detached_bytes"`
-	HandshakesInFlight uint64 `json:"handshakes_in_flight"`
-	SendBufBytes       uint64 `json:"send_buf_bytes"`
-	RecvBufBytes       uint64 `json:"recv_buf_bytes"`
-	ResumeAttempts     uint64 `json:"resume_attempts"`
-	ResumeSuccesses    uint64 `json:"resume_successes"`
-	ResumeFailures     uint64 `json:"resume_failures"`
-	DetachedEvictions  uint64 `json:"detached_evictions"`
-	Retransmits        uint64 `json:"retransmits"`
-	Duplicates         uint64 `json:"duplicates"`
+type serverConfig struct {
+	compression  bool
+	endpoints    []string
+	overrides    []transport.Driver
+	handler      EventHandler
+	authenticate Authenticator
+	encryption   encryptionConfig // used only during New
+	limits       Limits
+	grace        time.Duration
+	logger       *slog.Logger
 }
 
 type Server struct {
-	compression            bool
-	endpoints              []string
-	overrides              []transport.Driver
-	registry               *transport.Registry
-	handler                EventHandler
-	authenticate           Authenticator
-	encryption             encryptionConfig // used only during New
-	keys                   *secure.KeyPool
-	limits                 Limits
-	grace                  time.Duration
-	logger                 *slog.Logger
-	mu                     sync.Mutex // orders candidate reservation, READY, eviction and shutdown
-	serving, stopping      bool
-	acceptCtx              context.Context
-	stopAccept             context.CancelFunc
-	drainCtx               context.Context
-	done                   chan struct{}
-	workers, handlers      sync.WaitGroup
-	admission              admission
-	sessions               sessionRegistry
-	sendBudget, recvBudget *protocol.Budget
-	totals                 Stats
+	serverConfig
+	drivers *transport.Registry
+	keys    *secure.KeyPool
+
+	mu                sync.Mutex // service startup and shutdown
+	serving, stopping bool
+	acceptCtx         context.Context
+	stopAccept        context.CancelFunc
+	drainCtx          context.Context
+	done              chan struct{}
+	workers           sync.WaitGroup
+	admission         admission
+	sessions          sessionRegistry
 }
 
 type Option func(*Server) error
@@ -88,13 +75,13 @@ func New(listen []string, handler EventHandler, opts ...Option) (*Server, error)
 	if protocol.IsNilHandler(handler) {
 		return nil, errors.New("server: nil event handler")
 	}
-	s := &Server{
+	s := &Server{serverConfig: serverConfig{
 		endpoints: slices.Clone(listen),
 		handler:   handler,
 		limits:    DefaultLimits(),
 		grace:     120 * time.Second,
 		logger:    slog.Default(),
-	}
+	}}
 	for _, opt := range opts {
 		if opt == nil {
 			return nil, errors.New("server: nil option")
@@ -107,7 +94,7 @@ func New(listen []string, handler EventHandler, opts ...Option) (*Server, error)
 	if err != nil {
 		return nil, err
 	}
-	s.registry = registry
+	s.drivers = registry
 	for _, ep := range s.endpoints {
 		if _, err := registry.Lookup(ep); err != nil {
 			return nil, err
@@ -120,10 +107,8 @@ func New(listen []string, handler EventHandler, opts ...Option) (*Server, error)
 	}
 	s.acceptCtx, s.stopAccept = context.WithCancel(context.Background())
 	s.done = make(chan struct{})
-	s.sessions.init(s.grace)
+	s.sessions.init(s.limits, s.grace, s.handler)
 	s.admission.ips = make(map[string]*ipUsage)
-	s.sendBudget = protocol.NewBudget(int(min(s.limits.GlobalSendBytes, int64(math.MaxInt))))
-	s.recvBudget = protocol.NewBudget(int(min(s.limits.GlobalReceiveBytes, int64(math.MaxInt))))
 	return s, nil
 }
 

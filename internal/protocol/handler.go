@@ -24,13 +24,15 @@ func IsNilHandler(h session.EventHandler) bool {
 // their own OnMessage return. The same context survives link replacement.
 type handlerSessionKey struct{}
 
-// RunHandler owns the application receive queue from the first binding
+// Run owns the application receive queue from the first binding
 // to the end of the logical session. Each endpoint supplies its OnOpen call.
-func (e *Engine) RunHandler(h session.EventHandler, onOpen func(context.Context, session.Session)) {
+func (d *Dispatcher) Run(s session.Session, h session.EventHandler, onOpen func(context.Context, session.Session)) {
+	e := d.engine
+	<-d.started
 	ctx := context.WithValue(e.Lifetime(), handlerSessionKey{}, e)
-	s := e.Session()
 	onOpen(ctx, s)
-	e.enableRecoveryEvents(h)
+	d.session, d.handler = s, h
+	close(d.handlerReady)
 	var cause error
 	for {
 		// The queue reports the protocol close reason. The lifetime context is
@@ -58,26 +60,21 @@ func (e *Engine) RunHandler(h session.EventHandler, onOpen func(context.Context,
 		}
 		// An admitted message can still be running when its link is replaced.
 		// Track successful processing for the lifetime of the logical session.
-		e.handled = msg.Seq
-		if b := e.active; e.state == session.StateRecovering && e.handled == b.peerReplayEnd {
+		e.rx.handled = msg.Seq
+		if b := e.active; e.state == session.StateRecovering && e.rx.handled == b.peerReplayEnd {
 			wake(b.writer)
 		}
 		e.mu.Unlock()
 	}
 	e.ReleaseReceived()
-	<-e.lifecycle.notificationsDone
-	e.lifecycle.handler = nil
+	<-d.notificationsDone
+	d.handler, d.session = nil, nil
 	h.OnClose(s, cause)
 }
 
-func (e *Engine) enableRecoveryEvents(h session.EventHandler) {
-	e.lifecycle.handler = h
-	close(e.lifecycle.handlerReady)
-}
-
-// DiscardHandler releases pending events and data for a client login that
-// ended before Connect published its session. RunHandler will never start.
-func (e *Engine) DiscardHandler() {
-	e.enableRecoveryEvents(session.BuiltinHandler{})
-	e.ReleaseReceived()
+// Discard releases events and data for a login closed before publication.
+func (d *Dispatcher) Discard() {
+	d.handler = session.BuiltinHandler{}
+	close(d.handlerReady)
+	d.engine.ReleaseReceived()
 }

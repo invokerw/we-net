@@ -39,6 +39,8 @@
 
 ## 2. 分层与目录
 
+服务端的握手提交、逻辑会话、物理链路与回调分工见 [Server 与 Engine 职责迁移](server-engine-migration.md)。
+
 ```mermaid
 flowchart TD
     Game[游戏业务] --> S[server]
@@ -82,8 +84,15 @@ we-net/
 │   └── reason.go           # 关闭与拒绝原因
 ├── server/
 │   ├── server.go
-│   ├── registry.go         # SessionID 索引
+│   ├── serve.go            # 监听、接入与停服
+│   ├── admission.go        # 连接与握手名额、控制帧限速
 │   ├── handshake.go        # 握手与身份校验
+│   ├── candidate.go        # OPEN / RESUME 预留、提交和放弃
+│   ├── registry.go         # 会话索引、首次启动、冻结与排空
+│   ├── offline.go          # 挂起计费与淘汰
+│   ├── expiry.go           # 到期时间索引
+│   ├── session.go          # 服务端发送和同步配额检查
+│   ├── stats.go            # 服务统计
 │   └── options.go
 ├── client/
 │   ├── client.go
@@ -95,10 +104,16 @@ we-net/
 │   ├── engine.go           # 逻辑会话和链路绑定
 │   ├── session.go          # 暴露给应用的会话句柄
 │   ├── handler.go          # 按序交付业务消息
+│   ├── events.go           # 首次激活与恢复事件派发
+│   ├── changes.go          # 跨会话的状态变更集合
 │   ├── active.go           # 活动链路的读写循环
-│   ├── lifecycle.go        # 状态变化、恢复与停服
-│   ├── sendbuf.go
-│   ├── recvbuf.go
+│   ├── timer.go            # 心跳、超时和延迟 ACK
+│   ├── inbound.go          # 入站帧校验、接收与 ACK 处理
+│   ├── outbound.go         # 出站帧选择、准备与写入结果
+│   ├── lifecycle.go        # 状态变化、快照与停服
+│   ├── recovery.go         # 游标、预留、绑定提交与重放完成
+│   ├── sendbuf.go          # 发送窗口、队列与历史
+│   ├── recvbuf.go          # 接收队列与流控
 │   ├── wire/
 │   └── secure/
 ├── cmd/example/echo/       # 单进程回显示例

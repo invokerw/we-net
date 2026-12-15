@@ -21,10 +21,10 @@ func (b *activeBinding) rto() time.Duration {
 	return min(3*time.Second, max(200*time.Millisecond, 2*b.srtt+ackDelay))
 }
 
-func (e *Engine) resetRTO(b *activeBinding, now time.Time) {
+func (b *activeBinding) resetRTO(now time.Time) {
 	b.timeouts = 0
 	b.rtoStart = time.Time{}
-	if !b.peerPaused && e.txAck < b.sent {
+	if !b.peerPaused && b.engine.tx.ack < b.sent {
 		b.rtoStart = now
 	}
 	wake(b.timer)
@@ -32,7 +32,8 @@ func (e *Engine) resetRTO(b *activeBinding, now time.Time) {
 
 // One timer drives ACK delay, the oldest unacknowledged DATA, flow probes and
 // liveness. It can fence a stalled write without waiting for network I/O.
-func (e *Engine) timerLoop(b *activeBinding) {
+func (b *activeBinding) timerLoop() {
+	e := b.engine
 	t := time.NewTimer(idleTimeout)
 	defer t.Stop()
 	for {

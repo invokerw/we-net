@@ -10,13 +10,14 @@ import (
 // and optional capabilities are visible to event handlers and Connect callers.
 type applicationSession struct{ engine *Engine }
 
-var (
-	_ session.Session     = applicationSession{}
-	_ session.BatchSender = applicationSession{}
-	_ session.Diagnostics = applicationSession{}
-)
+// Handle exposes application capabilities without leaking the engine.
+type Handle interface {
+	session.Session
+	session.BatchSender
+	session.Diagnostics
+}
 
-func (e *Engine) Session() session.Session { return applicationSession{e} }
+func (e *Engine) Session() Handle { return applicationSession{e} }
 
 func (s applicationSession) ID() session.ID { return s.engine.ID() }
 
@@ -53,7 +54,7 @@ func (s applicationSession) Stats() session.Stats {
 	defer e.mu.Unlock()
 	stats := e.statsLocked()
 	if e.state != session.StateClosed {
-		stats.AckChanged = e.ackChanged.watch()
+		stats.AckChanged = e.tx.ackChanged.watch()
 	}
 	return stats
 }
@@ -66,15 +67,15 @@ func (s applicationSession) Close(ctx context.Context) error {
 	first := e.drainReason == 0
 	if first {
 		e.drainReason = session.Normal
-		e.sendChanged.wake()
+		e.tx.changed.wake()
 	}
-	last := e.txLast
+	last := e.tx.last
 	// An OnMessage drain can depend on its own return, either directly for
 	// deferred DATA or through the other peer's receive window. Callers can
 	// replace the callback context, so never wait indefinitely in this case.
 	// Before READY we do not yet know the peer's replay boundary.
-	needsHandler := e.state != session.StateRecovering || e.handled < e.active.peerReplayEnd
-	blocked := e.state != session.StateClosed && e.replayPending && last > e.txAck &&
+	needsHandler := e.state != session.StateRecovering || e.rx.handled < e.active.peerReplayEnd
+	blocked := e.state != session.StateClosed && e.replayPending && last > e.tx.ack &&
 		needsHandler && (fromHandler || !bounded)
 	e.mu.Unlock()
 	if blocked && ctx.Err() == nil {

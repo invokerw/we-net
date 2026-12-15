@@ -2,82 +2,94 @@ package protocol
 
 import (
 	"context"
-	"time"
+	"unsafe"
 
 	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 )
 
-func (e *Engine) recvSlot(seq uint64) uint64 { return (seq - 1) % uint64(len(e.recv)) }
+// recvBuffer tracks two watermarks across bindings. Admission advances
+// received, while only successful OnMessage returns advance handled.
+// All mutable fields are protected by Engine.mu.
+type recvBuffer struct {
+	ring               []wire.Received
+	budget             *Budget
+	maxPlain, maxBytes int
+	received, handled  uint64
+	queued, bytes      int
+	paused             bool
+	changed            notification
+}
 
-func (e *Engine) recvFlags() byte {
-	if e.paused {
+func newRecvBuffer(l session.Limits, budget *Budget) recvBuffer {
+	return recvBuffer{ring: make([]wire.Received, l.ReceiveMessages), budget: budget, maxPlain: l.MaxPlain, maxBytes: l.ReceiveBytes}
+}
+
+func (rx *recvBuffer) held() int64 {
+	return int64(cap(rx.ring))*int64(unsafe.Sizeof(wire.Received{})) + int64(rx.bytes)
+}
+
+func (rx *recvBuffer) slot(seq uint64) uint64 { return (seq - 1) % uint64(len(rx.ring)) }
+
+func (rx *recvBuffer) flags() byte {
+	if rx.paused {
 		return wire.Paused
 	}
 	return 0
 }
 
-func (b *activeBinding) advertise() {
-	b.ackNow = true
-	wake(b.writer)
-}
-
-func (e *Engine) receive(b *activeBinding, m wire.Received, now time.Time) bool {
-	if m.Seq <= e.rx {
-		e.stats.Duplicates++
-		b.advertise()
-		return true
-	}
-	if e.paused {
-		b.advertise()
-		return false
-	}
-	// The low watermark leaves space for one maxPlain record whenever open.
+// The low watermark leaves space for one maxPlain record whenever open.
+func (rx *recvBuffer) append(m wire.Received) bool {
 	n := cap(m.Payload)
-	if n > e.limits.ReceiveBytes-e.recvBytes || e.queued == len(e.recv) {
-		e.paused = true
-	} else if ok, _ := e.recvBudget.check(n, true); !ok {
-		e.paused = true
-	}
-	if e.paused {
-		b.advertise()
-		wake(b.timer)
+	if n > rx.maxBytes-rx.bytes || rx.queued == len(rx.ring) {
+		rx.paused = true
 		return false
 	}
-	e.recv[e.recvSlot(m.Seq)] = m
-	e.rx = m.Seq
-	e.queued++
-	e.recvBytes += n
-	e.recvChanged.wake()
-	e.paused = e.limits.ReceiveBytes-e.recvBytes < e.limits.MaxPlain || e.queued == len(e.recv)
-	if e.paused || e.rx-b.advertised >= ackEvery {
-		b.advertise()
-	} else if b.ackBy.IsZero() {
-		b.ackBy = now.Add(ackDelay)
-		wake(b.timer)
+	if ok, _ := rx.budget.check(n, true); !ok {
+		rx.paused = true
+		return false
 	}
+	rx.ring[rx.slot(m.Seq)] = m
+	rx.received = m.Seq
+	rx.queued++
+	rx.bytes += n
+	rx.changed.wake()
+	rx.paused = rx.maxBytes-rx.bytes < rx.maxPlain || rx.queued == len(rx.ring)
 	return true
 }
 
-// resumeReceive returns the global notification only when it is the remaining
-// constraint. A local dequeue wakes the timer to install this subscription.
-func (e *Engine) resumeReceive(b *activeBinding) <-chan struct{} {
-	if !e.paused {
+func (rx *recvBuffer) resume() <-chan struct{} {
+	bytes, slots := rx.maxBytes, len(rx.ring)
+	if bytes-rx.bytes < max(rx.maxPlain, bytes-bytes/2) || slots-rx.queued < slots-slots/2 {
 		return nil
 	}
-	bytes, slots := e.limits.ReceiveBytes, e.limits.ReceiveMessages
-	if bytes-e.recvBytes < max(e.limits.MaxPlain, bytes-bytes/2) || slots-e.queued < slots-slots/2 {
-		return nil
-	}
-	if ok, changed := e.recvBudget.check(e.limits.MaxPlain, false); !ok {
+	if ok, changed := rx.budget.check(rx.maxPlain, false); !ok {
 		return changed
 	}
-	e.paused = false
-	e.recvChanged.wake()
-	if b != nil {
-		b.advertise()
-	}
+	rx.paused = false
+	rx.changed.wake()
 	return nil
+}
+
+func (rx *recvBuffer) pop(dst []wire.Received) int {
+	n := min(len(dst), rx.queued)
+	released := 0
+	for i := range n {
+		slot := rx.slot(rx.received - uint64(rx.queued) + 1)
+		// Decode gave the queue sole ownership. Transfer the payload to the consumer.
+		dst[i] = rx.ring[slot]
+		released += cap(dst[i].Payload)
+		rx.ring[slot] = wire.Received{}
+		rx.queued--
+	}
+	rx.bytes -= released
+	rx.budget.release(released)
+	return n
+}
+
+func (rx *recvBuffer) discard() {
+	rx.budget.release(rx.bytes)
+	rx.ring, rx.bytes, rx.queued = nil, 0, 0
 }
 
 func (e *Engine) Recv(ctx context.Context) (wire.Received, error) {
@@ -96,13 +108,13 @@ func (e *Engine) RecvBatch(ctx context.Context, dst []wire.Received) (int, error
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		if e.queued != 0 {
+		if e.rx.queued != 0 {
 			break
 		}
 		if e.state == session.StateClosed {
 			return 0, e.reason
 		}
-		ch := e.recvChanged.watch()
+		ch := e.rx.changed.watch()
 		e.mu.Unlock()
 		select {
 		case <-ch:
@@ -110,24 +122,13 @@ func (e *Engine) RecvBatch(ctx context.Context, dst []wire.Received) (int, error
 		}
 		e.mu.Lock()
 	}
-	n := min(len(dst), e.queued)
-	released := 0
-	for i := range n {
-		slot := e.recvSlot(e.rx - uint64(e.queued) + 1)
-		// Decode gave the queue sole ownership. Transfer the payload to the consumer.
-		dst[i] = e.recv[slot]
-		released += cap(dst[i].Payload)
-		e.recv[slot] = wire.Received{}
-		e.queued--
-	}
-	e.recvBytes -= released
+	n := e.rx.pop(dst)
 	e.storageChanged()
-	e.recvBudget.release(released)
 	if e.state == session.StateClosed {
-		if e.queued == 0 {
-			e.recv = nil
+		if e.rx.queued == 0 {
+			e.rx.ring = nil
 		}
-	} else if e.paused {
+	} else if e.rx.paused {
 		e.resumeReceive(e.active)
 		if e.active != nil {
 			wake(e.active.timer)
@@ -141,10 +142,5 @@ func (e *Engine) RecvBatch(ctx context.Context, dst []wire.Received) (int, error
 func (e *Engine) ReleaseReceived() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.discardReceived()
-}
-
-func (e *Engine) discardReceived() {
-	e.recvBudget.release(e.recvBytes)
-	e.recv, e.recvBytes, e.queued = nil, 0, 0
+	e.rx.discard()
 }

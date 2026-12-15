@@ -38,9 +38,8 @@ func (h *replayHandler) OnResumeComplete(s session.Session) {
 }
 
 func observeReplay(e *Engine, h *replayHandler) {
-	e.Observe(func() {
-		go e.RunHandler(h, func(context.Context, session.Session) { h.events = append(h.events, "open") })
-	}, nil, nil, nil)
+	events := e.Subscribe(nil)
+	go events.Run(e.Session(), h, func(context.Context, session.Session) { h.events = append(h.events, "open") })
 }
 
 // Each READY advertises the local receiver. Neither a change to our receiver
@@ -182,7 +181,7 @@ func TestReplayWakesBlockedHandlerAndRejectsFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 		old.data(1, nil)
-		if e.Stats().Received != 1 || e.handled != 0 {
+		if e.Stats().Received != 1 || e.rx.handled != 0 {
 			t.Fatal(e.Stats())
 		}
 		p := newTap()

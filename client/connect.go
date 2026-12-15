@@ -29,7 +29,8 @@ type login struct {
 	token       [32]byte
 	epoch       uint64
 	grace       time.Duration
-	notified    chan struct{}
+	events      *protocol.Dispatcher
+	notified    <-chan struct{}
 	base        time.Duration
 }
 
@@ -118,7 +119,7 @@ func (c *Client) start(ctx context.Context, l *login) (session.Session, error) {
 	if err == nil {
 		l.result = l.engine.Session()
 		close(l.ready)
-		go l.engine.RunHandler(c.handler, c.handler.OnOpen)
+		go l.events.Run(l.result, c.handler, c.handler.OnOpen)
 		go c.maintain(l)
 	}
 	c.mu.Unlock()
@@ -159,7 +160,7 @@ func (c *Client) finish(l *login, err error) {
 		}
 		l.engine.End(context.Background(), reason)
 		if l.result == nil {
-			l.engine.DiscardHandler()
+			l.events.Discard()
 		}
 		l.token = [32]byte{}
 	}

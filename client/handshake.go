@@ -135,8 +135,8 @@ func (c *Client) open(ctx context.Context, b *protocol.Binding, l *login, creden
 	l.token, l.epoch = ok.Token, ok.Epoch
 	l.offer, l.compression = b.Offer, selected
 	l.grace = time.Duration(ok.GraceMS) * time.Millisecond
-	l.notified = make(chan struct{})
-	e.Observe(func() { close(l.notified) }, nil, nil, nil)
+	l.events = e.Subscribe(nil)
+	l.notified = l.events.Started()
 	c.mu.Lock()
 	l.engine = e
 	c.mu.Unlock()

@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"sync"
-	"time"
 
 	"github.com/invokerw/we-net/transport"
 )
@@ -24,7 +22,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.mu.Unlock()
 		return errors.New("server: already serving")
 	}
-	if s.registry == nil {
+	if s.drivers == nil {
 		s.mu.Unlock()
 		return errors.New("server: call New before Serve")
 	}
@@ -40,7 +38,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	var earlyClose, sharedSockets []transport.Listener
 	var serveErr error
 	for _, ep := range s.endpoints {
-		driver, _ := s.registry.Lookup(ep)
+		driver, _ := s.drivers.Lookup(ep)
 		ln, err := driver.Listen(s.acceptCtx, ep)
 		if err != nil {
 			serveErr = err
@@ -56,7 +54,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	booted := serveErr == nil && s.acceptCtx.Err() == nil
 	if booted {
 		s.handler.OnBoot(s)
-		s.workers.Go(s.reap)
+		s.workers.Go(func() { s.sessions.reap(s.acceptCtx) })
 		failures := make(chan error, len(listeners))
 		for _, ln := range listeners {
 			s.workers.Go(func() { failures <- s.accept(ln.Listener, ln.scheme) })
@@ -82,7 +80,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		ln.Close()
 	}
 	if booted {
-		s.handlers.Wait()
+		s.sessions.handlers.Wait()
 		s.handler.OnShutdown(s)
 	}
 	s.mu.Lock()
@@ -121,12 +119,8 @@ func (s *Server) beginShutdown(ctx context.Context) {
 	}
 	s.stopping = true
 	s.drainCtx = ctx
+	s.sessions.freeze()
 	s.stopAccept()
-	for _, shard := range s.sessions.shards {
-		for _, e := range shard {
-			e.engine.Freeze()
-		}
-	}
 	if !s.serving {
 		close(s.done)
 	}
@@ -135,18 +129,8 @@ func (s *Server) beginShutdown(ctx context.Context) {
 func (s *Server) finishSessions() {
 	s.mu.Lock()
 	ctx := s.drainCtx
-	var draining sync.WaitGroup
-	for _, shard := range s.sessions.shards {
-		for _, e := range shard {
-			last := e.engine.Freeze()
-			draining.Go(func() { e.engine.Drain(ctx, last) })
-		}
-	}
 	s.mu.Unlock()
-	draining.Wait()
-	s.mu.Lock()
-	s.reconcile(time.Now())
-	s.mu.Unlock()
+	s.sessions.drain(ctx)
 }
 
 // Shutdown freezes outgoing queues and drains active bindings until ctx ends.

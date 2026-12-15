@@ -2,9 +2,9 @@ package server
 
 import (
 	"context"
+	"math"
 	"sync"
 	"time"
-	"unsafe"
 
 	"github.com/invokerw/we-net/internal/protocol"
 	"github.com/invokerw/we-net/internal/protocol/secure"
@@ -14,6 +14,7 @@ import (
 
 type entry struct {
 	engine      *protocol.Engine
+	pending     *protocol.Dispatcher // until the first successful commit
 	principal   Principal
 	digest      secure.TokenDigest
 	offer       protocol.Offer
@@ -26,172 +27,104 @@ type entry struct {
 	index      int // -1 while absent from the offline heap
 }
 
+// mu serializes reservation, READY, eviction and freeze. It can nest
+// Engine.mu. No operation here needs to take Server.mu.
 type sessionRegistry struct {
+	mu                     sync.Mutex
+	stopping               bool
+	handler                EventHandler
+	handlers               sync.WaitGroup
+	limits                 Limits
+	grace                  time.Duration
+	sendBudget, recvBudget *protocol.Budget
+	totals                 Stats
+
 	shards  [32]map[session.ID]*entry
 	offline expiryWheel
 	bytes   int64
-	dirtyMu sync.Mutex // never acquire Server.mu while holding dirtyMu
-	dirty   map[*entry]struct{}
-	wake    chan struct{}
+	changes *protocol.Changes
 }
 
-func (r *sessionRegistry) init(grace time.Duration) {
+func (r *sessionRegistry) init(limits Limits, grace time.Duration, handler EventHandler) {
+	r.limits, r.grace, r.handler = limits, grace, handler
+	r.sendBudget = protocol.NewBudget(int(min(limits.GlobalSendBytes, int64(math.MaxInt))))
+	r.recvBudget = protocol.NewBudget(int(min(limits.GlobalReceiveBytes, int64(math.MaxInt))))
 	r.offline.init(grace)
 	for i := range r.shards {
 		r.shards[i] = make(map[session.ID]*entry)
 	}
-	r.wake = make(chan struct{}, 1)
+	r.changes = protocol.NewChanges()
 }
+
 func (r *sessionRegistry) shard(id session.ID) map[session.ID]*entry {
 	return r.shards[int(id[0])%len(r.shards)]
 }
-func (r *sessionRegistry) mark(e *entry) {
-	r.dirtyMu.Lock()
-	if r.dirty == nil {
-		r.dirty = make(map[*entry]struct{})
-	}
-	r.dirty[e] = struct{}{}
-	r.dirtyMu.Unlock()
-	select {
-	case r.wake <- struct{}{}:
-	default:
-	}
-}
 
-func (s *Server) register(e *entry) {
+func (r *sessionRegistry) register(e *entry) {
 	e.index = -1
 	id := e.engine.ID()
-	s.sessions.shard(id)[id] = e
-	s.handlers.Add(1)
-	e.engine.Observe(func() {
-		s.handlers.Go(func() {
-			e.engine.RunHandler(s.handler, func(ctx context.Context, handle session.Session) {
-				s.handler.OnOpen(ctx, handle, e.principal)
-			})
-		})
-	}, func() {
-		// A removed entry can still have a retiring writer holding quota. Join
-		// it before OnShutdown, including entries removed ahead of the drain.
-		_ = e.engine.End(context.Background(), session.Normal)
-		s.handlers.Done()
-	}, func() { s.sessions.mark(e) }, s.checkOffline)
+	r.shard(id)[id] = e
+	e.pending = e.engine.Subscribe(r.changes)
 }
 
-func (s *Server) removeOffline(e *entry) {
-	if e.index >= 0 {
-		s.sessions.offline.remove(e)
-		s.sessions.bytes -= e.held
-		e.held = 0
+// A failed first handshake can leave a resumable entry. Start its handler
+// exactly once, when either OPEN or a subsequent RESUME commits.
+func (r *sessionRegistry) startHandler(e *entry) {
+	events := e.pending
+	if events == nil {
+		return
 	}
+	e.pending = nil
+	r.handlers.Go(func() {
+		s := newServerSession(e.engine, r)
+		events.Run(s, r.handler, func(ctx context.Context, handle session.Session) {
+			r.handler.OnOpen(ctx, handle, e.principal)
+		})
+		s.registry.Store(nil)
+		// An evicted entry can still have a retiring writer holding quota.
+		// Join it before the server publishes OnShutdown.
+		_ = e.engine.End(context.Background(), session.Normal)
+	})
 }
-func (s *Server) retire(e *entry) {
+
+func (r *sessionRegistry) retire(e *entry) {
 	id := e.engine.ID()
-	delete(s.sessions.shard(id), id)
-	s.removeOffline(e)
+	delete(r.shard(id), id)
+	r.removeOffline(e)
 	e.digest = secure.TokenDigest{}
 	if e.candidate != nil {
 		e.candidate.cancel()
 		e.candidate = nil
 	}
-	s.sessions.dirtyMu.Lock()
-	delete(s.sessions.dirty, e)
-	s.sessions.dirtyMu.Unlock()
+	r.changes.Forget(e.engine)
 	stats := e.engine.Stats()
-	s.totals.Retransmits += stats.Retransmits
-	s.totals.Duplicates += stats.Duplicates
+	r.totals.Retransmits += stats.Retransmits
+	r.totals.Duplicates += stats.Duplicates
 }
 
-// Called with Server.mu. Detaches and offline queue changes signal a refresh
-// while still holding the engine lock. READY always reconciles before commit.
-func (s *Server) reconcile(now time.Time) {
-	r := &s.sessions
-	r.dirtyMu.Lock()
-	dirty := r.dirty
-	r.dirty = nil
-	r.dirtyMu.Unlock()
-	for e := range dirty {
-		id := e.engine.ID()
-		if r.shard(id)[id] != e {
-			continue
-		}
-		v := e.engine.Status()
-		switch {
-		case v.State == session.StateClosed:
-			s.retire(e)
-		case v.Offline.IsZero():
-			s.removeOffline(e)
-		default:
-			held := v.Held + int64(unsafe.Sizeof(*e)) + int64(len(e.principal.TenantID)) + int64(len(e.principal.PlayerID))
-			r.bytes += held - e.held
-			e.held = held
-			if e.index < 0 {
-				e.detachedAt = v.Offline
-				r.offline.add(e)
-			}
-		}
-	}
-	for oldest := r.offline.oldest(); oldest != nil; oldest = r.offline.oldest() {
-		expired := !now.Before(oldest.detachedAt.Add(s.grace))
-		if !expired && r.offline.count <= s.limits.DetachedSessions && r.bytes <= s.limits.DetachedBytes {
-			break
-		}
-		if !expired {
-			s.totals.DetachedEvictions++
-		}
-		oldest.engine.Stop(session.SessionGone)
-		s.retire(oldest)
-	}
-}
-
-// Offline sends reconcile before returning, including sends during RESUME.
-func (s *Server) checkOffline() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.reconcile(time.Now())
-}
-
-func (s *Server) reap() {
-	timer := time.NewTimer(time.Hour)
-	defer timer.Stop()
-	for {
-		s.mu.Lock()
-		s.reconcile(time.Now())
-		var due <-chan time.Time
-		if oldest := s.sessions.offline.oldest(); oldest != nil {
-			timer.Reset(time.Until(oldest.detachedAt.Add(s.grace)))
-			due = timer.C
-		}
-		s.mu.Unlock()
-		select {
-		case <-s.acceptCtx.Done():
-			return
-		case <-s.sessions.wake:
-		case <-due:
-		}
-	}
-}
-
-func (s *Server) Stats() Stats {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.reconcile(time.Now())
-	st := s.totals
-	st.DetachedBytes = uint64(s.sessions.bytes)
-	st.DetachedSessions = uint64(s.sessions.offline.count)
-	for _, shard := range s.sessions.shards {
+func (r *sessionRegistry) freeze() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopping = true
+	for _, shard := range r.shards {
 		for _, e := range shard {
-			stats := e.engine.Stats()
-			if stats.State == session.StateActive || stats.State == session.StateRecovering {
-				st.ActiveSessions++
-			}
-			st.Duplicates += stats.Duplicates
-			st.Retransmits += stats.Retransmits
+			e.engine.Freeze()
 		}
 	}
-	st.SendBufBytes = s.sendBudget.Used()
-	st.RecvBufBytes = s.recvBudget.Used()
-	s.admission.mu.Lock()
-	st.HandshakesInFlight = uint64(s.admission.handshakes)
-	s.admission.mu.Unlock()
-	return st
+}
+
+// Called after all handshake workers have exited. Wait outside the lock so
+// offline sends and application callbacks can finish during shutdown.
+func (r *sessionRegistry) drain(ctx context.Context) {
+	var draining sync.WaitGroup
+	r.mu.Lock()
+	for _, shard := range r.shards {
+		for _, e := range shard {
+			last := e.engine.Freeze()
+			draining.Go(func() { e.engine.Drain(ctx, last) })
+		}
+	}
+	r.mu.Unlock()
+	draining.Wait()
+	r.checkOffline()
 }
