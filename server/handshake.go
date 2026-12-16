@@ -11,7 +11,7 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-func (s *Server) rejectCandidate(ctx context.Context, b *limitedBinding, err error) {
+func (s *Server) rejectCandidate(ctx context.Context, b *protocol.Binding, err error) {
 	var reason session.Reason
 	if errors.Is(err, wire.ErrInvalidFrame) {
 		reason = session.ProtocolError
@@ -33,7 +33,7 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 			}
 		}
 	}()
-	binding, err := protocol.ServerBinding(ctx, link, scheme, s.keys, secure.Hello{
+	b, err := protocol.ServerBinding(ctx, link, scheme, s.keys, secure.Hello{
 		CompressionMask: byte(wire.OfferedCompression(s.compression)),
 		MaxPlain:        uint32(s.limits.MaxPlain),
 		GraceMS:         uint32(s.grace / time.Millisecond),
@@ -41,7 +41,6 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 	if err != nil {
 		return
 	}
-	b := newLimitedBinding(binding, link, s.limits)
 	req, err := b.ReadCandidate(ctx, wire.Open, wire.Resume)
 	if err != nil {
 		s.rejectCandidate(ctx, b, err)
@@ -51,7 +50,7 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 	if resuming {
 		s.sessions.resumeAttempted()
 	}
-	cand, reply, err := s.sessions.reserve(ctx, cancel, binding.Offer, req)
+	cand, reply, err := s.sessions.reserve(ctx, cancel, b.Offer, req)
 	if err != nil {
 		s.rejectCandidate(ctx, b, err)
 		return
@@ -78,7 +77,7 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 		s.rejectCandidate(ctx, b, err)
 		return
 	}
-	if err = s.sessions.commit(ctx, cand, b, ready); err != nil {
+	if err = s.sessions.commit(ctx, cand, b, ready, link.finishHandshake); err != nil {
 		s.rejectCandidate(ctx, b, err)
 		return
 	}

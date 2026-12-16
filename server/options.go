@@ -23,8 +23,6 @@ type Limits struct {
 	HandshakesPerIP    int
 	Handshakes         int
 	HandshakeTimeout   time.Duration
-	ControlRate        int
-	ControlBurst       int
 }
 
 func DefaultLimits() Limits {
@@ -34,7 +32,6 @@ func DefaultLimits() Limits {
 		DetachedBytes: 64 << 20, DetachedSessions: 4096,
 		ConnectionsPerIP: 128, HandshakesPerIP: 8, Handshakes: 256,
 		HandshakeTimeout: 5 * time.Second,
-		ControlRate:      256, ControlBurst: 512,
 	}
 }
 
@@ -131,9 +128,6 @@ func WithLimits(l Limits) Option {
 		}
 		if l.ConnectionsPerIP < 1 || l.HandshakesPerIP < 1 || l.Handshakes < 1 || l.HandshakeTimeout <= 0 {
 			return errors.New("server: invalid handshake limit")
-		}
-		if l.ControlRate < 1 || l.ControlBurst < 1 {
-			return errors.New("server: invalid control frame limit")
 		}
 		s.limits = l
 		return nil

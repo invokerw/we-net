@@ -99,7 +99,7 @@ func (r *sessionRegistry) abandon(c *candidate, cause error) {
 
 // The network exchange runs outside r.mu. The session may have expired or
 // been evicted while we waited for READY, even if the candidate is valid.
-func (r *sessionRegistry) commit(ctx context.Context, c *candidate, link *limitedBinding, ready wire.Control) error {
+func (r *sessionRegistry) commit(ctx context.Context, c *candidate, link *protocol.Binding, ready wire.Control, finishHandshake func()) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.reconcile(time.Now())
@@ -124,7 +124,7 @@ func (r *sessionRegistry) commit(ctx context.Context, c *candidate, link *limite
 		r.totals.ResumeSuccesses++
 	}
 	// Release the admission slot before exposing the committed session.
-	link.admitted.finishHandshake()
+	finishHandshake()
 	r.startHandler(e)
 	return nil
 }

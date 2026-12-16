@@ -450,19 +450,28 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 			t.Fatal("failure log must contain only the public reason")
 		}
 	})
-	t.Run("control bucket", func(t *testing.T) {
-		l := DefaultLimits()
-		l.ControlRate = 1
-		l.ControlBurst = 3
-		s := startServer(t, WithLimits(l))
-		a, _, app := s.openPeer(t)
-		s.send(t, a, wire.Control{Kind: wire.ACK})
-		s.send(t, a, wire.Control{Kind: wire.ACK})
-		until(t, func() bool { return app.Stats().State == session.StateDetached })
-		if app.ctx.Err() != nil {
-			t.Fatal("rate limit closed logical session")
-		}
-	})
+}
+
+func TestFlowControlAfterACKBurst(t *testing.T) {
+	s := startServer(t)
+	peer, _, app := s.openPeerWithFlow(t, wire.Paused)
+	payload := []byte("queued")
+	if err := app.TrySend(payload); err != nil {
+		t.Fatal(err)
+	}
+	for range 1024 {
+		s.send(t, peer, wire.Control{Kind: wire.ACK, Flags: wire.Paused})
+	}
+	// Only the final ACK allows the queued DATA to be sent.
+	s.send(t, peer, wire.Control{Kind: wire.ACK})
+	codec, _ := wire.NewDataCodec(8192, s.limits.MaxPlain, wire.None)
+	f, err := peer.ReadActive(s.ctx, codec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Control.Kind != wire.Data || !bytes.Equal(f.Message.Payload, payload) {
+		t.Fatalf("unexpected frame after ACK burst: %+v", f)
+	}
 }
 
 func TestFailedListenRollsBack(t *testing.T) {

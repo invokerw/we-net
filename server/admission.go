@@ -1,15 +1,10 @@
 package server
 
 import (
-	"context"
-	"errors"
 	"net"
 	"net/netip"
 	"sync"
-	"time"
 
-	"github.com/invokerw/we-net/internal/protocol"
-	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/transport"
 )
 
@@ -68,46 +63,4 @@ func (a *admission) take(link transport.Link, l Limits) *admittedLink {
 		return err
 	})
 	return &admittedLink{link, closeLink, finish}
-}
-
-var errControlLimit = errors.New("server: control rate exceeded")
-
-// Only the candidate reader, followed by the active reader, uses this bucket.
-type limitedBinding struct {
-	*protocol.Binding
-	admitted               *admittedLink
-	rate, capacity, tokens float64
-	last                   time.Time
-}
-
-func newLimitedBinding(b *protocol.Binding, link *admittedLink, l Limits) *limitedBinding {
-	return &limitedBinding{
-		Binding: b, admitted: link,
-		rate: float64(l.ControlRate), capacity: float64(l.ControlBurst),
-		tokens: float64(l.ControlBurst), last: time.Now(),
-	}
-}
-func (b *limitedBinding) control() error {
-	now := time.Now()
-	b.tokens = min(b.capacity, b.tokens+now.Sub(b.last).Seconds()*b.rate)
-	b.last = now
-	if b.tokens < 1 {
-		return errControlLimit
-	}
-	b.tokens--
-	return nil
-}
-func (b *limitedBinding) ReadCandidate(ctx context.Context, kinds ...wire.Kind) (wire.Control, error) {
-	f, err := b.Binding.ReadCandidate(ctx, kinds...)
-	if err == nil {
-		err = b.control()
-	}
-	return f, err
-}
-func (b *limitedBinding) ReadActive(ctx context.Context, c *wire.DataCodec) (protocol.ActiveFrame, error) {
-	f, err := b.Binding.ReadActive(ctx, c)
-	if err == nil && f.Control.Kind != wire.Data {
-		err = b.control()
-	}
-	return f, err
 }

@@ -37,24 +37,30 @@ type serverConfig struct {
 
 	encryption encryptionConfig // used only during New
 	limits     Limits
-	grace      time.Duration
+	grace      time.Duration // 断线重连宽限期
 	logger     *slog.Logger
 }
 
 type Server struct {
 	serverConfig
+
+	// 运行时资源
 	drivers *transport.Registry
 	keys    *secure.KeyPool
 
+	// 生命周期管理
 	mu                sync.Mutex // service startup and shutdown
 	serving, stopping bool
 	acceptCtx         context.Context
 	stopAccept        context.CancelFunc
-	drainCtx          context.Context
+	drainCtx          context.Context // 控制停服时已有会话的消息排空过程
 	done              chan struct{}
 	workers           sync.WaitGroup
-	admission         admission
-	sessions          sessionRegistry
+
+	// 连接准入管理
+	admission admission
+	// 会话管理
+	sessions sessionRegistry
 }
 
 type Option func(*Server) error
@@ -102,6 +108,7 @@ func New(listen []string, handler EventHandler, opts ...Option) (*Server, error)
 	s.done = make(chan struct{})
 	s.sessions.init(s.limits, s.grace, s.handler)
 	s.admission.ips = make(map[string]*ipUsage)
+	s.overrides = nil
 	return s, nil
 }
 
