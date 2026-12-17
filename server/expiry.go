@@ -8,8 +8,8 @@ import (
 
 // Each wheel bucket orders exact deadlines within its time interval. A slot
 // may contain successive turns of the wheel if the process was suspended.
-// All entries have the same grace, so the earliest expiry is also the first
-// budget eviction. One process timer can sleep until that exact deadline.
+// 管理离线 Session 的过期时间，单个定时器等待最近的截止时间。
+// 时间轮（Timing Wheel）+ 最小堆（Min Heap）
 type expiryWheel struct {
 	origin      time.Time
 	grace, step time.Duration

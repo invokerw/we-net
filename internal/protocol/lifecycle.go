@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"time"
-	"unsafe"
 
 	"github.com/invokerw/we-net/session"
 )
@@ -50,31 +49,18 @@ func (e *Engine) transition(to session.State, cause error) {
 	}
 }
 
-func (e *Engine) storageChanged() {
-	if !e.lifecycle.offline.IsZero() && e.changes != nil {
-		e.changes.mark(e)
-	}
-}
-
 type Status struct {
 	State                session.State
 	Reason               session.Reason
 	ActiveSince, Offline time.Time
-	Held                 int64
 	Changed              <-chan struct{}
 }
 
-// Status captures phase, original offline time, storage and the next change
-// notification in one read. Held includes both rings and outstanding entries.
+// Status snapshots the lifecycle and subscribes to its next transition.
 func (e *Engine) Status() Status {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	fixed := int64(unsafe.Sizeof(*e)) + int64(unsafe.Sizeof(*e.codec))
-	if e.events != nil {
-		fixed += int64(unsafe.Sizeof(*e.events))
-	}
-	held := fixed + e.tx.held() + e.rx.held()
-	return Status{State: e.state, Reason: e.reason, ActiveSince: e.lifecycle.activeSince, Offline: e.lifecycle.offline, Held: held, Changed: e.lifecycle.changed.watch()}
+	return Status{State: e.state, Reason: e.reason, ActiveSince: e.lifecycle.activeSince, Offline: e.lifecycle.offline, Changed: e.lifecycle.changed.watch()}
 }
 
 func (e *Engine) Stop(reason session.Reason) {

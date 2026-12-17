@@ -26,14 +26,12 @@ func probe(ctx context.Context, s *benchSession) (v snapshot, err error) {
 func peak(s *server.Stats, v server.Stats) {
 	s.ActiveSessions = max(s.ActiveSessions, v.ActiveSessions)
 	s.DetachedSessions = max(s.DetachedSessions, v.DetachedSessions)
-	s.DetachedBytes = max(s.DetachedBytes, v.DetachedBytes)
 	s.HandshakesInFlight = max(s.HandshakesInFlight, v.HandshakesInFlight)
 	s.SendBufBytes = max(s.SendBufBytes, v.SendBufBytes)
 	s.RecvBufBytes = max(s.RecvBufBytes, v.RecvBufBytes)
 	s.ResumeAttempts = max(s.ResumeAttempts, v.ResumeAttempts)
 	s.ResumeSuccesses = max(s.ResumeSuccesses, v.ResumeSuccesses)
 	s.ResumeFailures = max(s.ResumeFailures, v.ResumeFailures)
-	s.DetachedEvictions = max(s.DetachedEvictions, v.DetachedEvictions)
 	s.Retransmits = max(s.Retransmits, v.Retransmits)
 	s.Duplicates = max(s.Duplicates, v.Duplicates)
 }
@@ -166,6 +164,12 @@ func runBench(ctx context.Context, c runConfig, key ed25519.PublicKey) (report, 
 	r.ServerStart, err = probe(q, m.s)
 	cancel()
 	if err != nil {
+		r.fail(&issue{Direction: "monitor", Detail: err.Error()})
+		return r, err
+	}
+	r.Config.Compression = r.ServerStart.Compression
+	if c.Payload > r.ServerStart.Limits.MaxPlain {
+		err = fmt.Errorf("payload %d exceeds server MaxPlain %d", c.Payload, r.ServerStart.Limits.MaxPlain)
 		r.fail(&issue{Direction: "monitor", Detail: err.Error()})
 		return r, err
 	}

@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/invokerw/we-net/internal/protocol"
 	"github.com/invokerw/we-net/internal/protocol/secure"
@@ -37,7 +36,6 @@ type serverConfig struct {
 
 	encryption encryptionConfig // used only during New
 	limits     Limits
-	grace      time.Duration // 断线重连宽限期
 	logger     *slog.Logger
 }
 
@@ -78,7 +76,6 @@ func New(listen []string, handler EventHandler, opts ...Option) (*Server, error)
 		endpoints: slices.Clone(listen),
 		handler:   handler,
 		limits:    DefaultLimits(),
-		grace:     120 * time.Second,
 		logger:    slog.Default(),
 	}}
 	for _, opt := range opts {
@@ -106,7 +103,8 @@ func New(listen []string, handler EventHandler, opts ...Option) (*Server, error)
 	}
 	s.acceptCtx, s.stopAccept = context.WithCancel(context.Background())
 	s.done = make(chan struct{})
-	s.sessions.init(s.limits, s.grace, s.handler)
+	s.sessions.init(s.limits, s.handler)
+	s.sessions.logger = s.logger
 	s.admission.ips = make(map[string]*ipUsage)
 	s.overrides = nil
 	return s, nil

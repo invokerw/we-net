@@ -79,7 +79,7 @@ func testBindings(t *testing.T, key ed25519.PrivateKey) {
 				}
 			}
 			cb, sb, first := connect(t, ctx, clients, ln, ep, key, pool)
-			open := wire.Control{Kind: wire.Open, Mask: wire.AllowNone | wire.AllowLZ4, MaxPlain: 60 * 1024}
+			open := wire.Control{Kind: wire.Open}
 			if err = cb.WriteControl(ctx, open); err != nil {
 				t.Fatal(err)
 			}
@@ -89,7 +89,7 @@ func testBindings(t *testing.T, key ed25519.PrivateKey) {
 			}
 			writes := first.writes
 			if scheme == "kcp" {
-				if len(writes) == 0 || len(writes[0]) != 576 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 5, 4}) {
+				if len(writes) == 0 || len(writes[0]) != 576 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 7, 4}) {
 					t.Fatal("missing KCP START")
 				}
 				writes = writes[1:]
@@ -98,18 +98,14 @@ func testBindings(t *testing.T, key ed25519.PrivateKey) {
 				if len(first.hello) != 50 || len(writes) != 1 || !bytes.Equal(writes[0], frame) {
 					t.Fatal("expected only a plaintext OPEN")
 				}
-			} else if len(first.hello) != 568 || len(writes) != 2 || len(writes[0]) != 388 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 5, 2}) || len(writes[1]) != len(frame)+16 || bytes.Contains(writes[1], frame) {
+			} else if len(first.hello) != 568 || len(writes) != 2 || len(writes[0]) != 388 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 7, 2}) || len(writes[1]) != len(frame)+16 || bytes.Contains(writes[1], frame) {
 				t.Fatal("expected KEY_REQ followed by encrypted OPEN")
 			}
 			offer, err := sb.ReadCandidate(ctx, wire.Open, wire.Resume)
 			if err != nil || open != offer {
 				t.Fatal("OPEN", err)
 			}
-			compression, err := wire.SelectCompression(offer.Mask, wire.AllowNone|wire.AllowLZ4)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ok := wire.Control{Kind: wire.OpenOK, Epoch: 1, SID: session.ID{15: 1}, Token: [32]byte{31: 1}, MaxPlain: 8 * 1024, Compression: compression}
+			ok := wire.Control{Kind: wire.OpenOK, Epoch: 1, SID: session.ID{15: 1}, Token: [32]byte{31: 1}}
 			if err = sb.WriteControl(ctx, ok); err != nil {
 				t.Fatal(err)
 			}
@@ -117,11 +113,11 @@ func testBindings(t *testing.T, key ed25519.PrivateKey) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			clientData, err := wire.NegotiatedData(open, reply, true)
+			clientData, err := cb.Offer.DataCodec()
 			if err != nil {
 				t.Fatal(err)
 			}
-			serverData, err := wire.NegotiatedData(offer, ok, false)
+			serverData, err := sb.Offer.DataCodec()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -178,7 +174,7 @@ func connect(t *testing.T, ctx context.Context, clients *transport.Registry, ln 
 			server <- accepted{err: err}
 			return
 		}
-		b, err := protocol.ServerBinding(ctx, l, cd.Scheme(), pool, secure.Hello{CompressionMask: 3, MaxPlain: 8192})
+		b, err := protocol.ServerBinding(ctx, l, cd.Scheme(), pool, secure.Hello{Compression: 1, MaxPlain: 8192})
 		server <- accepted{b, err}
 	}()
 	l, err := cd.Dial(ctx, ep)
@@ -227,7 +223,7 @@ func transfer(t *testing.T, ctx context.Context, cb, sb *protocol.Binding, clien
 		from, to *protocol.Binding
 		tx, rx   *wire.DataCodec
 		max      int
-	}{{cb, sb, clientData, serverData, 8192}, {sb, cb, serverData, clientData, 61440}} {
+	}{{cb, sb, clientData, serverData, 8192}, {sb, cb, serverData, clientData, 8192}} {
 		for i, msg := range [][]byte{nil, bytes.Repeat([]byte{'a'}, dir.max), bytes.Repeat([]byte{'b'}, dir.max)} {
 			seq := firstSeq + uint64(i)
 			data, err := dir.tx.Prepare(msg)
@@ -269,24 +265,24 @@ func (r *handshakeRecorder) WriteRecord(ctx context.Context, p []byte) error {
 	return r.Link.WriteRecord(ctx, p)
 }
 
-func TestResumeKeepsNegotiatedParameters(t *testing.T) {
-	original := protocol.Offer{Hello: secure.Hello{CompressionMask: 1, MaxPlain: 1024, GraceMS: 5000}}
+func TestResumeKeepsServerParameters(t *testing.T) {
+	original := protocol.Offer{Hello: secure.Hello{Compression: 0, MaxPlain: 1024, GraceMS: 5000}}
 	extended := original
-	extended.CompressionMask = 3
-	if err := original.CheckResume(extended, wire.None); err != nil {
-		t.Fatalf("new LZ4 support should allow the old uncompressed codec: %v", err)
+	extended.Compression = 1
+	if err := original.CheckResume(extended); !errors.Is(err, session.Incompatible) {
+		t.Fatalf("unexpected compression change: %v", err)
 	}
-	if err := extended.CheckResume(original, wire.LZ4); !errors.Is(err, session.Incompatible) {
+	if err := extended.CheckResume(original); !errors.Is(err, session.Incompatible) {
 		t.Fatal("lost LZ4 support", err)
 	}
 	changed := original
 	changed.GraceMS++
-	if err := original.CheckResume(changed, wire.None); !errors.Is(err, session.Incompatible) {
+	if err := original.CheckResume(changed); !errors.Is(err, session.Incompatible) {
 		t.Fatal("changed grace period", err)
 	}
 	changed = original
 	changed.MaxPlain--
-	if err := original.CheckResume(changed, wire.None); !errors.Is(err, session.Incompatible) {
+	if err := original.CheckResume(changed); !errors.Is(err, session.Incompatible) {
 		t.Fatal("changed receive limit", err)
 	}
 }

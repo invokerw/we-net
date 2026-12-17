@@ -19,7 +19,7 @@ import (
 )
 
 func TestAudit(t *testing.T) {
-	w := workload{Run: 15, Player: 2, Scenario: "echo", Duration: 175 * time.Millisecond, Rate: 20, Payload: 64, Batch: 1, Seed: 42, Pattern: "mixed", Compression: "none"}
+	w := workload{Run: 15, Player: 2, Scenario: "echo", Duration: 175 * time.Millisecond, Rate: 20, Payload: 64, Batch: 1, Seed: 42, Pattern: "mixed"}
 	if w.count() != 4 || w.offset(4) != 150*time.Millisecond {
 		t.Fatal("fractional schedule", w.count(), w.offset(4))
 	}
@@ -103,7 +103,7 @@ func TestBenchmark(t *testing.T) {
 	bound := make(chan []string, 1)
 	done := make(chan error, 1)
 	go func() {
-		done <- serve(ctx, serveConfig{listen: []string{"tcp://127.0.0.1:0", "ws://127.0.0.1:0/game", "kcp://127.0.0.1:0"}, publicOut: keyPath, limits: server.DefaultLimits()}, func(eps []string) { bound <- eps }, io.Discard)
+		done <- serve(ctx, serveConfig{listen: []string{"tcp://127.0.0.1:0", "ws://127.0.0.1:0/game", "kcp://127.0.0.1:0"}, publicOut: keyPath, limits: server.DefaultLimits(), compression: "lz4"}, func(eps []string) { bound <- eps }, io.Discard)
 	}()
 	var eps []string
 	select {
@@ -119,7 +119,7 @@ func TestBenchmark(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	for _, scenario := range []string{"echo", "push", "resume", "resume-ws", "resume-kcp", "slow", "compress", "mixed", "idle", "timeout"} {
+	for _, scenario := range []string{"echo", "push", "resume", "resume-ws", "resume-kcp", "slow", "compress", "mixed", "idle", "timeout", "overflow"} {
 		t.Run(scenario, func(t *testing.T) {
 			mode, endpoint := scenario, eps[0]
 			duration, rate := "320ms", 25
@@ -131,10 +131,13 @@ func TestBenchmark(t *testing.T) {
 			case "idle":
 				mode = "echo"
 				rate = 0
-			case "timeout":
+			case "timeout", "overflow":
 				mode = "slow"
 			}
-			args := []string{"run", "-endpoint", endpoint, "-scenario", mode, "-rate", strconv.Itoa(rate), "-ramp", "15ms", "-duration", duration, "-clients", "4", "-drain", "3s", "-slow-pause", "180ms", "-recv-slots", "2"}
+			args := []string{"run", "-endpoint", endpoint, "-scenario", mode, "-rate", strconv.Itoa(rate), "-ramp", "15ms", "-duration", duration, "-clients", "4", "-drain", "3s", "-slow-pause", "180ms"}
+			if scenario == "overflow" {
+				args = append(args, "-recv-slots", "2", "-slow-pause", "2s")
+			}
 			if mode != "resume" {
 				args = append(args, "-server-key", keyPath)
 			}
@@ -158,8 +161,17 @@ func TestBenchmark(t *testing.T) {
 			if e := json.Unmarshal(b, &r); e != nil {
 				t.Fatal(e)
 			}
+			if r.Config.Compression != "lz4" || r.ServerStart.Compression != "lz4" {
+				t.Fatalf("missing server compression: %q", r.Config.Compression)
+			}
 			if r.Config.Endpoint != endpoint || !slices.Equal(r.ServerStart.Endpoints, eps) {
 				t.Fatalf("unexpected client endpoint %q or server listeners %v", r.Config.Endpoint, r.ServerStart.Endpoints)
+			}
+			if scenario == "overflow" {
+				if err == nil || r.OK || r.First == nil || r.First.Detail != session.ReceiveQueueFull.Error() {
+					t.Fatalf("expected receive queue overflow, got err=%v first=%+v", err, r.First)
+				}
+				return
 			}
 			if scenario == "timeout" {
 				if err == nil || r.OK || r.DrainTimeouts == 0 || r.First == nil || r.First.Direction != "echo" || r.First.Sequence != 1 {
@@ -209,7 +221,7 @@ func TestBenchLogin(t *testing.T) {
 	}
 	// A different run or player must never be allowed to start traffic.
 	for _, wrong := range []benchLogin{{17, 2}, {18, 1}} {
-		w := workload{Run: wrong.run, Player: wrong.player, Scenario: "echo", Duration: time.Second, Payload: 64, Batch: 1, Pattern: "mixed", Compression: "none"}
+		w := workload{Run: wrong.run, Player: wrong.player, Scenario: "echo", Duration: time.Second, Payload: 64, Batch: 1, Pattern: "mixed"}
 		if err := w.validate(); err != nil {
 			t.Fatal(err)
 		}

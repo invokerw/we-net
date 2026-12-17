@@ -1,6 +1,6 @@
 # we-net/4 链路握手与恢复
 
-> 本文归档了旧版握手。当前实现和升级步骤见 [we-net/5](handshake-v5.md)。
+> 本文归档了旧版握手。当前实现和升级步骤见 [we-net/7](handshake-v7.md)。
 
 当时的 Go 客户端和服务端只使用 `we-net/4`。下文的网关指接收 `transport.Link` 并持有会话的 `server.Server`。一个网关可监听多个地址，每个客户端仍只重拨自己的原地址。
 

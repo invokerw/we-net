@@ -10,57 +10,56 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// No reaper runs here. Calling Server.Stats would itself reconcile the
-// registry and hide a missing synchronous check in one of the send paths.
-func TestOfflineSendReconcilesBeforeReturn(t *testing.T) {
+// No reaper runs here. Advance the registry clock to test the exact expiry boundary.
+func TestOfflineSendsAndExpiry(t *testing.T) {
 	for _, phase := range []string{"detached", "resuming"} {
-		for _, method := range []string{"Send", "TrySend", "SendBatch"} {
-			t.Run(phase+"/"+method, func(t *testing.T) {
-				var r sessionRegistry
-				l := DefaultLimits()
-				r.init(l, time.Minute, BuiltinHandler{})
-				codec, err := wire.NewDataCodec(l.MaxPlain, l.MaxPlain, wire.None)
-				if err != nil {
+		t.Run(phase, func(t *testing.T) {
+			var r sessionRegistry
+			l := DefaultLimits()
+			r.init(l, BuiltinHandler{})
+			codec, err := wire.NewDataCodec(l.MaxPlain, wire.None)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, err := protocol.NewEngine(session.ID{1}, l.Limits, codec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close(t.Context())
+			r.register(&entry{engine: e})
+			e.Abandon(nil)
+			deadline := e.Status().Offline.Add(l.GracePeriod)
+			if phase == "resuming" {
+				if _, err := e.Reserve(wire.Control{}); err != nil {
 					t.Fatal(err)
 				}
-				e, err := protocol.NewEngine(session.ID{1}, l.Limits, codec, r.sendBudget, r.recvBudget)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer e.Close(t.Context())
-				r.register(&entry{engine: e})
-				e.Abandon(nil)
-				if phase == "resuming" {
-					if _, err := e.Reserve(wire.Control{}); err != nil {
-						t.Fatal(err)
-					}
-				}
-				r.checkOffline()
-				if r.offline.count != 1 || r.bytes == 0 {
-					t.Fatal("missing offline session")
-				}
-				r.limits.DetachedBytes = r.bytes
-				var s session.Session = newServerSession(e, &r)
-				payload := []byte("over budget")
-				switch method {
-				case "Send":
-					err = s.Send(t.Context(), payload)
-				case "TrySend":
-					err = s.TrySend(payload)
-				case "SendBatch":
-					err = s.(session.BatchSender).SendBatch(t.Context(), [][]byte{payload, payload})
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				if r.offline.count != 0 || r.bytes != 0 || r.totals.DetachedEvictions != 1 || r.sendBudget.Used() != 0 {
-					t.Fatalf("%d offline, %d held, %d evictions, %d send bytes", r.offline.count, r.bytes, r.totals.DetachedEvictions, r.sendBudget.Used())
-				}
-				if s.(session.Diagnostics).Stats().CloseReason != session.SessionGone || len(r.changes.Take()) != 0 {
-					t.Fatal("eviction did not retire the session")
-				}
-			})
-		}
+			}
+			if st := r.stats(); st.DetachedSessions != 1 {
+				t.Fatal(st)
+			}
+			s := e.Session()
+			p := []byte("msg")
+			if err := s.Send(t.Context(), p); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.TrySend(p); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SendBatch(t.Context(), [][]byte{p, p}); err != nil {
+				t.Fatal(err)
+			}
+			if len(r.changes.Take()) != 0 {
+				t.Fatal("offline sends signaled a lifecycle change")
+			}
+			r.reconcile(deadline.Add(-time.Nanosecond))
+			if st := r.stats(); st.DetachedSessions != 1 || st.SendBufBytes != 12 {
+				t.Fatal(st)
+			}
+			r.reconcile(deadline)
+			if st := r.stats(); st.DetachedSessions != 0 || st.SendBufBytes != 0 || s.Stats().CloseReason != session.SessionGone {
+				t.Fatal(st, s.Stats())
+			}
+		})
 	}
 }
 
@@ -85,7 +84,7 @@ func TestCommitReleasesSlotBeforeOnOpen(t *testing.T) {
 	if n := s.Stats().HandshakesInFlight; n != 1 {
 		t.Fatalf("before READY: %d handshakes", n)
 	}
-	s.commit(t, link, reply, 0, 0, 0)
+	s.commit(t, link, reply, 0, 0)
 	select {
 	case n := <-counts:
 		if n != 0 {

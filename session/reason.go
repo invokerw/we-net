@@ -13,9 +13,10 @@ const (
 	Normal
 	ProtocolError
 	EncryptionMismatch
+	ReceiveQueueFull // an in-order message could not enter the receive queue
 )
 
-func (r Reason) Valid() bool { return r >= AuthDenied && r <= EncryptionMismatch }
+func (r Reason) Valid() bool { return r >= AuthDenied && r <= ReceiveQueueFull }
 func (r Reason) Error() string {
 	switch r {
 	case AuthDenied:
@@ -36,6 +37,8 @@ func (r Reason) Error() string {
 		return "protocol error"
 	case EncryptionMismatch:
 		return "incompatible encryption settings"
+	case ReceiveQueueFull:
+		return "receive queue full"
 	default:
 		return "unknown session reason"
 	}

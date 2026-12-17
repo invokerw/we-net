@@ -13,7 +13,7 @@ const (
 	headerSize      = 18
 	gcmTagSize      = 16
 	MaxPlain        = 65535 - gcmTagSize - headerSize
-	DefaultMaxPlain = 60 * 1024
+	DefaultMaxPlain = 8 * 1024
 
 	kindData             = 0x10
 	compressed           = 0x01
@@ -31,23 +31,21 @@ var ErrInvalidFrame = errors.New("wire: invalid frame")
 
 // DataCodec holds the parameters fixed for the lifetime of one logical session.
 type DataCodec struct {
-	localMaxPlain int
-	peerMaxPlain  int
-	compression   Compression
+	maxPlain    int
+	compression Compression
 }
 
-func NewDataCodec(localMaxPlain, peerMaxPlain int, compression Compression) (*DataCodec, error) {
-	if localMaxPlain < 1 || localMaxPlain > MaxPlain || peerMaxPlain < 1 || peerMaxPlain > MaxPlain {
-		return nil, errors.New("wire: maxPlain outside negotiated range")
+func NewDataCodec(maxPlain int, compression Compression) (*DataCodec, error) {
+	if maxPlain < 1 || maxPlain > MaxPlain {
+		return nil, errors.New("wire: maxPlain outside protocol range")
 	}
 	if compression != None && compression != LZ4 {
 		return nil, errors.New("wire: unknown compression algorithm")
 	}
-	return &DataCodec{localMaxPlain: localMaxPlain, peerMaxPlain: peerMaxPlain, compression: compression}, nil
+	return &DataCodec{maxPlain: maxPlain, compression: compression}, nil
 }
 
-func (c *DataCodec) LocalMaxPlain() int { return c.localMaxPlain }
-func (c *DataCodec) PeerMaxPlain() int  { return c.peerMaxPlain }
+func (c *DataCodec) MaxPlain() int { return c.maxPlain }
 
 // DataBody is the immutable wire representation retained for retransmission.
 type DataBody struct {
@@ -61,7 +59,7 @@ func (d DataBody) StoredBytes() int { return cap(d.body) }
 // Prepare takes ownership of a send-buffer message on success. The raw path
 // reuses its payload. The compressed path retains only the length and LZ4 block.
 func (c *DataCodec) Prepare(payload []byte) (DataBody, error) {
-	if len(payload) > c.peerMaxPlain {
+	if len(payload) > c.maxPlain {
 		return DataBody{}, session.ErrTooLarge
 	}
 	data := DataBody{body: payload}
@@ -108,7 +106,7 @@ func (c *DataCodec) Decode(frame []byte) (Received, uint64, error) {
 	var payload []byte
 	switch frame[1] {
 	case 0:
-		if len(body) > c.localMaxPlain {
+		if len(body) > c.maxPlain {
 			return Received{}, 0, ErrInvalidFrame
 		}
 		payload = make([]byte, len(body))
@@ -118,7 +116,7 @@ func (c *DataCodec) Decode(frame []byte) (Received, uint64, error) {
 			return Received{}, 0, ErrInvalidFrame
 		}
 		plainLen := int(binary.BigEndian.Uint16(body))
-		if plainLen == 0 || plainLen > c.localMaxPlain {
+		if plainLen == 0 || plainLen > c.maxPlain {
 			return Received{}, 0, ErrInvalidFrame
 		}
 		var err error

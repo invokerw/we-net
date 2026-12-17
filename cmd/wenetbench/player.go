@@ -37,7 +37,7 @@ type runConfig struct {
 }
 
 func (c runConfig) workload(run uint64, id uint32) workload {
-	return workload{Run: run, Player: id, Scenario: c.Scenario, Duration: c.Duration, Rate: c.Rate, Payload: c.Payload, Batch: c.Batch, UploadBurst: c.UploadBurst, EchoBatch: c.EchoBatch, Seed: c.Seed, Pattern: c.Pattern, Compression: c.Compression}
+	return workload{Run: run, Player: id, Scenario: c.Scenario, Duration: c.Duration, Rate: c.Rate, Payload: c.Payload, Batch: c.Batch, UploadBurst: c.UploadBurst, EchoBatch: c.EchoBatch, Seed: c.Seed, Pattern: c.Pattern}
 }
 func (c runConfig) validate() error {
 	if err := c.workload(0, 0).validate(); err != nil {
@@ -85,7 +85,6 @@ func connectPlayer(ctx context.Context, c runConfig, key ed25519.PublicKey, run 
 	}
 	p := &player{id: id, inbox: newInbox(0)}
 	opts := []client.Option{
-		client.WithCompression(c.Compression == "lz4"),
 		client.WithLimits(limits),
 	}
 	if key != nil {

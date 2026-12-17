@@ -41,15 +41,6 @@ func WithReconnect(p ReconnectPolicy) Option {
 	}
 }
 
-// WithCompression allows LZ4 during session negotiation. The default is true.
-// Disabling it at either endpoint selects uncompressed DATA in both directions.
-func WithCompression(enabled bool) Option {
-	return func(c *Client) error {
-		c.compression = enabled
-		return nil
-	}
-}
-
 func WithLimits(l Limits) Option {
 	return func(c *Client) error {
 		if err := l.Validate(); err != nil {

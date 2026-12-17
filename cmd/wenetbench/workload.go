@@ -22,7 +22,7 @@ const (
 	sampleMsg
 	loginMsg
 )
-const benchVersion = 3
+const benchVersion = 4
 const headerBytes = 21
 const maxPayload = 60 * 1024
 
@@ -57,7 +57,6 @@ type workload struct {
 	EchoBatch   int           `json:"echo_batch,omitempty"`
 	Seed        uint64        `json:"seed"`
 	Pattern     string        `json:"pattern"`
-	Compression string        `json:"compression"`
 }
 
 func (w workload) validate() error {
@@ -80,9 +79,6 @@ func (w workload) validate() error {
 	}
 	if w.Pattern != "repeated" && w.Pattern != "random" && w.Pattern != "mixed" {
 		return errors.New("pattern must be repeated, random or mixed")
-	}
-	if w.Compression != "none" && w.Compression != "lz4" {
-		return errors.New("compression must be none or lz4")
 	}
 	return nil
 }

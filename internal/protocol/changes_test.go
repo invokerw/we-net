@@ -9,8 +9,8 @@ import (
 
 func TestChangesCoalesceAndTransfer(t *testing.T) {
 	c := NewChanges()
-	a := testEngine(t, session.DefaultLimits(), wire.None, nil, nil)
-	b := testEngine(t, session.DefaultLimits(), wire.None, nil, nil)
+	a := testEngine(t, session.DefaultLimits(), wire.None)
+	b := testEngine(t, session.DefaultLimits(), wire.None)
 	defer a.Close(t.Context())
 	defer b.Close(t.Context())
 	a.Subscribe(c)

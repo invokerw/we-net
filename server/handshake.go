@@ -33,10 +33,14 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 			}
 		}
 	}()
+	compression := wire.None
+	if s.compression {
+		compression = wire.LZ4
+	}
 	b, err := protocol.ServerBinding(ctx, link, scheme, s.keys, secure.Hello{
-		CompressionMask: byte(wire.OfferedCompression(s.compression)),
-		MaxPlain:        uint32(s.limits.MaxPlain),
-		GraceMS:         uint32(s.grace / time.Millisecond),
+		Compression: byte(compression),
+		MaxPlain:    uint32(s.limits.MaxPlain),
+		GraceMS:     uint32(s.limits.GracePeriod / time.Millisecond),
 	})
 	if err != nil {
 		return
@@ -72,7 +76,7 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 		err = ready.Reason
 		return
 	}
-	if ready.Kind != wire.Ready || ready.Epoch != reply.Epoch || ready.Ack != req.Ack || ready.ReplayEnd < req.TxTried {
+	if ready.Kind != wire.Ready || ready.Epoch != reply.Epoch || ready.Ack != req.Ack || ready.ReplayEnd != req.TxTried {
 		err = session.ProtocolError
 		s.rejectCandidate(ctx, b, err)
 		return

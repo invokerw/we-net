@@ -22,8 +22,8 @@ import (
 	"github.com/invokerw/we-net/transport/ws"
 )
 
-func TestOpenMatchesServerHello(t *testing.T) {
-	for _, field := range []string{"compression", "maxPlain", "grace", "epoch"} {
+func TestOpenRejectsInvalidReply(t *testing.T) {
+	for _, field := range []string{"legacy fields", "truncated", "epoch"} {
 		t.Run(field, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
@@ -37,7 +37,7 @@ func TestOpenMatchesServerHello(t *testing.T) {
 			defer c.Close(ctx)
 			done := make(chan error, 1)
 			go func() { _, err := c.Connect(ctx); done <- err }()
-			h := secure.Hello{MaxPlain: 1024, GraceMS: 1000, CompressionMask: 3}
+			h := secure.Hello{MaxPlain: 1024, GraceMS: 1000, Compression: 1}
 			b, err := protocol.ServerBinding(ctx, remote, "tcp", nil, h)
 			if err != nil {
 				t.Fatal(err)
@@ -45,18 +45,19 @@ func TestOpenMatchesServerHello(t *testing.T) {
 			if _, err = b.ReadCandidate(ctx, wire.Open); err != nil {
 				t.Fatal(err)
 			}
-			ok := wire.Control{Kind: wire.OpenOK, MaxPlain: h.MaxPlain, GraceMS: h.GraceMS, Compression: wire.LZ4, Epoch: 1}
-			switch field {
-			case "compression":
-				ok.Compression = wire.None
-			case "maxPlain":
-				ok.MaxPlain++
-			case "grace":
-				ok.GraceMS++
-			case "epoch":
-				ok.Epoch++
+			reply, err := (wire.Control{Kind: wire.OpenOK, Epoch: 1}).AppendFrame(nil)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if err := b.WriteControl(ctx, ok); err != nil {
+			switch field {
+			case "legacy fields":
+				reply = append(reply, 1, 0, 0, 4, 0, 0, 0, 3, 232)
+			case "truncated":
+				reply = reply[:len(reply)-1]
+			case "epoch":
+				reply[25] = 2
+			}
+			if err := remote.WriteRecord(ctx, reply); err != nil {
 				t.Fatal(err)
 			}
 			if err := <-done; !errors.Is(err, session.ProtocolError) || c.Stats().DialAttempts != 1 {
@@ -275,4 +276,54 @@ func TestWSSSessionRejectsPlainTCPResume(t *testing.T) {
 		t.Fatal("cross-transport takeover", f.Reason, err)
 	}
 	exchange(t, ctx, s, peer, 1)
+}
+
+func TestChangedHelloBeforeResumeToken(t *testing.T) {
+	original := secure.Hello{MaxPlain: 8192, GraceMS: 120000}
+	for _, field := range []string{"compression", "maxPlain", "grace"} {
+		t.Run(field, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			local, remote := pair()
+			defer remote.Close()
+			d := scriptDriver{tcp.New(), func(context.Context, string) (transport.Link, error) { return local, nil }}
+			c, err := New("tcp://test:1", BuiltinHandler{}, WithDriver(d))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close(ctx)
+			l := &logicalSession{offer: protocol.Offer{Hello: original}}
+			codec, err := l.offer.DataCodec()
+			if err != nil {
+				t.Fatal(err)
+			}
+			l.engine, err = protocol.NewEngine(session.ID{1}, session.DefaultLimits(), codec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.engine.Close(ctx)
+			l.engine.Abandon(nil)
+			before := l.engine.Status().Offline
+			next := original
+			switch field {
+			case "compression":
+				next.Compression = 1
+			case "maxPlain":
+				next.MaxPlain--
+			case "grace":
+				next.GraceMS++
+			}
+			done := make(chan error, 1)
+			go func() { done <- c.attempt(ctx, l) }()
+			if _, err := protocol.ServerBinding(ctx, remote, "tcp", nil, next); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := remote.ReadRecord(ctx); err == nil {
+				t.Fatal("sent a token on incompatible link")
+			}
+			if err := <-done; !errors.Is(err, session.Incompatible) || c.Stats().ResumeAttempts != 0 || !before.Equal(l.engine.Status().Offline) {
+				t.Fatal(err, c.Stats())
+			}
+		})
+	}
 }

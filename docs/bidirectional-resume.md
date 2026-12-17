@@ -1,13 +1,30 @@
 # 双向会话恢复验收
 
-## 当前版本的补发完成测试
+## we-net/7 独立历史与有限恢复
+
+2026-12-17 在本机启用竞态检测，随机排列测试顺序，以下用例组连续运行 5 轮通过。详见 [v7 恢复边界](handshake-v7.md#恢复边界)。
 
 ```sh
-go test -race -count=3 -shuffle=on -run 'Test(ResumeComplete|ResumeDone|Replay|InvalidReplay|TransportRecoveryMatrix|ResumeTakeover|ResumeAcrossDataAndAckCuts)' ./client ./internal/protocol ./server
+go test -race -count=5 -shuffle=on -timeout=100s -run 'Test(Replay|Receive|Overflow|ServerOverflow|Continuous|Duplex|Pending|Resume|Bidirectional|LostReady|FullSession|IndependentReplay|EncryptedBidirectional|ShutdownDeadline)' ./internal/protocol ./client ./server
+```
+
+- [双端回环](../client/bidirectional_resume_test.go)验证上行恰好缺 4 条、下行恰好缺 3 条时可恢复。任一方向多缺一条，双方都不补发。`TestResumePendingSendDuringOffer` 在候选握手期间追加待发消息，确认历史仍能补齐。
+- [发送与接收](../internal/protocol/engine_test.go)验证单个待发槽位可在没有 ACK 时连续写 70 条。写到第 32 条时断线的 64 条批次，只补发前 32 条，后 32 条在双向 `RESUME_DONE` 后首次发送。
+- [恢复并发](../internal/protocol/recovery_test.go)验证双方在回调内同时回复、完成帧写入期间收到新 DATA、部分确认后再断线。`replayEnd` 必须与同一候选握手报告的 `txTried` 相等。
+- [接收过载](../client/overflow_test.go)分别验证服务端关闭帧送达和丢失。送达时客户端收到 `ReceiveQueueFull` 并停止恢复。丢失时客户端只重拨一次，服务端以 `SessionGone` 拒绝旧会话。两种情况均只记录一次过载告警。
+
+## we-net/6 补发与恢复（历史记录）
+
+两端分别配置 `ReplayMessages`，零值跟随本端 `SendMessages`，默认 64 条。ACK 立即释放已确认槽位。普通断线时，按序保留最近 N 条尚未确认的消息，包含已编号但还未发送的消息。预留的补发区间和随后入队的新消息共享发送环。重试时新消息不会覆盖已承诺的补发区间。见[恢复边界](handshake-v6.md#重放历史与恢复边界)。
+
+`TestBidirectionalResume` 为客户端设置 64 个发送槽位、4 条历史，为服务端设置 104 个发送槽位、3 条历史。上行缺 4 条且下行缺 3 条时可以恢复。任一方向多缺 1 条时，双方都不补发。
+
+```sh
+go test -race -count=3 -shuffle=on -run 'Test(BidirectionalResume|ResumeComplete|ResumeDone|DefaultReplay|Replay|InvalidReplay|TransportRecoveryMatrix|ResumeTakeover|ResumeAcrossDataAndAckCuts)' ./client ./internal/protocol ./server
 ```
 
 - [双端回环测试](../client/bidirectional_resume_test.go)在历史深度为 3 时，让双方各排队 4 条新消息。两端都收到累计 ACK 后，暂缓一端的 `OnMessage` 返回，确认新消息仍在队列中。分别在双方尚未完成和仅一端完成时断线，核对恢复后的消息序号、内容和重复计数。
-- [协议测试](../internal/protocol/recovery_test.go)覆盖候选握手中断、单条在途窗口、部分 ACK 后再次断线、满队列、回调错误、异常控制帧和完成帧写入期间的并发读写。
+- [协议测试](../internal/protocol/recovery_test.go)覆盖候选握手中断、部分 ACK 后再次断线、满队列、回调错误、异常控制帧和完成帧写入期间的并发读写。[发送窗口测试](../internal/protocol/engine_test.go)覆盖单槽队列，以及默认配置下同时补发 32 条在途消息和 32 条尚未发出的消息。
 - [客户端关闭测试](../client/recovery_test.go)在补发回调中先入队回复，再调用 `Client.Close`。检查回调能立即返回、对端收到回复、最后一条消息得到确认后会话正常关闭。
 
 下文保留早期版本的验收记录。
@@ -41,7 +58,7 @@ N=3 RESUME.rx=104 RESUME_OK.rx=42 C->S=[43 44 45] (3) S->C=[105] (1) new=[]/[] r
 
 ## 两端上报与实发 DATA
 
-以下场景中两端各保留最近 3 个已编号的包。测试经 `server.Serve`、`client.Connect`、`Send` / `SendBatch` 和自动重连运行，当前版本通过 `OnMessage` 交付载荷。在原链路上先让两边应用逐条读完上行 1–42、下行 1–104。回环 TCP 中继使用测试密钥建立两条独立的 AES-GCM 链路，观测帧类型、方向和序号，在指定链路与序号上制造故障。断链后的 DATA 从新链路读取，应用再核对载荷内编码的标识和顺序，并等待累计 ACK。[端到端场景](../client/bidirectional_resume_test.go) · [帧观测与故障注入](../client/resume_trace_test.go)
+以下场景中两端各保留最近 3 个已编号的包。测试经 `server.Serve`、`client.Connect`、`Send` / `SendBatch` 和自动重连运行，当时通过 `OnMessage` 交付载荷。在原链路上先让两边应用逐条读完上行 1–42、下行 1–104。回环 TCP 中继使用测试密钥建立两条独立的 AES-GCM 链路，观测帧类型、方向和序号，在指定链路与序号上制造故障。断链后的 DATA 从新链路读取，应用再核对载荷内编码的标识和顺序，并等待累计 ACK。[端到端场景](../client/bidirectional_resume_test.go) · [帧观测与故障注入](../client/resume_trace_test.go)
 
 表中 C.rx 是 RESUME 头部的 ACK，S.rx 是 RESUME_OK 头部的 ACK，方括号后的数字是该方向补发包数。
 
@@ -81,11 +98,11 @@ N=3 RESUME.rx=104 RESUME_OK.rx=42 C->S=[43 44 45] (3) S->C=[105] (1) new=[]/[] r
 | `FuzzControl` | 1（6,254,019 次执行） | 0 | 0 | 10.483 s |
 | `FuzzDecodeData` | 1（5,468,205 次执行） | 0 | 0 | 11.410 s |
 
-上表是多端点版本的历史结果，当时覆盖 TCP、WS、KCP 间的六种有向切换，以及 WSS 的加密绑定。当前测试在 TCP、WS、WSS、KCP 各自的原地址上验证恢复，分别覆盖启用和关闭协议加密 的情况。会话引擎单测另覆盖离线批次自身绕环、满字节配额替换、过期写者、跳号帧捎带的 ACK、慢消费者和全局接收额度唤醒。[会话引擎测试](../internal/protocol/engine_test.go) · [单端点恢复矩阵](../client/recovery_test.go)
+上表是多端点版本的历史结果，当时覆盖 TCP、WS、KCP 间的六种有向切换，以及 WSS 的加密绑定。当前测试在 TCP、WS、WSS、KCP 各自的原地址上验证恢复，分别覆盖协议加密和 LZ4 的开关组合。会话引擎单测另覆盖离线批次自身绕环、ACK 释放槽位、过期写者、跳号帧捎带的 ACK 和慢消费者。[会话引擎测试](../internal/protocol/engine_test.go) · [单端点恢复矩阵](../client/recovery_test.go)
 
 ## 兼容性
 
-默认配置每端 N=16，正值通过 `ReplayMessages` 分别设置。以下历史测量的两个提交都使用 `we-net/1`。当前 `we-net/5` 需要两端同时升级。测量时将基线与 `d3a23f137e01` 的 `wenetbench` 各编译为独立进程，做 1 玩家、20 条/秒、2 秒、每 500 ms 断链并在 TCP / WS 间轮换的混合版本实测。新客户端连旧服务端、旧客户端连新服务端两组各恢复 4/4 次，各收齐 40 条上行和 40 条回显，缺失、重复、乱序和内容错误均为 0，客户端命令分别用时 3.223 s 和 2.728 s。旧端仍有其在线重传行为，表中的精确补发与整次拒绝用两端均升级的组合验收。[协议与配置边界](design.md#64-流控与预算)
+旧版自动历史上限为 16 条。以下历史测量的两个提交都使用 `we-net/1`。当前 `we-net/6` 需要两端同时升级。测量时将基线与 `d3a23f137e01` 的 `wenetbench` 各编译为独立进程，做 1 玩家、20 条/秒、2 秒、每 500 ms 断链并在 TCP / WS 间轮换的混合版本实测。新客户端连旧服务端、旧客户端连新服务端两组各恢复 4/4 次，各收齐 40 条上行和 40 条回显，缺失、重复、乱序和内容错误均为 0，客户端命令分别用时 3.223 s 和 2.728 s。旧端仍有其在线重传行为，表中的精确补发与整次拒绝用两端均升级的组合验收。[协议与配置边界](design.md#64-流控与队列容量)
 
 <details>
 <summary>复现混合版本双进程实测</summary>

@@ -24,13 +24,21 @@ type Offer struct {
 	WSS bool
 }
 
-// CheckResume runs on both endpoints before using the old session. The data
-// codec stays fixed even if the server starts offering additional algorithms.
-func (o Offer) CheckResume(next Offer, selected wire.Compression) error {
+// DataCodec uses the server's HELLO settings for both directions.
+func (o Offer) DataCodec() (*wire.DataCodec, error) {
+	codec, err := wire.NewDataCodec(int(o.MaxPlain), wire.Compression(o.Compression))
+	if err != nil {
+		return nil, session.Incompatible
+	}
+	return codec, nil
+}
+
+// CheckResume runs before the client presents its token and before the server reserves a link.
+func (o Offer) CheckResume(next Offer) error {
 	if o.Encrypted != next.Encrypted || o.WSS != next.WSS {
 		return session.EncryptionMismatch
 	}
-	if o.MaxPlain != next.MaxPlain || o.GraceMS != next.GraceMS || next.CompressionMask&(1<<selected) == 0 {
+	if o.Hello != next.Hello {
 		return session.Incompatible
 	}
 	return nil

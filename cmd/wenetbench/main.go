@@ -50,6 +50,8 @@ func command(ctx context.Context, args []string, out, stderr io.Writer) error {
 		c := serveConfig{limits: server.DefaultLimits()}
 		f.Func("listen", "listen endpoint (repeatable)", func(ep string) error { c.listen = append(c.listen, ep); return nil })
 		f.StringVar(&c.publicOut, "public-key-out", "bench.pub", "write hex Ed25519 public key to this file")
+		f.StringVar(&c.compression, "compression", "none", "server DATA compression (none or lz4)")
+		f.IntVar(&c.limits.MaxPlain, "max-plain", c.limits.MaxPlain, "maximum uncompressed message bytes in either direction")
 		f.IntVar(&c.limits.ConnectionsPerIP, "max-conns-per-ip", c.limits.ConnectionsPerIP, "connections per IP")
 		f.IntVar(&c.limits.HandshakesPerIP, "max-handshakes-per-ip", c.limits.HandshakesPerIP, "concurrent handshakes per IP")
 		f.StringVar(&c.cert, "tls-cert", "", "WSS certificate PEM")
@@ -81,10 +83,9 @@ func command(ctx context.Context, args []string, out, stderr io.Writer) error {
 		f.IntVar(&c.EchoBatch, "echo-batch", 0, "maximum uploads received and echoed together (1..16, 0 follows batch)")
 		f.Uint64Var(&c.Seed, "seed", c.Seed, "workload and reconnect timing seed")
 		f.StringVar(&c.Pattern, "pattern", "", "random, repeated or mixed")
-		f.StringVar(&c.Compression, "compression", "", "none or lz4")
 		f.DurationVar(&c.Every, "disconnect-every", c.Every, "interval between physical link cuts")
 		f.DurationVar(&c.SlowPause, "slow-pause", c.SlowPause, "initial consumer pause in slow or mixed")
-		f.IntVar(&c.ReceiveSlots, "recv-slots", c.ReceiveSlots, "player receive queue messages (slow defaults to 8)")
+		f.IntVar(&c.ReceiveSlots, "recv-slots", c.ReceiveSlots, "player receive queue messages (overflow ends the session)")
 		f.DurationVar(&c.Drain, "drain", c.Drain, "deadline after steady traffic to finish delivery and ACKs")
 		f.DurationVar(&c.ConnectTimeout, "connect-timeout", c.ConnectTimeout, "timeout for a connection or control exchange")
 		if err := f.Parse(args[1:]); err != nil {
@@ -96,9 +97,6 @@ func command(ctx context.Context, args []string, out, stderr io.Writer) error {
 		c.Endpoint = strings.TrimSpace(c.Endpoint)
 		explicit := make(map[string]bool)
 		f.Visit(func(o *flag.Flag) { explicit[o.Name] = true })
-		if c.Scenario == "slow" && !explicit["recv-slots"] {
-			c.ReceiveSlots = 8
-		}
 		if (c.Scenario == "compress" || c.Scenario == "mixed") && !explicit["payload"] {
 			c.Payload = 2048
 		}
@@ -109,12 +107,6 @@ func command(ctx context.Context, args []string, out, stderr io.Writer) error {
 				c.Pattern = "repeated"
 			case "mixed":
 				c.Pattern = "mixed"
-			}
-		}
-		if c.Compression == "" {
-			c.Compression = "none"
-			if c.Scenario == "compress" || c.Scenario == "mixed" {
-				c.Compression = "lz4"
 			}
 		}
 		if err := c.validate(); err != nil {

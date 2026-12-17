@@ -9,28 +9,31 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol/secure"
+	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 )
 
 type Limits struct {
-	session.Limits
-	GlobalSendBytes    int64
-	GlobalReceiveBytes int64
-	DetachedBytes      int64
-	DetachedSessions   int
-	ConnectionsPerIP   int
-	HandshakesPerIP    int
-	Handshakes         int
-	HandshakeTimeout   time.Duration
+	session.Limits // 每个会话独立生效的收发和重放限制
+
+	MaxPlain    int           // 双向单条消息原始载荷上限（字节），按压缩前的大小计算
+	GracePeriod time.Duration // 断线重连宽限期，0 表示关闭恢复
+
+	ConnectionsPerIP int           // 单个 IP 的并发连接数上限，含握手中的连接
+	HandshakesPerIP  int           // 单个 IP 的并发握手数上限
+	Handshakes       int           // 所有监听地址共享的并发握手数上限
+	HandshakeTimeout time.Duration // 新建或恢复会话时单次握手的超时时间
 }
 
 func DefaultLimits() Limits {
 	return Limits{
-		Limits:          session.DefaultLimits(),
-		GlobalSendBytes: 256 << 20, GlobalReceiveBytes: 256 << 20,
-		DetachedBytes: 64 << 20, DetachedSessions: 4096,
-		ConnectionsPerIP: 128, HandshakesPerIP: 8, Handshakes: 256,
+		Limits:           session.DefaultLimits(),
+		MaxPlain:         wire.DefaultMaxPlain,
+		GracePeriod:      120 * time.Second,
+		ConnectionsPerIP: 128,
+		HandshakesPerIP:  8,
+		Handshakes:       256,
 		HandshakeTimeout: 5 * time.Second,
 	}
 }
@@ -100,17 +103,7 @@ func WithDriver(d transport.Driver) Option {
 	return func(s *Server) error { s.overrides = append(s.overrides, d); return nil }
 }
 
-func WithGracePeriod(d time.Duration) Option {
-	return func(s *Server) error {
-		if d < 0 || d > math.MaxUint32*time.Millisecond {
-			return errors.New("server: invalid grace period in milliseconds")
-		}
-		s.grace = ((d + time.Millisecond - 1) / time.Millisecond) * time.Millisecond
-		return nil
-	}
-}
-
-// WithCompression enables LZ4 for clients that offer it. The default is false.
+// WithCompression enables LZ4 for both directions. The default is false.
 func WithCompression(enabled bool) Option {
 	return func(s *Server) error {
 		s.compression = enabled
@@ -118,18 +111,30 @@ func WithCompression(enabled bool) Option {
 	}
 }
 
+func (l Limits) Validate() error {
+	if err := l.Limits.Validate(); err != nil {
+		return err
+	}
+	if l.MaxPlain < 1 || l.MaxPlain > wire.MaxPlain {
+		return errors.New("server: invalid maximum message size")
+	}
+	if l.GracePeriod < 0 || l.GracePeriod > math.MaxUint32*time.Millisecond {
+		return errors.New("server: invalid grace period in milliseconds")
+	}
+	if l.ConnectionsPerIP < 1 || l.HandshakesPerIP < 1 || l.Handshakes < 1 || l.HandshakeTimeout <= 0 {
+		return errors.New("server: invalid handshake limit")
+	}
+	return nil
+}
+
 func WithLimits(l Limits) Option {
 	return func(s *Server) error {
 		if err := l.Validate(); err != nil {
 			return err
 		}
-		if l.GlobalSendBytes < 1 || l.GlobalReceiveBytes < int64(l.MaxPlain) || l.DetachedBytes < 0 || l.DetachedSessions < 0 {
-			return errors.New("server: invalid buffer capacity")
-		}
-		if l.ConnectionsPerIP < 1 || l.HandshakesPerIP < 1 || l.Handshakes < 1 || l.HandshakeTimeout <= 0 {
-			return errors.New("server: invalid handshake limit")
-		}
 		s.limits = l
+		// The local deadline and HELLO share the same whole milliseconds.
+		s.limits.GracePeriod = ((l.GracePeriod + time.Millisecond - 1) / time.Millisecond) * time.Millisecond
 		return nil
 	}
 }

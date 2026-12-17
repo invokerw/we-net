@@ -43,7 +43,7 @@ def measure(binary, case, traced, seconds, env):
             trace = ["strace", "-f", "-qq", "-c", "-U", "calls,errors,name", "-o", tmp / side]
             return (trace if traced else []) + [binary] + args
 
-        serve = command("server", ["serve", "-listen", "tcp://127.0.0.1:0", "-public-key-out", key])
+        serve = command("server", ["serve", "-compression", "none", "-listen", "tcp://127.0.0.1:0", "-public-key-out", key])
         with subprocess.Popen(serve, env=env, stdout=subprocess.PIPE, text=True,
                               start_new_session=True) as server:
             try:
@@ -61,7 +61,7 @@ def measure(binary, case, traced, seconds, env):
                 run = command("client", ["run", "-endpoint", ready[1], "-server-key", key,
                               "-scenario", "echo", "-clients", str(PLAYERS), "-rate", str(RATE),
                               "-duration", f"{seconds}s", "-ramp", "0s", "-drain", "15s",
-                              "-payload", "64", "-pattern", "random", "-compression", "none",
+                              "-payload", "64", "-pattern", "random",
                               "-seed", "42", "-upload-burst", str(burst), "-batch", str(batch),
                               "-echo-batch", "1", "-json", report])
                 with subprocess.Popen(run, env=env, start_new_session=True) as client:

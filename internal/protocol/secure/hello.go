@@ -25,10 +25,10 @@ const (
 	helloPrefix = headerSize + 2 + 4 + 4 + 32
 	rsaSize     = 3072 / 8
 	derSize     = 422 // PKIX RSA-3072, e = 65537
-	helloDomain = "we-net/5 hello"
+	helloDomain = "we-net/7 hello"
 )
 
-func header(kind byte) []byte { return []byte{'W', 'N', 5, kind} }
+func header(kind byte) []byte { return []byte{'W', 'N', 7, kind} }
 
 // KCP requires a client write before the server can accept the link. The
 // entire padded record must arrive before the server signs its response.
@@ -52,12 +52,12 @@ func ReadStart(ctx context.Context, link RecordLink) error {
 // Hello contains the server's fixed settings, excluding per-link randomness.
 type Hello struct {
 	Encrypted         bool
-	CompressionMask   byte
+	Compression       byte
 	MaxPlain, GraceMS uint32
 }
 
 func (h Hello) valid() bool {
-	return (h.CompressionMask == 1 || h.CompressionMask == 3) && h.MaxPlain > 0 && h.MaxPlain <= maxRecordSize-tagSize-18
+	return h.Compression <= 1 && h.MaxPlain > 0 && h.MaxPlain <= maxRecordSize-tagSize-18
 }
 
 type exchangeKey struct {
@@ -110,7 +110,7 @@ func encodeHello(h Hello, pool *KeyPool) ([]byte, *rsa.PrivateKey, error) {
 	}
 	b := make([]byte, helloPrefix)
 	copy(b, header(serverHello))
-	b[5] = h.CompressionMask
+	b[5] = h.Compression
 	binary.BigEndian.PutUint32(b[6:], h.MaxPlain)
 	binary.BigEndian.PutUint32(b[10:], h.GraceMS)
 	rand.Read(b[14:])
@@ -135,7 +135,7 @@ func (p *ClientPolicy) acceptHello(b []byte) (Hello, *rsa.PublicKey, error) {
 	if len(b) < helloPrefix+4 || !bytes.HasPrefix(b, header(serverHello)) || b[4] > 1 {
 		return Hello{}, nil, session.ProtocolError
 	}
-	h := Hello{Encrypted: b[4] == 1, CompressionMask: b[5],
+	h := Hello{Encrypted: b[4] == 1, Compression: b[5],
 		MaxPlain: binary.BigEndian.Uint32(b[6:]), GraceMS: binary.BigEndian.Uint32(b[10:])}
 	if !h.valid() {
 		return Hello{}, nil, session.ProtocolError

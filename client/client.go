@@ -40,12 +40,11 @@ type Stats struct {
 }
 
 type Client struct {
-	compression bool
-	endpoint    string
-	driver      transport.Driver
-	overrides   []transport.Driver
-	security    secure.ClientPolicy
-	trustedWSS  bool
+	endpoint   string
+	driver     transport.Driver
+	overrides  []transport.Driver
+	security   secure.ClientPolicy
+	trustedWSS bool
 
 	policy  ReconnectPolicy
 	limits  Limits
@@ -75,12 +74,11 @@ func New(endpoint string, handler EventHandler, opts ...Option) (*Client, error)
 		return nil, errors.New("client: nil event handler")
 	}
 	c := &Client{
-		endpoint:    endpoint,
-		handler:     handler,
-		compression: true,
-		policy:      ReconnectPolicy{100 * time.Millisecond, 5 * time.Second, 30 * time.Second},
-		limits:      session.DefaultLimits(),
-		logger:      slog.Default(),
+		endpoint: endpoint,
+		handler:  handler,
+		policy:   ReconnectPolicy{100 * time.Millisecond, 5 * time.Second, 30 * time.Second},
+		limits:   session.DefaultLimits(),
+		logger:   slog.Default(),
 	}
 	for _, opt := range opts {
 		if opt == nil {

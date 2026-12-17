@@ -28,7 +28,8 @@ type EventHandler interface {
 	// in progress. New sends queue behind the frozen replay range.
 	OnReconnect(s Session)
 	// OnResumeComplete follows OnReconnect once both peers have successfully
-	// handled all messages through their replay boundaries. An interrupted
+	// handled all messages through their replay boundaries. Pending messages
+	// are released for their first write at this point. An interrupted
 	// recovery has no completion event. The initial binding only calls OnOpen.
 	OnResumeComplete(s Session)
 	// OnClose runs once when an opened session ends, including failed recovery.
@@ -62,23 +63,26 @@ type Session interface {
 	// use. The application synchronizes access to the contents of the value.
 	SetContext(value any)
 	// Send copies one payload into the local queue, waiting for capacity or ctx.
-	// During replay and while detached with a protected queue, a full queue
-	// returns ErrWouldBlock so a handler can return and allow replay to finish.
+	// Only pending first writes consume capacity. A send waiting across a
+	// disconnect returns ErrWouldBlock. While offline or recovering, sends
+	// that cannot fit immediately also return ErrWouldBlock.
 	Send(ctx context.Context, payload []byte) error
 	// TrySend returns ErrWouldBlock immediately when sending would wait for capacity.
 	TrySend(payload []byte) error
 	// Close stops new sends and waits for the peer to admit queued messages.
 	// If ctx expires during the drain, Close ends the session and returns ctx.Err().
-	// If replay may need a handler to return, a drain using its callback
-	// context, a child or a context without a deadline returns ErrWouldBlock
-	// and continues in the background under ctx.
+	// If a first write may depend on a handler returning, even after a
+	// disconnect while waiting for ACK, Close with the callback context or
+	// a child returns ErrWouldBlock and continues in the background under ctx.
+	// A context without a deadline gets the same protection when inbound
+	// messages or replay are pending. Cancelling ctx stops the drain.
 	// Handle ErrWouldBlock inside OnMessage and return nil to let replay finish.
 	Close(ctx context.Context) error
 }
 
 // BatchSender is an optional Session capability. SendBatch copies the whole
 // batch into the queue in order, or returns an error without enqueuing any of it.
-// The same recovery capacity rule as Send applies.
+// The same capacity rule as Send applies.
 type BatchSender interface {
 	SendBatch(ctx context.Context, payloads [][]byte) error
 }

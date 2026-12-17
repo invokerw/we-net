@@ -61,7 +61,7 @@ func tcpBindings(t testing.TB, ctx context.Context, key ed25519.PrivateKey, capt
 			accepted <- result{err: err}
 			return
 		}
-		b, err := ServerBinding(ctx, link, "tcp", pool, secure.Hello{MaxPlain: wire.DefaultMaxPlain, CompressionMask: 3})
+		b, err := ServerBinding(ctx, link, "tcp", pool, secure.Hello{MaxPlain: wire.DefaultMaxPlain, Compression: 1})
 		accepted <- result{b, err}
 	}()
 	link, err := d.Dial(ctx, "tcp://"+ln.Addr().String())
@@ -126,12 +126,12 @@ func TestEncryptedBidirectionalFaults(t *testing.T) {
 	}
 	ca, sb := tcpBindings(t, ctx, key, nil)
 	l := session.DefaultLimits()
-	l.MaxPlain, l.ReceiveMessages, l.ReceiveBytes, l.InflightMessages = 1024, 5, 4096, 12
-	a, b := testEngine(t, l, wire.LZ4, nil, nil), testEngine(t, l, wire.LZ4, nil, nil)
+	const count = 96
+	l.SendMessages, l.ReceiveMessages = count, count
+	a, b := testEngine(t, l, wire.LZ4), testEngine(t, l, wire.LZ4)
 	defer a.Close(ctx)
 	defer b.Close(ctx)
 	ac, bc := &faultBinding{Binding: ca}, &faultBinding{Binding: sb}
-	const count = 96
 	var sent [2][][]byte
 	for side, s := range []*Engine{a, b} {
 		for i := range count {
@@ -203,7 +203,7 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := testEngine(t, session.DefaultLimits(), wire.LZ4, nil, nil)
+	e := testEngine(t, session.DefaultLimits(), wire.LZ4)
 	defer e.Close(ctx)
 	payload := bytes.Repeat([]byte("snapshot"), 256)
 	if seq, err := e.Send(ctx, payload); seq != 1 || err != nil {

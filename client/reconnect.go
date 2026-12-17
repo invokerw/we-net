@@ -9,9 +9,9 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-func (c *Client) backoff(ctx context.Context, l *logicalSession) {
-	half := l.base / 2
-	timer := time.NewTimer(half + time.Duration(rand.Int64N(int64(l.base-half)+1)))
+func (c *Client) backoff(ctx context.Context, l *logicalSession, base time.Duration) {
+	half := base / 2
+	timer := time.NewTimer(half + time.Duration(rand.Int64N(int64(base-half)+1)))
 	defer timer.Stop()
 	l.base += min(l.base, c.policy.Maximum-l.base)
 	select {
@@ -25,13 +25,21 @@ func (c *Client) backoff(ctx context.Context, l *logicalSession) {
 func (c *Client) dialWithRetry(ctx context.Context, l *logicalSession, delay bool) error {
 	var cancel context.CancelFunc
 	for {
+		base := l.base
 		if l.engine != nil && cancel == nil {
-			deadline := l.engine.Status().Offline.Add(l.grace)
+			if l.offer.GraceMS == 0 {
+				return session.SessionGone
+			}
+			deadline := l.engine.Status().Offline.Add(time.Duration(l.offer.GraceMS) * time.Millisecond)
 			ctx, cancel = context.WithDeadlineCause(ctx, deadline, session.SessionGone)
 			defer cancel()
+			// Leave at least half the remaining time for the first RESUME.
+			// Later failures use normal backoff under the same deadline.
+			end, _ := ctx.Deadline()
+			base = min(base, max(0, time.Until(end)/2))
 		}
 		if delay {
-			c.backoff(ctx, l)
+			c.backoff(ctx, l, base)
 		}
 		if err := context.Cause(ctx); err != nil {
 			return err

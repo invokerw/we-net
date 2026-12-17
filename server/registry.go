@@ -2,53 +2,46 @@ package server
 
 import (
 	"context"
-	"math"
+	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol"
 	"github.com/invokerw/we-net/internal/protocol/secure"
-	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 )
 
 type entry struct {
-	engine      *protocol.Engine
-	pending     *protocol.Dispatcher // until the first successful commit
-	digest      secure.TokenDigest
-	offer       protocol.Offer
-	compression wire.Compression
+	engine  *protocol.Engine
+	pending *protocol.Dispatcher // 等待首次握手成功后启动的事件分派器
+	digest  secure.TokenDigest   // 恢复令牌摘要，用于验证重连请求
+	offer   protocol.Offer       // 握手时固定的链路与通信参数
 
-	candidate  *candidate
-	epoch      uint64
-	detachedAt time.Time
-	held       int64
-	index      int // -1 while absent from the offline heap
+	candidate  *candidate // 当前正在握手、尚未提交的候选连接预留
+	epoch      uint64     // 连接代次，首次为 1，每次成功预留重连时递增
+	detachedAt time.Time  // 离线时间
+	index      int        // 在离线最小堆中的位置，`-1` 表示不在堆中
 }
 
-// mu serializes reservation, READY, eviction and freeze. It can nest
+// mu serializes reservation, READY, expiry and freeze. It can nest
 // Engine.mu. No operation here needs to take Server.mu.
 type sessionRegistry struct {
-	mu                     sync.Mutex
-	stopping               bool
-	handler                EventHandler
-	handlers               sync.WaitGroup
-	limits                 Limits
-	grace                  time.Duration
-	sendBudget, recvBudget *protocol.Budget
-	totals                 Stats
+	mu       sync.Mutex
+	stopping bool
+	handler  EventHandler
+	logger   *slog.Logger
+	handlers sync.WaitGroup
+	limits   Limits // 资源限制
+	totals   Stats
 
-	shards  [32]map[session.ID]*entry
-	offline expiryWheel
-	bytes   int64
-	changes *protocol.Changes
+	shards  [32]map[session.ID]*entry // 会话索引
+	offline expiryWheel               // 管理离线会话的过期时间
+	changes *protocol.Changes         // 收集 Engine 的状态变化
 }
 
-func (r *sessionRegistry) init(limits Limits, grace time.Duration, handler EventHandler) {
-	r.limits, r.grace, r.handler = limits, grace, handler
-	r.sendBudget = protocol.NewBudget(int(min(limits.GlobalSendBytes, int64(math.MaxInt))))
-	r.recvBudget = protocol.NewBudget(int(min(limits.GlobalReceiveBytes, int64(math.MaxInt))))
-	r.offline.init(grace)
+func (r *sessionRegistry) init(limits Limits, handler EventHandler) {
+	r.limits, r.handler = limits, handler
+	r.offline.init(limits.GracePeriod)
 	for i := range r.shards {
 		r.shards[i] = make(map[session.ID]*entry)
 	}
@@ -68,6 +61,8 @@ func (r *sessionRegistry) register(e *entry) {
 
 // A failed first handshake can leave a resumable entry. Start its handler
 // exactly once, when either OPEN or a subsequent RESUME commits.
+// 一个逻辑 Session 对应一个长期存活的业务消息消费协程。
+// 即使底层 TCP 连接更换多次，这个协程和业务 Session 对象依然可以复用
 func (r *sessionRegistry) startHandler(e *entry) {
 	events := e.pending
 	if events == nil {
@@ -75,11 +70,8 @@ func (r *sessionRegistry) startHandler(e *entry) {
 	}
 	e.pending = nil
 	r.handlers.Go(func() {
-		s := newServerSession(e.engine, r)
-		events.Run(s, r.handler)
-		s.registry.Store(nil)
-		// An evicted entry can still have a retiring writer holding quota.
-		// Join it before the server publishes OnShutdown.
+		events.Run(e.engine.Session(), r.handler)
+		// Join retiring writers before the server publishes OnShutdown.
 		_ = e.engine.End(context.Background(), session.Normal)
 	})
 }
@@ -111,7 +103,7 @@ func (r *sessionRegistry) freeze() {
 }
 
 // Called after all handshake workers have exited. Wait outside the lock so
-// offline sends and application callbacks can finish during shutdown.
+// application callbacks can finish during shutdown.
 func (r *sessionRegistry) drain(ctx context.Context) {
 	var draining sync.WaitGroup
 	r.mu.Lock()
@@ -123,5 +115,7 @@ func (r *sessionRegistry) drain(ctx context.Context) {
 	}
 	r.mu.Unlock()
 	draining.Wait()
-	r.checkOffline()
+	r.mu.Lock()
+	r.reconcile(time.Now())
+	r.mu.Unlock()
 }

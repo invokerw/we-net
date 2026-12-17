@@ -2,13 +2,17 @@ package protocol
 
 import (
 	"context"
+	"encoding/hex"
 	"time"
+
+	"github.com/invokerw/we-net/session"
 )
 
 const (
 	ackDelay      = 20 * time.Millisecond
 	ackEvery      = 16
 	initialRTO    = 500 * time.Millisecond
+	resumeTimeout = 10 * time.Second
 	probeInterval = 10 * time.Second
 	idleTimeout   = 30 * time.Second
 	closeGrace    = 250 * time.Millisecond
@@ -24,14 +28,14 @@ func (b *activeBinding) rto() time.Duration {
 func (b *activeBinding) resetRTO(now time.Time) {
 	b.timeouts = 0
 	b.rtoStart = time.Time{}
-	if !b.peerPaused && b.engine.tx.ack < b.sent {
+	if b.engine.tx.ack < b.sent {
 		b.rtoStart = now
 	}
 	wake(b.timer)
 }
 
-// One timer drives ACK delay, the oldest unacknowledged DATA, flow probes and
-// liveness. It can fence a stalled write without waiting for network I/O.
+// One timer drives ACK delay, the oldest unacknowledged DATA, probes,
+// liveness and the absolute deadline for this binding's replay.
 func (b *activeBinding) timerLoop() {
 	e := b.engine
 	t := time.NewTimer(idleTimeout)
@@ -43,11 +47,31 @@ func (b *activeBinding) timerLoop() {
 			return
 		}
 		now := time.Now()
+		var resumeBy time.Time
+		if e.state == session.StateRecovering {
+			resumeBy = e.lifecycle.activeSince.Add(resumeTimeout)
+			if !resumeBy.After(now) {
+				// Keep the binding for the bounded CLOSE exchange. Snapshot
+				// progress before discard and invoke the logger outside the lock.
+				logger, sent, acked := e.logger, b.sent, e.tx.ack
+				received, handled := e.rx.received, e.rx.handled
+				localDone, peerDone := b.localDone, b.peerDone
+				e.terminate(session.SessionGone)
+				e.mu.Unlock()
+				logger.Warn("session resume timeout", "sid", hex.EncodeToString(e.id[:]),
+					"epoch", b.epoch, "timeout", resumeTimeout,
+					"sent", sent, "acked", acked, "replay_end", b.replayEnd,
+					"received", received, "handled", handled, "peer_replay_end", b.peerReplayEnd,
+					"local_done", localDone, "peer_done", peerDone)
+				continue
+			}
+		}
 		next := b.closeBy
-		var quota <-chan struct{}
 		if next.IsZero() {
-			quota = e.resumeReceive(b)
 			next = b.deadline(now)
+			if !resumeBy.IsZero() && resumeBy.Before(next) {
+				next = resumeBy
+			}
 		}
 		if !next.After(now) {
 			e.unbind(b, context.DeadlineExceeded)
@@ -60,7 +84,6 @@ func (b *activeBinding) timerLoop() {
 		select {
 		case <-t.C:
 		case <-b.timer:
-		case <-quota:
 		case <-b.ctx.Done():
 			return
 		}
@@ -71,10 +94,7 @@ func (b *activeBinding) timerLoop() {
 // return value asks the caller to detach under the same generation check.
 func (b *activeBinding) deadline(now time.Time) time.Time {
 	next := b.lastIn.Add(idleTimeout)
-	if b.readBlocked {
-		// ACKs and probes may be waiting behind the DATA held by our reader.
-		next = now.Add(idleTimeout)
-	} else if !next.After(now) {
+	if !next.After(now) {
 		return next
 	}
 	if !b.ackBy.IsZero() {
@@ -85,7 +105,7 @@ func (b *activeBinding) deadline(now time.Time) time.Time {
 			next = b.ackBy
 		}
 	}
-	if !b.readBlocked && !b.rtoStart.IsZero() {
+	if !b.rtoStart.IsZero() {
 		due := b.rtoStart.Add(b.rto())
 		if !due.After(now) {
 			b.timeouts++
@@ -107,9 +127,6 @@ func (b *activeBinding) deadline(now time.Time) time.Time {
 		last := b.lastIn
 		if b.lastOut.After(last) {
 			last = b.lastOut
-		}
-		if b.peerPaused && b.lastProbe.Before(last) {
-			last = b.lastProbe
 		}
 		due := last.Add(probeInterval)
 		if !due.After(now) {

@@ -166,7 +166,7 @@ func main() {
 	text := flag.String("message", "hello, we-net", "message to echo")
 	var enable features
 	flag.BoolVar(&enable.auth, "auth", false, "require the demo application login before echo")
-	flag.BoolVar(&enable.compress, "compress", false, "enable negotiated LZ4 compression")
+	flag.BoolVar(&enable.compress, "compress", false, "enable LZ4 in both directions")
 	flag.BoolVar(&enable.encrypt, "encrypt", false, "enable encryption on the server, the client negotiates automatically")
 	flag.Parse()
 	if err := run(*endpoint, *text, enable); err != nil {

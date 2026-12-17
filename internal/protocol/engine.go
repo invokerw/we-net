@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"sync"
 	"time"
@@ -22,12 +23,13 @@ type ActiveLink interface {
 var _ ActiveLink = (*Binding)(nil)
 
 // Engine owns one endpoint of both ordered streams. The mutex is the commit
-// point for enqueue, acknowledgement, quota accounting and binding changes.
+// point for enqueue, acknowledgement and binding changes.
 type Engine struct {
 	mu          sync.Mutex
 	id          session.ID
 	appContext  any
 	codec       *wire.DataCodec
+	logger      *slog.Logger
 	state       session.State
 	reason      session.Reason
 	active      *activeBinding
@@ -41,38 +43,33 @@ type Engine struct {
 	tx sendBuffer
 	rx recvBuffer
 
-	reservedRx, reservedLast uint64 // promises made before READY
-	replayPending            bool   // preserve the cutoff across interrupted replay
-	deferredLast             uint64 // tail released by the last completion, pinned until ACK
-	stats                    session.Stats
+	reservedRx, reservedPeerEnd uint64 // peer cursors promised before READY
+	committedPeerTried          uint64 // last committed peer replay boundary across bindings
+	replayPending               bool   // preserve the cutoff across interrupted replay
+	stats                       session.Stats
 }
 
-func NewEngine(id session.ID, limits session.Limits, codec *wire.DataCodec, sendBudget, recvBudget *Budget) (*Engine, error) {
+func NewEngine(id session.ID, limits session.Limits, codec *wire.DataCodec) (*Engine, error) {
 	if err := limits.Validate(); err != nil {
 		return nil, err
 	}
-	if codec == nil || codec.LocalMaxPlain() != limits.MaxPlain {
-		return nil, session.Incompatible
-	}
-	peer := codec.PeerMaxPlain()
-	if limits.SendBytes < peer || limits.InflightBytes < peer || !sendBudget.fits(peer) || !recvBudget.fits(limits.MaxPlain) {
-		return nil, session.Incompatible
-	}
-	maxHistory := limits.SendBytes / peer
-	if sendBudget != nil {
-		maxHistory = min(maxHistory, sendBudget.limit/peer)
-	}
-	if limits.ReplayMessages == 0 {
-		limits.ReplayMessages = min(session.DefaultReplayMessages, limits.SendMessages, maxHistory)
-	}
-	if limits.ReplayMessages > maxHistory {
+	if codec == nil {
 		return nil, session.Incompatible
 	}
 	return &Engine{
-		id: id, codec: codec, state: session.StateOpening,
-		tx: newSendBuffer(limits, sendBudget),
-		rx: newRecvBuffer(limits, recvBudget),
+		id: id, codec: codec, state: session.StateOpening, logger: slog.Default(),
+		tx: newSendBuffer(limits),
+		rx: newRecvBuffer(limits),
 	}, nil
+}
+
+// SetLogger configures endpoint diagnostics before the first binding.
+func (e *Engine) SetLogger(logger *slog.Logger) {
+	if logger != nil {
+		e.mu.Lock()
+		e.logger = logger
+		e.mu.Unlock()
+	}
 }
 
 func (e *Engine) ID() session.ID { return e.id }
@@ -92,7 +89,7 @@ func (e *Engine) statsLocked() session.Stats {
 	s := e.stats
 	s.State, s.CloseReason, s.Enqueued = e.state, e.reason, e.tx.last
 	s.Acked, s.Received = e.tx.ack, e.rx.received
-	s.SendBufBytes, s.RecvBufBytes = uint64(e.tx.bytes), uint64(e.rx.bytes)
+	s.SendBufBytes, s.RecvBufBytes = e.tx.bytes, e.rx.bytes
 	if e.state != session.StateClosed {
 		s.Inflight = e.tx.tried - e.tx.ack
 	}

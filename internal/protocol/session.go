@@ -70,30 +70,28 @@ func (s applicationSession) Close(ctx context.Context) error {
 		e.tx.changed.wake()
 	}
 	last := e.tx.last
-	// An OnMessage drain can depend on its own return, either directly for
-	// deferred DATA or through the other peer's receive window. Callers can
-	// replace the callback context, so never wait indefinitely in this case.
-	// Before READY we do not yet know the peer's replay boundary.
-	needsHandler := e.state != session.StateRecovering || e.rx.handled < e.active.peerReplayEnd
-	blocked := e.state != session.StateClosed && e.replayPending && last > e.tx.ack &&
-		needsHandler && (fromHandler || !bounded)
+	// A callback may replace its context with context.Background(). Avoid an
+	// unbounded wait when there is work for the handler or a pending replay.
+	mayYield := fromHandler || (!bounded && (e.rx.handled < e.rx.received || e.replayPending))
 	e.mu.Unlock()
-	if blocked && ctx.Err() == nil {
-		// Let the callback return without throwing away its enqueued reply.
-		// One drain owns the close, even if multiple callbacks request it.
-		if first {
-			go s.drain(ctx, last)
-		}
-		return session.ErrWouldBlock
+
+	err := s.drain(ctx, last, mayYield)
+	if err == session.ErrWouldBlock && first {
+		// Only the first caller transfers ownership of the drain. The worker
+		// can wait through any number of subsequent link changes.
+		go s.drain(ctx, last, false)
 	}
-	return s.drain(ctx, last)
+	return err
 }
 
-func (s applicationSession) drain(ctx context.Context, last uint64) error {
+func (s applicationSession) drain(ctx context.Context, last uint64, mayYield bool) error {
 	e := s.engine
 	var err error
 	if last > 0 {
-		err = e.WaitAck(ctx, last)
+		err = e.waitAck(ctx, last, mayYield)
+		if err == session.ErrWouldBlock {
+			return err
+		}
 	}
 	closeErr := e.End(ctx, session.Normal)
 	if err != nil {

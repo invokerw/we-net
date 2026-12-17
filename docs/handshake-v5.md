@@ -1,5 +1,7 @@
 # we-net/5 握手和应用登录迁移
 
+> 本文记录 v5 的握手和应用登录迁移。当前报文和升级步骤见 [we-net/7](handshake-v7.md)。
+
 基线为 `b7d3a6d`。本次升级同时改变 Go 接口和线协议。客户端和服务端需要配套发布，握手遇到其他版本时拒绝连接，不协商降级。已有 v4 会话和令牌不能跨版本恢复。切换时先排空旧会话，再让客户端建立新会话并执行应用登录。分批部署时可用独立端点隔离两个版本。
 
 ## 分层与接口
@@ -42,7 +44,7 @@ nonce = BE32(dir) || BE64(i)
 body  = AES-128-GCM.Seal(key, nonce, frame, AAD=T || nonce)
 ```
 
-[独立向量](../internal/protocol/secure/testdata/handshake-v5.json)由 [Node.js 脚本](../internal/protocol/secure/testdata/generate.mjs)生成。`up`、`down` 分别覆盖计数器 0、1、2²⁰−1 和 2²⁰。私钥仅用于测试。保留的 v4 向量只用于验证旧版拒绝。
+[独立向量](../internal/protocol/secure/testdata/handshake-v5.json)由当时的 Node.js 脚本生成。`up`、`down` 分别覆盖计数器 0、1、2²⁰−1 和 2²⁰。私钥仅用于测试。保留的 v4 向量只用于验证旧版拒绝。
 
 ## 应用登录与恢复
 

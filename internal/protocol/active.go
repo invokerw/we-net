@@ -22,8 +22,6 @@ type activeBinding struct {
 
 	first                              wire.Control
 	firstDeadline                      time.Time
-	peerPaused                         bool
-	readBlocked                        bool // reader holds the next DATA until receive space opens
 	advertised                         uint64
 	ackNow                             bool
 	ackBy                              time.Time
@@ -32,7 +30,7 @@ type activeBinding struct {
 	writingDone, localDone, peerDone   bool
 	pongPending, pingPending           bool
 	pongID, pingID                     uint64
-	pingAt, lastProbe                  time.Time
+	pingAt                             time.Time
 	srtt                               time.Duration
 	lastIn, lastOut, rtoStart, closeBy time.Time
 	timeouts                           int
@@ -47,7 +45,7 @@ func newActiveBinding(e *Engine, link ActiveLink, peerRx, replayEnd uint64) *act
 		pongTaken:  make(chan struct{}, 1),
 		advertised: e.rx.received,
 		sent:       peerRx, replayEnd: replayEnd,
-		lastIn: now, lastOut: now, lastProbe: now,
+		lastIn: now, lastOut: now,
 	}
 }
 
@@ -115,14 +113,29 @@ func (b *activeBinding) readLoop() {
 // Control writes have their own slot on each binding.
 var dataWriteSlots = make(chan struct{}, 64)
 
-func (b *activeBinding) writeData(job outbound) error {
+// takeDataSlot is called with the session locked. While waiting, let controls
+// interrupt the wait and recheck ownership before committing a first attempt.
+func (b *activeBinding) takeDataSlot() bool {
 	select {
 	case dataWriteSlots <- struct{}{}:
-		defer func() { <-dataWriteSlots }()
-	case <-b.ctx.Done():
-		return b.ctx.Err()
+		return true
+	default:
 	}
-	return b.link.WriteData(b.ctx, job.item.body, job.item.seq, job.ack)
+	e := b.engine
+	e.mu.Unlock()
+	select {
+	case dataWriteSlots <- struct{}{}:
+		e.mu.Lock()
+		if e.active == b && e.state != session.StateClosed {
+			return true
+		}
+		<-dataWriteSlots
+		return false
+	case <-b.writer:
+	case <-b.ctx.Done():
+	}
+	e.mu.Lock()
+	return false
 }
 
 func (b *activeBinding) writeLoop() {
@@ -145,7 +158,8 @@ func (b *activeBinding) writeLoop() {
 		case job.prepare:
 			e.prepare(b, job)
 		case job.item != nil:
-			err := b.writeData(job)
+			err := b.link.WriteData(b.ctx, job.item.body, job.item.seq, job.ack)
+			<-dataWriteSlots
 			e.finishWrite(b, job, err)
 			if err != nil {
 				e.disconnect(b, err)

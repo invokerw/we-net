@@ -55,7 +55,7 @@ func (h *testHandler) OnOpen(ctx context.Context, s session.Session) {
 	app := businessSession{s, ctx, sync.OnceFunc(func() { close(start) }), make(chan []byte), make(chan error, 1)}
 	s.SetContext(app)
 	h.sessions <- app
-	// Some tests inspect receive quotas before the application starts consuming.
+	// Some tests inspect receive buffers before the application starts consuming.
 	select {
 	case <-start:
 	case <-ctx.Done():
@@ -166,13 +166,13 @@ func (s *testServer) read(t testing.TB, b *protocol.Binding, kind wire.Kind) wir
 func (s *testServer) begin(t testing.TB) (*protocol.Binding, wire.Control) {
 	t.Helper()
 	b := s.dial(t)
-	s.send(t, b, wire.Control{Kind: wire.Open, Mask: wire.AllowNone, MaxPlain: 8192})
+	s.send(t, b, wire.Control{Kind: wire.Open})
 	ok := s.read(t, b, wire.OpenOK)
 	return b, ok
 }
-func (s *testServer) commit(t testing.TB, b *protocol.Binding, ok wire.Control, ack, replayEnd uint64, flags byte) wire.Control {
+func (s *testServer) commit(t testing.TB, b *protocol.Binding, ok wire.Control, ack, replayEnd uint64) wire.Control {
 	t.Helper()
-	s.send(t, b, wire.Control{Kind: wire.Ready, Ack: ack, Epoch: ok.Epoch, ReplayEnd: replayEnd, Flags: flags})
+	s.send(t, b, wire.Control{Kind: wire.Ready, Ack: ack, Epoch: ok.Epoch, ReplayEnd: replayEnd})
 	f := s.read(t, b, wire.ReadyOK)
 	if f.Epoch != ok.Epoch || f.Ack != ok.Ack {
 		t.Fatal("READY_OK mismatch")
@@ -181,13 +181,9 @@ func (s *testServer) commit(t testing.TB, b *protocol.Binding, ok wire.Control, 
 }
 func (s *testServer) openPeer(t testing.TB) (*protocol.Binding, wire.Control, businessSession) {
 	t.Helper()
-	return s.openPeerWithFlow(t, 0)
-}
-func (s *testServer) openPeerWithFlow(t testing.TB, flags byte) (*protocol.Binding, wire.Control, businessSession) {
-	t.Helper()
 	b, ok := s.begin(t)
-	if ready := s.commit(t, b, ok, 0, 0, flags); ready.Flags != 0 {
-		t.Fatal("new session started paused")
+	if ready := s.commit(t, b, ok, 0, 0); ready.Flags != 0 {
+		t.Fatal("unexpected READY_OK flags")
 	}
 	select {
 	case app := <-s.h.sessions:
@@ -273,11 +269,11 @@ func TestResumeTakeover(t *testing.T) {
 	if two.Epoch <= one.Epoch || two.TxTried != 0 {
 		t.Fatal("epoch/cursor after abort")
 	}
-	if ready := s.commit(t, repl, two, 0, 0, 0); ready.ReplayEnd != 0 {
+	if ready := s.commit(t, repl, two, 0, 0); ready.ReplayEnd != 0 {
 		t.Fatal("send during the failed candidate moved the replay boundary", ready)
 	}
 	s.send(t, repl, wire.Control{Kind: wire.ResumeDone, Epoch: two.Epoch})
-	codec, _ := wire.NewDataCodec(8192, s.limits.MaxPlain, wire.None)
+	codec, _ := wire.NewDataCodec(s.limits.MaxPlain, wire.None)
 	for {
 		f, err := repl.ReadActive(s.ctx, codec)
 		if err != nil {
@@ -299,81 +295,104 @@ func TestResumeTakeover(t *testing.T) {
 	})
 }
 
-func TestOfflineEvictionCompetesWithReady(t *testing.T) {
+func TestResumeRejectsTruncatedReplay(t *testing.T) {
+	s := startServer(t)
+	old, open, app := s.openPeer(t)
+	old.Close()
+	until(t, func() bool { return app.Stats().State == session.StateDetached })
+	link := s.dial(t)
+	req := resumeRequest(open)
+	req.TxTried = 3
+	s.send(t, link, req)
+	s.commit(t, link, s.read(t, link, wire.ResumeOK), 0, req.TxTried)
+	codec, _ := wire.NewDataCodec(s.limits.MaxPlain, wire.None)
+	body, _ := codec.Prepare([]byte("first"))
+	if err := link.WriteData(s.ctx, body, 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if msg, err := app.receive(s.ctx); err != nil || string(msg) != "first" {
+		t.Fatal(msg, err)
+	}
+	link.Close()
+	until(t, func() bool { return app.Stats().State == session.StateDetached })
+	req.TxTried = 1
+	s.reject(t, req, session.CursorMismatch)
+	if st := app.Stats(); st.State != session.StateDetached || st.Received != 1 {
+		t.Fatal(st)
+	}
+}
+
+func TestOfflineExpiryCompetesWithReady(t *testing.T) {
 	l := DefaultLimits()
-	l.DetachedSessions = 1
+	l.GracePeriod = 200 * time.Millisecond
 	s := startServer(t, WithLimits(l))
 	a, oa, first := s.openPeer(t)
-	b, ob, second := s.openPeer(t)
 	a.Close()
 	until(t, func() bool { return s.Stats().DetachedSessions == 1 })
 	candidate := s.dial(t)
 	s.send(t, candidate, resumeRequest(oa))
 	off := s.read(t, candidate, wire.ResumeOK)
-	b.Close()
-	until(t, func() bool { return first.Stats().State == session.StateClosed })
-	if first.ctx.Err() == nil {
-		until(t, func() bool { return first.ctx.Err() != nil })
+	select {
+	case <-first.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("grace not enforced during READY")
 	}
 	_ = candidate.WriteControl(s.ctx, wire.Control{Kind: wire.Ready, Epoch: off.Epoch})
 	if _, err := candidate.ReadCandidate(s.ctx, wire.ReadyOK); err == nil {
-		t.Fatal("evicted READY committed")
+		t.Fatal("expired READY committed")
 	}
 	s.reject(t, resumeRequest(oa), session.SessionGone)
-	repl := s.dial(t)
-	s.send(t, repl, resumeRequest(ob))
-	s.commit(t, repl, s.read(t, repl, wire.ResumeOK), 0, 0, 0)
-	if v := s.Stats(); v.DetachedEvictions != 1 || v.DetachedBytes != 0 || second.Stats().State != session.StateRecovering || v.ActiveSessions != 1 {
+	if v := s.Stats(); v.DetachedSessions+v.ActiveSessions+v.SendBufBytes+v.RecvBufBytes != 0 {
 		t.Fatal(v)
 	}
 }
 
-func TestOfflineGrowthAndGrace(t *testing.T) {
-	t.Run("append evicts oldest", func(t *testing.T) {
-		l := DefaultLimits()
-		l.DetachedBytes = 40 << 10
-		s := startServer(t, WithLimits(l))
-		a, oa, first := s.openPeer(t)
-		b, _, second := s.openPeer(t)
-		a.Close()
-		until(t, func() bool { return s.Stats().DetachedSessions == 1 })
-		b.Close()
-		until(t, func() bool { return s.Stats().DetachedSessions == 2 })
-		p := make([]byte, 8192)
-		for range 2 {
-			if err := second.TrySend(p); err != nil {
-				t.Fatal(err)
-			}
-		}
-		until(t, func() bool { return first.Stats().State == session.StateClosed })
-		s.reject(t, resumeRequest(oa), session.SessionGone)
-		st := s.Stats()
-		if st.DetachedSessions != 1 || st.DetachedBytes > uint64(l.DetachedBytes) || st.SendBufBytes != 16384 || st.DetachedEvictions != 1 {
-			t.Fatal(st)
-		}
-		_, err := first.receive(s.ctx)
-		if !errors.Is(err, session.SessionGone) {
+func TestOfflineGrowthKeepsOtherSessions(t *testing.T) {
+	s := startServer(t)
+	a, oa, first := s.openPeer(t)
+	b, _, second := s.openPeer(t)
+	a.Close()
+	until(t, func() bool { return s.Stats().DetachedSessions == 1 })
+	b.Close()
+	until(t, func() bool { return s.Stats().DetachedSessions == 2 })
+	p := make([]byte, s.limits.MaxPlain)
+	for range s.limits.SendMessages {
+		if err := second.TrySend(p); err != nil {
 			t.Fatal(err)
 		}
-	})
-	t.Run("candidate cannot extend grace", func(t *testing.T) {
-		s := startServer(t, WithGracePeriod(120*time.Millisecond))
-		a, ok, app := s.openPeer(t)
-		a.Close()
-		until(t, func() bool { return app.Stats().State == session.StateDetached })
-		r := s.dial(t)
-		s.send(t, r, resumeRequest(ok))
-		s.read(t, r, wire.ResumeOK)
-		select {
-		case <-app.ctx.Done():
-		case <-time.After(time.Second):
-			t.Fatal("grace not enforced during READY")
-		}
-		s.reject(t, resumeRequest(ok), session.SessionGone)
-		if st := s.Stats(); st.DetachedBytes != 0 || st.DetachedEvictions != 0 {
-			t.Fatal(st)
-		}
-	})
+	}
+	if err := second.TrySend(p); err != session.ErrWouldBlock {
+		t.Fatal(err)
+	}
+	if st := s.Stats(); st.DetachedSessions != 2 || st.SendBufBytes != uint64(len(p)*s.limits.SendMessages) {
+		t.Fatal(st)
+	}
+	repl := s.dial(t)
+	s.send(t, repl, resumeRequest(oa))
+	s.commit(t, repl, s.read(t, repl, wire.ResumeOK), 0, 0)
+	if v := s.Stats(); v.DetachedSessions != 1 || v.ActiveSessions != 1 || first.Stats().State != session.StateRecovering {
+		t.Fatal(v)
+	}
+}
+
+func TestZeroGraceDisablesResume(t *testing.T) {
+	l := DefaultLimits()
+	l.GracePeriod = 0
+	s := startServer(t, WithLimits(l))
+	b, ok, app := s.openPeer(t)
+	if b.GraceMS != 0 {
+		t.Fatal(b.GraceMS)
+	}
+	s.reject(t, resumeRequest(ok), session.SessionGone)
+	if st := app.Stats(); st.State != session.StateActive {
+		t.Fatal("disabled takeover interrupted a live session", st)
+	}
+	b.Close()
+	until(t, func() bool { return app.Stats().State == session.StateClosed })
+	s.reject(t, resumeRequest(ok), session.SessionGone)
+	if v := s.Stats(); v.DetachedSessions != 0 {
+		t.Fatal(v)
+	}
 }
 
 func TestAdmissionTimeoutAndRelease(t *testing.T) {
@@ -419,7 +438,7 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 				}
 				limitCtx, cancel := context.WithTimeout(s.ctx, time.Second)
 				defer cancel()
-				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 5, 1}) {
+				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 7, 1}) {
 					t.Fatal("missing SERVER_HELLO", err)
 				}
 				// Withhold KEY_REQ. The original handshake deadline must still apply.
@@ -452,19 +471,18 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 	})
 }
 
-func TestFlowControlAfterACKBurst(t *testing.T) {
+func TestSendDuringACKBurst(t *testing.T) {
 	s := startServer(t)
-	peer, _, app := s.openPeerWithFlow(t, wire.Paused)
+	peer, _, app := s.openPeer(t)
 	payload := []byte("queued")
 	if err := app.TrySend(payload); err != nil {
 		t.Fatal(err)
 	}
 	for range 1024 {
-		s.send(t, peer, wire.Control{Kind: wire.ACK, Flags: wire.Paused})
+		s.send(t, peer, wire.Control{Kind: wire.ACK})
 	}
-	// Only the final ACK allows the queued DATA to be sent.
-	s.send(t, peer, wire.Control{Kind: wire.ACK})
-	codec, _ := wire.NewDataCodec(8192, s.limits.MaxPlain, wire.None)
+
+	codec, _ := wire.NewDataCodec(s.limits.MaxPlain, wire.None)
 	f, err := peer.ReadActive(s.ctx, codec)
 	if err != nil {
 		t.Fatal(err)
@@ -507,7 +525,7 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 			limits.ReceiveMessages = 1
 			s := startServer(t, WithLimits(limits))
 			old, ok, app := s.openPeer(t)
-			codec, _ := wire.NewDataCodec(8192, limits.MaxPlain, wire.None)
+			codec, _ := wire.NewDataCodec(limits.MaxPlain, wire.None)
 			body, _ := codec.Prepare([]byte{11})
 			if err := app.Session.(session.BatchSender).SendBatch(s.ctx, [][]byte{{21}, {22}}); err != nil {
 				t.Fatal(err)
@@ -550,12 +568,12 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 			if reply.Ack != peerRx || reply.TxTried != 2 {
 				t.Fatal("incorrect frozen watermarks")
 			}
-			ready := s.commit(t, next, reply, peerRx, 1, 0)
-			if ready.ReplayEnd != 3 {
+			ready := s.commit(t, next, reply, peerRx, 1)
+			if ready.ReplayEnd != 2 {
 				t.Fatalf("server replay end = %d", ready.ReplayEnd)
 			}
-			if (ready.Flags == wire.Paused) != tc.delivered {
-				t.Fatal("incorrect READY_OK receive flow", ready.Flags)
+			if ready.Flags != 0 {
+				t.Fatal("incorrect READY_OK flags", ready.Flags)
 			}
 			if !tc.delivered {
 				if err := next.WriteData(s.ctx, body, 1, peerRx); err != nil {
@@ -566,31 +584,26 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 			if err != nil || !bytes.Equal(first, []byte{11}) {
 				t.Fatal(first, err)
 			}
-			// Wait for the receiver to reopen its single slot before the next DATA.
-			resumedFlow, done := false, false
-			for peerRx < 3 || !resumedFlow || !done {
+			done := false
+			for peerRx < 3 {
 				frame, err := next.ReadActive(s.ctx, codec)
 				if err != nil {
 					t.Fatal(err)
 				}
 				switch frame.Control.Kind {
 				case wire.ResumeDone:
-					if peerRx != 3 || frame.Control.Ack != 1 || frame.Control.Epoch != reply.Epoch {
+					if done || peerRx != 2 || frame.Control.Ack != 1 || frame.Control.Epoch != reply.Epoch {
 						t.Fatal("invalid RESUME_DONE")
 					}
 					done = true
-				case wire.ACK:
-					if frame.Control.Ack == 1 && frame.Control.Flags == 0 {
-						resumedFlow = true
-					}
+					s.send(t, next, wire.Control{Kind: wire.ResumeDone, Ack: peerRx, Epoch: reply.Epoch})
 				case wire.Data:
 					peerRx++
-					if frame.Message.Seq != peerRx || !bytes.Equal(frame.Message.Payload, []byte{20 + byte(peerRx)}) {
-						t.Fatal("duplicate or missing message", frame.Message, peerRx)
+					if (peerRx == 3 && !done) || frame.Message.Seq != peerRx || !bytes.Equal(frame.Message.Payload, []byte{20 + byte(peerRx)}) {
+						t.Fatal("premature, duplicate or missing message", frame.Message, peerRx)
 					}
 				}
 			}
-			s.send(t, next, wire.Control{Kind: wire.ResumeDone, Ack: peerRx, Epoch: reply.Epoch})
 			if err := next.WriteData(s.ctx, body, 2, peerRx); err != nil {
 				t.Fatal(err)
 			}
@@ -603,21 +616,30 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 	}
 }
 
-func TestShutdownDeadlineWakesSendersAndRevokes(t *testing.T) {
+func TestShutdownDeadlineRejectsSendersAndRevokes(t *testing.T) {
 	l := DefaultLimits()
 	l.SendMessages = 1
 	s := startServer(t, WithLimits(l))
-	raw, _, app := s.openPeerWithFlow(t, wire.Paused)
+	raw, _, app := s.openPeer(t)
 	if err := app.TrySend(nil); err != nil {
 		t.Fatal(err)
 	}
-	blocked := make(chan error, 1)
-	go func() { blocked <- app.Send(s.ctx, nil) }()
+	// The first write leaves the send queue before its ACK. Hold that ACK
+	// to keep the shutdown drain pending.
+	codec, _ := wire.NewDataCodec(l.MaxPlain, wire.None)
+	if f, err := raw.ReadActive(s.ctx, codec); err != nil || f.Message.Seq != 1 {
+		t.Fatal(f, err)
+	}
 	drain, cancel := context.WithCancel(s.ctx)
 	defer cancel()
 	first, second := make(chan error, 1), make(chan error, 1)
 	go func() { first <- s.Shutdown(drain) }()
-	if err := <-blocked; !errors.Is(err, session.Shutdown) {
+	until(t, func() bool {
+		s.sessions.mu.Lock()
+		defer s.sessions.mu.Unlock()
+		return s.sessions.stopping
+	})
+	if err := app.Send(s.ctx, nil); !errors.Is(err, session.Shutdown) {
 		t.Fatal(err)
 	}
 	go func() { second <- s.Shutdown(s.ctx) }()

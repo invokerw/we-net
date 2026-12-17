@@ -8,7 +8,6 @@ import (
 
 	"github.com/invokerw/we-net/internal/protocol"
 	"github.com/invokerw/we-net/internal/protocol/secure"
-	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 )
 
@@ -23,15 +22,13 @@ type logicalSession struct {
 	security secure.ClientPolicy // persists across all retries of this session
 
 	// OPEN_OK establishes the session ID, even if READY_OK is lost.
-	offer       protocol.Offer
-	compression wire.Compression
-	engine      *protocol.Engine
-	token       [32]byte
-	epoch       uint64
-	grace       time.Duration
-	events      *protocol.Dispatcher
-	notified    <-chan struct{}
-	base        time.Duration
+	offer    protocol.Offer
+	engine   *protocol.Engine
+	token    [32]byte
+	epoch    uint64
+	events   *protocol.Dispatcher
+	notified <-chan struct{}
+	base     time.Duration
 }
 
 // Connect waits for the initial handshake. Concurrent callers share a session.
@@ -182,8 +179,8 @@ func (c *Client) finish(l *logicalSession, err error) {
 
 // Close permanently closes the client. It cancels a pending Connect or drains
 // the published session before waiting for its recovery loop to exit.
-// If Session.Close returns ErrWouldBlock during replay, Close returns that
-// error immediately and the client finishes closing in the background.
+// If Session.Close returns ErrWouldBlock on disconnect or during recovery,
+// Close returns it immediately and the client finishes closing under ctx.
 func (c *Client) Close(ctx context.Context) error {
 	c.mu.Lock()
 	c.closed = true

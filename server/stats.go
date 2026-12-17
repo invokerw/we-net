@@ -9,14 +9,12 @@ import (
 type Stats struct {
 	ActiveSessions     uint64 `json:"active_sessions"`
 	DetachedSessions   uint64 `json:"detached_sessions"`
-	DetachedBytes      uint64 `json:"detached_bytes"`
 	HandshakesInFlight uint64 `json:"handshakes_in_flight"`
 	SendBufBytes       uint64 `json:"send_buf_bytes"`
 	RecvBufBytes       uint64 `json:"recv_buf_bytes"`
 	ResumeAttempts     uint64 `json:"resume_attempts"`
 	ResumeSuccesses    uint64 `json:"resume_successes"`
 	ResumeFailures     uint64 `json:"resume_failures"`
-	DetachedEvictions  uint64 `json:"detached_evictions"`
 	Retransmits        uint64 `json:"retransmits"`
 	Duplicates         uint64 `json:"duplicates"`
 }
@@ -46,7 +44,6 @@ func (r *sessionRegistry) stats() Stats {
 	defer r.mu.Unlock()
 	r.reconcile(time.Now())
 	st := r.totals
-	st.DetachedBytes = uint64(r.bytes)
 	st.DetachedSessions = uint64(r.offline.count)
 	for _, shard := range r.shards {
 		for _, e := range shard {
@@ -54,11 +51,11 @@ func (r *sessionRegistry) stats() Stats {
 			if stats.State == session.StateActive || stats.State == session.StateRecovering {
 				st.ActiveSessions++
 			}
+			st.SendBufBytes += stats.SendBufBytes
+			st.RecvBufBytes += stats.RecvBufBytes
 			st.Duplicates += stats.Duplicates
 			st.Retransmits += stats.Retransmits
 		}
 	}
-	st.SendBufBytes = r.sendBudget.Used()
-	st.RecvBufBytes = r.recvBudget.Used()
 	return st
 }

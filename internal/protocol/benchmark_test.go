@@ -32,7 +32,7 @@ func BenchmarkOrderedSession(b *testing.B) {
 			}
 			client, server := tcpBindings(b, ctx, key, nil)
 			l := session.DefaultLimits()
-			sender, receiver := testEngine(b, l, tc.compression, nil, nil), testEngine(b, l, tc.compression, nil, nil)
+			sender, receiver := testEngine(b, l, tc.compression), testEngine(b, l, tc.compression)
 			defer sender.Close(ctx)
 			defer receiver.Close(ctx)
 			if err = sender.Activate(client, 0); err != nil {

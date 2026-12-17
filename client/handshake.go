@@ -56,7 +56,7 @@ func (c *Client) attempt(ctx context.Context, l *logicalSession) (err error) {
 	if !resuming {
 		peer, err = c.open(handshake, b, l)
 	} else {
-		if err := l.offer.CheckResume(b.Offer, l.compression); err != nil {
+		if err := l.offer.CheckResume(b.Offer); err != nil {
 			return err
 		}
 		c.mu.Lock()
@@ -82,7 +82,7 @@ func (c *Client) attempt(ctx context.Context, l *logicalSession) (err error) {
 	if err != nil {
 		return err
 	}
-	if ok.Epoch != peer.Epoch || ok.Ack != peer.Ack || ok.ReplayEnd < peer.TxTried {
+	if ok.Epoch != peer.Epoch || ok.Ack != peer.Ack || ok.ReplayEnd != peer.TxTried {
 		return session.ProtocolError
 	}
 	if err = handshake.Err(); err != nil {
@@ -100,29 +100,24 @@ func (c *Client) attempt(ctx context.Context, l *logicalSession) (err error) {
 }
 
 func (c *Client) open(ctx context.Context, b *protocol.Binding, l *logicalSession) (wire.Control, error) {
-	req := wire.Control{Kind: wire.Open, Mask: wire.OfferedCompression(c.compression), MaxPlain: uint32(c.limits.MaxPlain)}
-	if err := b.WriteControl(ctx, req); err != nil {
+	codec, err := b.Offer.DataCodec()
+	if err != nil {
+		return wire.Control{}, err
+	}
+	if err := b.WriteControl(ctx, wire.Control{Kind: wire.Open}); err != nil {
 		return wire.Control{}, err
 	}
 	ok, err := response(ctx, b, wire.OpenOK)
 	if err != nil {
 		return ok, err
 	}
-	selected, err := wire.SelectCompression(req.Mask, wire.CompressionMask(b.CompressionMask))
-	if err != nil || ok.Epoch != 1 || ok.Compression != selected || ok.MaxPlain != b.MaxPlain || ok.GraceMS != b.GraceMS {
-		return ok, session.ProtocolError
-	}
-	codec, err := wire.NegotiatedData(req, ok, true)
-	if err != nil {
-		return ok, session.ProtocolError
-	}
-	e, err := protocol.NewEngine(ok.SID, c.limits, codec, nil, nil)
+	e, err := protocol.NewEngine(ok.SID, c.limits, codec)
 	if err != nil {
 		return ok, err
 	}
+	e.SetLogger(c.logger)
 	l.token, l.epoch = ok.Token, ok.Epoch
-	l.offer, l.compression = b.Offer, selected
-	l.grace = time.Duration(ok.GraceMS) * time.Millisecond
+	l.offer = b.Offer
 	l.events = e.Subscribe(nil)
 	l.notified = l.events.Started()
 	c.mu.Lock()

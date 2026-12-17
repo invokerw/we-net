@@ -22,17 +22,18 @@ import (
 
 type service struct {
 	server.BuiltinHandler
-	srv    *server.Server
-	limits server.Limits
-	meter  meter
-	build  build
-	ready  func([]string)
+	srv         *server.Server
+	limits      server.Limits
+	compression string
+	meter       meter
+	build       build
+	ready       func([]string)
 }
 
 func (h *service) OnBoot(*server.Server) { _, eps := h.meter.snapshot(); h.ready(eps) }
 func (h *service) sample() snapshot {
 	r, eps := h.meter.snapshot()
-	return snapshot{benchVersion, h.build, h.limits, eps, h.srv.Stats(), processNow(), r}
+	return snapshot{benchVersion, h.build, h.limits, h.compression, eps, h.srv.Stats(), processNow(), r}
 }
 
 type receipt struct {
@@ -97,7 +98,7 @@ func (h *service) runSession(ctx context.Context, s *benchSession) {
 		}
 	}
 	var w workload
-	if receiveJSON(ctx, s, startMsg, &w) != nil || w.validate() != nil || login != (benchLogin{w.Run, w.Player}) {
+	if receiveJSON(ctx, s, startMsg, &w) != nil || w.validate() != nil || w.Payload > h.limits.MaxPlain || login != (benchLogin{w.Run, w.Player}) {
 		return
 	}
 	if sendJSON(ctx, s, readyMsg, benchVersion) != nil {
@@ -182,14 +183,21 @@ type serveConfig struct {
 	listen               []string
 	publicOut, cert, key string
 	limits               server.Limits
+	compression          string
 }
 
 func serve(ctx context.Context, c serveConfig, ready func([]string), output io.Writer) error {
+	if c.compression == "" {
+		c.compression = "none"
+	}
+	if c.compression != "none" && c.compression != "lz4" {
+		return errors.New("compression must be none or lz4")
+	}
 	public, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return err
 	}
-	h := &service{limits: c.limits, build: buildInfo()}
+	h := &service{limits: c.limits, compression: c.compression, build: buildInfo()}
 	var opts []server.Option
 	var overrides []transport.Driver
 	if c.cert != "" || c.key != "" {
@@ -215,7 +223,7 @@ func serve(ctx context.Context, c serveConfig, ready func([]string), output io.W
 		}
 	}
 	opts = append(opts, server.WithServerKey(key),
-		server.WithCompression(true), server.WithLimits(c.limits))
+		server.WithCompression(c.compression == "lz4"), server.WithLimits(c.limits))
 	h.srv, err = server.New(c.listen, h, opts...)
 	if err != nil {
 		return err

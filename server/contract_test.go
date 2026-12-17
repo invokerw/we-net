@@ -44,9 +44,11 @@ func TestPublicContract(t *testing.T) {
 	listen := []string{"tcp://127.0.0.1:0", "ws://127.0.0.1:0/game"}
 	serverHandler := server.BuiltinHandler{}
 	clientHandler := client.BuiltinHandler{}
+	limits := server.DefaultLimits()
+	limits.GracePeriod = time.Minute
 	s, err := server.New(listen, serverHandler, server.WithServerKey(key),
 		server.WithDriver(tcp.New()),
-		server.WithGracePeriod(time.Minute), server.WithLimits(server.DefaultLimits()), server.WithLogger(slog.Default()),
+		server.WithLimits(limits), server.WithLogger(slog.Default()),
 	)
 	if err != nil {
 		t.Fatal(err)

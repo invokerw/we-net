@@ -2,7 +2,7 @@ package protocol
 
 import "sync"
 
-// Changes coalesces state and storage updates. Producers can mark a change
+// Changes coalesces lifecycle transitions. Producers can mark a change
 // under Engine.mu without calling the consumer or waiting for a snapshot.
 type Changes struct {
 	mu      sync.Mutex
@@ -33,7 +33,7 @@ func (c *Changes) Take() map[*Engine]struct{} {
 	return pending
 }
 
-// Forget drops the final mark when an engine is explicitly evicted.
+// Forget drops the final mark when an engine is retired.
 func (c *Changes) Forget(e *Engine) {
 	c.mu.Lock()
 	delete(c.pending, e)

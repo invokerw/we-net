@@ -4,7 +4,7 @@ we-net 是面向多人游戏的 Go 长连接网络库，提供客户端和服务
 
 每个 `Client` 只连接一个端点。玩家掉线后，客户端自动重拨原地址。重拨回到同一个服务进程、服务端仍保留会话且两端缓存都能补齐时，游戏逻辑沿用原来的会话对象。双方从对端最后连续接收的下一包开始补发。**等两端都处理完补发消息，再发送新消息。** 会话过期、缓存不足或进程重启后，由游戏重新登录并同步状态。
 
-**当前协议为 `we-net/5`**。客户端与服务端需要配套升级并建立新会话。玩家认证由游戏协议处理，旧版 Go 接口与报文的变化见[迁移指南](docs/handshake-v5.md)。
+**当前协议为 `we-net/7`**。客户端与服务端需要配套升级并建立新会话。玩家认证由游戏协议处理。详见 [v7 迁移与恢复规则](docs/handshake-v7.md)。
 
 ## 快速体验
 
@@ -49,13 +49,25 @@ c, err := client.New("tcp://127.0.0.1:7111", client.BuiltinHandler{})
 
 恢复保留 `s.Context()` 和待处理的消息。会话层检查恢复令牌，应用仍需管理账号授权期限。撤销权限时及时结束关联会话，`OnReconnect` 无法阻止已排队消息的重放。
 
+### 配置容量和恢复时间
+
+```go
+limits := server.DefaultLimits()
+limits.MaxPlain = 16 << 10 // 双向单条消息最多 16 KiB
+limits.GracePeriod = 30 * time.Second
+limits.ReplayMessages = 32 // 最多保留最近 32 条已尝试写出且未确认的下行消息
+srv, err := server.New(listen, handler, server.WithLimits(limits))
+```
+
+服务端默认 `MaxPlain` 为 8 KiB，按压缩前的载荷计算。默认宽限期 120 秒，设为 0 关闭断线恢复。两端独立设置待发、重放、接收三个队列，默认各 64 个槽位，载荷按需分配。所有限制都拒绝负值。默认单端单会话的环内原始载荷最多 **1.5 MiB**。应用负责限制玩家数量、登录时长和离线保留数量，部署时还要为首次握手中断后等待恢复的会话预留内存。
+
 ### 压缩和加密
 
 两项服务端选项可以独立启用。[服务端选项](server/options.go) · [客户端选项](client/options.go)
 
 | 功能 | 服务端启用方式 | 客户端行为 |
 | --- | --- | --- |
-| DATA 压缩 | `server.WithCompression(true)` | 自动协商 LZ4。`client.WithCompression(false)` 可要求双向都使用未压缩 DATA。 |
+| DATA 压缩 | `server.WithCompression(true)` | 客户端跟随服务端。双向都允许 LZ4，短消息或压缩无收益时发送原文。 |
 | RSA 换钥与 AES-GCM | `server.WithEncryption(true)` | 默认根据 `SERVER_HELLO` 自动换钥。传入 `client.WithServerPublicKey(publicKey)` 可启用严格模式，强制加密并校验网关身份。 |
 
 **服务端开启加密**只需 `server.New(listen, handler, server.WithEncryption(true))`。每个实例自动生成一对仅存于内存的 Ed25519 身份密钥，所有监听地址和重连共用这对密钥。重启后身份会改变。
@@ -68,7 +80,7 @@ c, err := client.New("tcp://127.0.0.1:7111", client.BuiltinHandler{})
 
 **首次连接的安全边界**　自动模式直接信任首次收到的配置。在 TCP、WS 或 KCP 上，中间人可能替换整个首包，诱导客户端接受伪造的公钥或明文模式。明文会暴露登录载荷、恢复令牌和其他业务消息。公网可使用严格模式，或使用验证证书和主机名且信任 TLS 终止点的 WSS。`WithTrustedWSS()` 可额外要求内置 WSS 驱动开启证书验证。
 
-服务端在开启加密时默认生成一对仅存于内存的 RSA-3072 密钥，可用 `server.WithRSAKeyPoolSize(n)` 调整数量，用 `srv.RotateRSAKeys()` 轮换。RSA 换钥不提供逐连接前向保密。[握手与恢复时序](docs/handshake-v5.md)
+服务端在开启加密时默认生成一对仅存于内存的 RSA-3072 密钥，可用 `server.WithRSAKeyPoolSize(n)` 调整数量，用 `srv.RotateRSAKeys()` 轮换。RSA 换钥不提供逐连接前向保密。[握手与恢复时序](docs/design.md#72-双向续传握手)
 
 ### 会话事件与收发
 
@@ -77,8 +89,9 @@ c, err := client.New("tcp://127.0.0.1:7111", client.BuiltinHandler{})
 - 断线时两端各自调用 `OnDisconnect(s, cause)`，同一段离线期只通知一次。新链路建立后调用 `OnReconnect(s)`，双方处理完补发消息后调用 `OnResumeComplete(s)`。正常关闭或最终恢复失败时调用 `OnClose(s, cause)`。
 - 临时网络故障、`Busy` 和 `Incompatible` 会触发退避重试。收到明确的 `Shutdown` 时停止重试。首次建连通过 `Connect` 返回原因，已交付的会话通过 `OnClose` 通知业务。会话结束后可在原客户端上再次 `Connect`，调用过 `Client.Close` 的客户端则已永久关闭。
 - `Send(ctx, payload)` 成功表示本地已入队。发送最后一条消息后可以直接调用 `Close(ctx)`，它等待对端确认已入队。若等待超时，返回 `ctx.Err()` 并结束会话。技能是否命中等业务结果由游戏另发消息返回。
-- 客户端和服务端的 `WithLimits` 均可设置 `ReplayMessages`。默认配置每方向保留最近 16 个已编号的发送包，含已确认的包。编号超过容量会淘汰最老的包。收到跳号 DATA 时立即关闭物理链路，保留会话进度。恢复检查发现历史不足时，双方都不补发，客户端以 `CursorMismatch` 结束旧会话。
-- 收发队列都有容量上限。发送缓冲已满时，`Send` 通常等待空间或上下文取消，`TrySend` 立即返回 `session.ErrWouldBlock`。补发期间的例外见下文。`session.Diagnostics` 提供单个会话的只读统计。[会话接口](session/session.go) · [诊断字段](session/stats.go)
+- 待发槽位在首次写出前释放，写协程无需等待 ACK 才能继续发送。`ReplayMessages` 为零时跟随 `SendMessages`，正值可单独设置。历史仅保存最近尝试写出的未确认消息，容量用尽时淘汰最早的消息。离线排队不会覆盖历史。收到跳号 DATA 时断开物理链路并尝试恢复。若任一端缺少所需历史，双方都不补发，客户端以 `CursorMismatch` 结束旧会话。
+- 接收队列刚满仍可处理控制帧和重复消息。若下一条按序到达的新消息仍无法入队，本端记录一次告警并以 `session.ReceiveQueueFull` 结束会话。游戏需要重新登录并同步状态。设置 `ReceiveMessages` 时要考虑业务短暂停顿和补发时的突发流量。
+- `session.Diagnostics` 提供单个会话的只读统计。[会话接口](session/session.go) · [诊断字段](session/stats.go)
 
 ### 断线后何时恢复玩家操作
 
@@ -90,18 +103,22 @@ c, err := client.New("tcp://127.0.0.1:7111", client.BuiltinHandler{})
 | `OnMessage` 处理补发消息 | 允许将回复入队。两端都要等截止序号以内的 `OnMessage` 成功返回，包括掉线前已经入队的消息。若回调另起异步任务，网络库只能观察到回调返回。 |
 | `OnResumeComplete`，回到 `session.StateActive` | 两端已交换 `RESUME_DONE`，写协程可按序发送积压的新消息。即使双方都没有缺包，也会完成这次确认。 |
 
-补发截止序号固定后，若握手或补发中途再次断线，发送队列保留尚未确认的消息。即使排队的新消息多于 `ReplayMessages`，也不会挤掉正在补发的消息。队列仍受发送条数、字节配额和服务端离线会话限制。`Recovering` 时或再次断线且队列仍受保护时，空间不足会让 `Send` 和 `SendBatch` 立即返回 `session.ErrWouldBlock`，整批都没有入队。需要稍后重试的消息请由业务暂存。
+每个方向只补发预留时已尝试写出的消息，截止序号为 `txTried`。再次重连时，对端报告的截止序号低于此前已提交的值会触发 `CursorMismatch`。尚未尝试发送的消息留在待发队列，双方完成 `RESUME_DONE` 后按序首次发送。
+
+每次进入 `Recovering` 后，双方有 **10 秒**完成补发、相关回调和双向确认。心跳不会延长期限。超时后会话以 `SessionGone` 结束，游戏需要重新登录并同步状态。这个期限与离线重连的 `GracePeriod` 分开计算。
+
+待发空间不足时，`TrySend` 立即返回 `session.ErrWouldBlock`。`Send` 和 `SendBatch` 只在 `Active` 状态下等待空间，等待中断链时返回 `session.ErrWouldBlock`。离线、恢复握手或补发期间空间不足时直接返回该错误，整批都没有入队。需要稍后重试的消息请由业务暂存。
 
 掉线和恢复通知按顺序交付，可以与 `OnMessage` 并发。写协程无需等待 `OnResumeComplete` 回调返回。**请勿在补发的 `OnMessage` 中等待新回复的 ACK、对端业务响应或完成通知**，这些都依赖回调先返回。
 
-要排空回复再关闭，建议在 `OnResumeComplete` 中用带超时的上下文调用 `Close`。补发回调内用回调上下文关闭时，若还有待确认消息，`Session.Close` 和 `Client.Close` 会停止接受新消息，返回 `session.ErrWouldBlock`，并在原上下文有效期间继续在后台排空。还有补发消息待处理时，使用 `context.Background()` 等无截止时间的上下文关闭也采用这一规则。请在回调内处理这个错误并返回 `nil`。直接从 `OnMessage` 返回错误会终止会话，取消关闭用的上下文也会中断排空。
+要排空回复再关闭，可以在 `OnResumeComplete` 中用带超时的上下文调用 `Close`。在 `OnMessage` 中请直接使用回调上下文。若回复还没尝试写出，且恢复可能要等回调先返回，`Session.Close` 和 `Client.Close` 会停止接受新消息，返回 `session.ErrWouldBlock`，并在后台继续排空。等待 ACK 期间断线也适用这一规则。请在回调内处理该错误并返回 `nil`，无需重发回复。取消传给 `Close` 的上下文会中断排空。详见 [v7 回调关闭规则](docs/handshake-v7.md#回调中发送最后一条回复后关闭)。
 
-首次连接和断线恢复都通过 `READY` 和 `READY_OK` 交换接收进度和流控状态。双方允许接收时，可以直接发送 DATA，每条链路省去两帧初始 ACK。恢复时仍需先完成双向补发并交换 `RESUME_DONE`，才能发送新消息。
+首次连接和断线恢复都通过 `READY` 和 `READY_OK` 交换接收进度。两帧的 `Flags` 固定为 0。
 
 ## 文档与实测
 
 协议设计文档包含握手流程、帧格式、断线续传时序和部署边界。[协议设计](docs/design.md) · [双向恢复验收命令与实测数据](docs/bidirectional-resume.md)
 
-仓库自带 `wenetbench`，可模拟玩家回显、服务端推送、断线恢复和慢消费。在旧版协议的 1,000 名玩家 TCP 回环实验中，常规回显和慢消费两组各自按序收齐了 120 万条上行消息及同量回显。[千人压测与复现命令](docs/m4-release.md) · [Linux 弱网恢复](docs/linux-netem.md)
+仓库自带 `wenetbench`，可模拟玩家回显、服务端推送、断线恢复和慢消费。在 v7 的 1,000 名玩家 TCP 回环实验中，常规回显和慢消费两组各自按序收齐了 120 万条上行消息及同量回显。[千人压测与复现命令](docs/m4-release.md) · [Linux 弱网恢复](docs/linux-netem.md)
 
 小包发送的系统调用数和回显 p99、不同载荷的分配开销，以及断线后保留会话的内存占用，分别有独立的测量记录。[单条与批量发送](docs/linux-send-batch.md) · [消息分配开销](docs/m2-baseline.md) · [挂起会话内存](docs/m3-detached-memory.md)

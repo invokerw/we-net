@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"unsafe"
 
 	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
@@ -17,240 +16,170 @@ type sendEntry struct {
 	payload             []byte
 	body                wire.DataBody
 	prepared, preparing bool
-	plain, stored       int
+	stored              int
 	refs                int // one ring slot plus any writer using its storage
 }
 
-// sendBuffer owns the history (floor, last] and the send window. Engine.mu
-// protects all buffer operations, including writers pinning entries across I/O.
+// The two rings are disjoint. Pending contains (tried, last], replay holds
+// (floor, tried]. Eviction can advance floor beyond ack without confirming DATA.
 type sendBuffer struct {
-	ring                           []*sendEntry
-	budget                         *Budget
-	maxMessages, maxBytes, history int
-	windowMessages, windowBytes    int
-	last, tried, ack, floor        uint64
-	bytes, inflightBytes           int
-	entries                        int // includes entries pinned by retiring writers
-	changed, ackChanged            notification
+	pending, replay         []*sendEntry
+	last, tried, ack, floor uint64
+	bytes                   uint64 // includes payloads pinned by retiring writers
+	changed, ackChanged     notification
 }
 
-func newSendBuffer(l session.Limits, budget *Budget) sendBuffer {
+func newSendBuffer(l session.Limits) sendBuffer {
+	history := l.ReplayMessages
+	if history == 0 {
+		history = l.SendMessages
+	}
 	return sendBuffer{
-		ring: make([]*sendEntry, max(l.SendMessages, l.ReplayMessages)), budget: budget,
-		maxMessages: l.SendMessages, maxBytes: l.SendBytes, history: l.ReplayMessages,
-		windowMessages: l.InflightMessages, windowBytes: l.InflightBytes,
+		pending: make([]*sendEntry, l.SendMessages),
+		replay:  make([]*sendEntry, history),
 	}
 }
 
-func (tx *sendBuffer) slot(seq uint64) uint64       { return (seq - 1) % uint64(len(tx.ring)) }
-func (tx *sendBuffer) lookup(seq uint64) *sendEntry { return tx.ring[tx.slot(seq)] }
-
-func (tx *sendBuffer) discard() {
-	for _, item := range tx.ring {
-		if item != nil {
-			tx.releaseEntry(item)
-		}
+func (tx *sendBuffer) lookup(seq uint64) *sendEntry {
+	ring := tx.pending
+	if seq <= tx.tried {
+		ring = tx.replay
 	}
-	tx.ring, tx.inflightBytes = nil, 0
+	return ring[(seq-1)%uint64(len(ring))]
 }
 
-func (tx *sendBuffer) releaseBytes(n int) {
-	tx.bytes -= n
-	tx.budget.release(n)
-	if n > 0 {
-		tx.changed.wake()
+// Transfer the ring reference before the first write. The peer may receive
+// DATA and acknowledge it even when WriteData returns an error.
+func (tx *sendBuffer) startWrite(item *sendEntry) {
+	if tx.tried-tx.floor == uint64(len(tx.replay)) {
+		tx.discardThrough(tx.floor + 1)
 	}
-}
-
-// dropRef returns the byte credit released by the last owner. A replacement
-// reserves its net cost in the global budget before changing any ring slots.
-func (tx *sendBuffer) dropRef(item *sendEntry) int {
-	item.refs--
-	if item.refs != 0 {
-		return 0
-	}
-	tx.entries--
-	tx.bytes -= item.stored
-	return item.stored
-}
-
-func (tx *sendBuffer) releaseEntry(item *sendEntry) {
-	tx.budget.release(tx.dropRef(item))
-	// Even a still-cached entry may now be reclaimable by a waiting Send.
+	tx.pending[(item.seq-1)%uint64(len(tx.pending))] = nil
+	tx.replay[(item.seq-1)%uint64(len(tx.replay))] = item
+	tx.tried = item.seq
 	tx.changed.wake()
 }
 
-// The ordinary rolling history covers (historyFloor(last), last].
-func (tx *sendBuffer) historyFloor(last uint64) uint64 {
-	return last - min(last, uint64(tx.history))
+func (tx *sendBuffer) discard() {
+	for _, ring := range [][]*sendEntry{tx.pending, tx.replay} {
+		for _, item := range ring {
+			if item != nil {
+				tx.releaseEntry(item)
+			}
+		}
+	}
+	tx.pending, tx.replay = nil, nil
 }
 
-func (tx *sendBuffer) discardThrough(end uint64) int {
-	freed := 0
+func (tx *sendBuffer) releaseEntry(item *sendEntry) {
+	item.refs--
+	if item.refs == 0 {
+		tx.bytes -= uint64(item.stored)
+	}
+}
+
+func (tx *sendBuffer) discardThrough(end uint64) {
 	for tx.floor < end {
 		tx.floor++
-		slot := tx.slot(tx.floor)
-		item := tx.ring[slot]
-		tx.ring[slot] = nil
-		if tx.floor > tx.ack && tx.floor <= tx.tried {
-			tx.inflightBytes -= item.plain
-		}
-		freed += tx.dropRef(item)
+		slot := (tx.floor - 1) % uint64(len(tx.replay))
+		tx.releaseEntry(tx.replay[slot])
+		tx.replay[slot] = nil
 	}
-	return freed
 }
 
 func (tx *sendBuffer) acknowledge(ack uint64) {
 	if ack <= tx.ack {
 		return
 	}
-	for seq := max(tx.ack, tx.floor); seq < ack; {
-		seq++
-		tx.inflightBytes -= tx.lookup(seq).plain
-	}
 	tx.ack = ack
+	tx.discardThrough(ack)
 	tx.ackChanged.wake()
-	tx.budget.release(tx.discardThrough(min(ack, tx.historyFloor(tx.last))))
-	tx.changed.wake()
 }
 
-// appendBatch holds the engine lock. When rolling, a large batch can itself
-// wrap the history. Only its surviving suffix needs physical storage.
-func (tx *sendBuffer) appendBatch(msgs [][]byte, total int, rolling bool) (bool, <-chan struct{}) {
-	if !rolling && tx.last-max(tx.floor, tx.ack) > uint64(tx.maxMessages-len(msgs)) {
-		return false, nil
+func (tx *sendBuffer) appendBatch(msgs [][]byte) bool {
+	if len(msgs) > len(tx.pending)-int(tx.last-tx.tried) {
+		return false
 	}
-	floor := tx.historyFloor(tx.last + uint64(len(msgs)))
-	if !rolling {
-		floor = min(floor, tx.ack)
-	}
-	oldEnd := min(floor, tx.last)
-	skip := int(floor - oldEnd)
-	for _, m := range msgs[:skip] {
-		total -= len(m)
-	}
-	credit := 0
-	for seq := tx.floor; seq < oldEnd; {
-		seq++
-		if item := tx.lookup(seq); item.refs == 1 {
-			credit += item.stored
-		}
-	}
-	delta := total - credit
-	if delta > tx.maxBytes-tx.bytes {
-		return false, nil
-	}
-	if ok, changed := tx.budget.check(delta, true); !ok {
-		return false, changed
-	}
-	tx.discardThrough(oldEnd) // credit already applied atomically above
-	tx.floor += uint64(skip)
-	tx.last += uint64(skip)
-	for _, m := range msgs[skip:] {
-		n := len(m)
-		owned := make([]byte, n)
+	for _, m := range msgs {
+		owned := make([]byte, len(m))
 		copy(owned, m)
 		tx.last++
-		tx.ring[tx.slot(tx.last)] = &sendEntry{seq: tx.last, payload: owned, plain: n, stored: n, refs: 1}
+		tx.pending[(tx.last-1)%uint64(len(tx.pending))] = &sendEntry{seq: tx.last, payload: owned, stored: len(m), refs: 1}
+		tx.bytes += uint64(len(m))
 	}
-	tx.entries += len(msgs) - skip
-	tx.bytes += total
-	tx.changed.wake() // the newly replaceable prefix can unblock a different batch
-	return true, nil
-}
-
-func (tx *sendBuffer) markTried(item *sendEntry) {
-	if item.seq > tx.tried {
-		tx.tried = item.seq
-		tx.inflightBytes += item.plain
-	}
-}
-
-func (tx *sendBuffer) held() int64 {
-	slots := int64(cap(tx.ring)) * int64(unsafe.Sizeof((*sendEntry)(nil)))
-	return slots + int64(tx.entries)*int64(unsafe.Sizeof(sendEntry{})) + int64(tx.bytes)
+	return true
 }
 
 func (e *Engine) Send(ctx context.Context, payload []byte) (uint64, error) {
-	seq, _, err := e.Enqueue(ctx, [][]byte{payload}, true)
-	return seq, err
+	return e.enqueue(ctx, [][]byte{payload}, true)
 }
 
 func (e *Engine) TrySend(payload []byte) (uint64, error) {
-	seq, _, err := e.Enqueue(context.Background(), [][]byte{payload}, false)
-	return seq, err
+	return e.enqueue(context.Background(), [][]byte{payload}, false)
 }
 
 func (e *Engine) SendBatch(ctx context.Context, msgs [][]byte) (uint64, error) {
-	seq, _, err := e.Enqueue(ctx, msgs, true)
-	return seq, err
+	return e.enqueue(ctx, msgs, true)
 }
 
-// Enqueue reports offline growth in the same critical section as admission.
-// A server handle must reconcile that growth before returning to the caller.
-func (e *Engine) Enqueue(ctx context.Context, msgs [][]byte, wait bool) (first uint64, offline bool, err error) {
+func (e *Engine) enqueue(ctx context.Context, msgs [][]byte, wait bool) (uint64, error) {
 	if len(msgs) == 0 {
-		return 0, false, nil
+		return 0, nil
 	}
-	if len(msgs) > e.tx.maxMessages {
-		return 0, false, session.ErrTooLarge
-	}
-	total := 0
 	for _, payload := range msgs {
-		n := len(payload)
-		if n > e.codec.PeerMaxPlain() || n > e.tx.maxBytes-total {
-			return 0, false, session.ErrTooLarge
+		if len(payload) > e.codec.MaxPlain() {
+			return 0, session.ErrTooLarge
 		}
-		total += n
 	}
-	if !e.tx.budget.fits(total) {
-		return 0, false, session.ErrTooLarge
-	}
-
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	binding := e.active
 	for {
 		if e.state == session.StateClosed {
-			return 0, false, e.reason
+			return 0, e.reason
 		}
 		if e.drainReason != 0 {
-			return 0, false, e.drainReason
+			return 0, e.drainReason
 		}
 		if err := ctx.Err(); err != nil {
-			return 0, false, err
+			return 0, err
+		}
+		if len(msgs) > len(e.tx.pending) {
+			return 0, session.ErrTooLarge
 		}
 		if uint64(len(msgs)) > math.MaxUint64-e.tx.last {
-			return 0, false, errInvalidSeq
+			return 0, errInvalidSeq
 		}
-		rolling := e.state == session.StateDetached && !e.pinSendQueue()
-		ok, global := e.tx.appendBatch(msgs, total, rolling)
-		if ok {
+		// A sender that slept on the old link must not silently enqueue on
+		// a replacement, even if the reconnect won the race with this wakeup.
+		if binding != e.active {
+			return 0, session.ErrWouldBlock
+		}
+		if e.tx.appendBatch(msgs) {
 			break
 		}
-		// The writer cannot drain new sends until the replay handler returns.
-		if !wait || e.state == session.StateRecovering || (e.state == session.StateDetached && !rolling) {
-			return 0, false, session.ErrWouldBlock
+		if !wait || e.state != session.StateActive {
+			return 0, session.ErrWouldBlock
 		}
 		local := e.tx.changed.watch()
 		e.mu.Unlock()
 		select {
 		case <-local:
-		case <-global:
 		case <-ctx.Done():
 		}
 		e.mu.Lock()
 	}
-	offline = !e.lifecycle.offline.IsZero()
-	if offline {
-		e.storageChanged()
-	}
 	if e.active != nil {
 		wake(e.active.writer)
 	}
-	return e.tx.last - uint64(len(msgs)) + 1, offline, nil
+	return e.tx.last - uint64(len(msgs)) + 1, nil
 }
 
 func (e *Engine) WaitAck(ctx context.Context, seq uint64) error {
+	return e.waitAck(ctx, seq, false)
+}
+
+func (e *Engine) waitAck(ctx context.Context, seq uint64, mayYield bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if seq == 0 || seq > e.tx.last {
@@ -263,27 +192,25 @@ func (e *Engine) WaitAck(ctx context.Context, seq uint64) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// A disconnect can strand a first write behind RESUME_DONE while
+		// Close is already waiting for its ACK. Replay itself can proceed
+		// independently of the handler, so attempted messages are safe.
+		var changed <-chan struct{}
+		if mayYield && seq > e.tx.tried {
+			if e.state == session.StateDetached || e.state == session.StateResuming ||
+				(e.state == session.StateRecovering && e.rx.handled < e.active.peerReplayEnd) {
+				return session.ErrWouldBlock
+			}
+			changed = e.lifecycle.changed.watch()
+		}
 		ch := e.tx.ackChanged.watch()
 		e.mu.Unlock()
 		select {
 		case <-ch:
+		case <-changed:
 		case <-ctx.Done():
 		}
 		e.mu.Lock()
 	}
 	return nil
-}
-
-func (tx *sendBuffer) nextSequence(sent uint64) uint64 {
-	if sent < tx.tried {
-		return sent + 1
-	}
-	if tx.tried == tx.last || tx.tried-tx.ack >= uint64(tx.windowMessages) {
-		return 0
-	}
-	seq := tx.tried + 1
-	if tx.lookup(seq).plain > tx.windowBytes-tx.inflightBytes {
-		return 0
-	}
-	return seq
 }

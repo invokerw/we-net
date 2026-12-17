@@ -25,39 +25,8 @@ const (
 )
 const (
 	Gap            byte = 2
-	Paused         byte = 4
 	maxControlBody      = 4096
 )
-
-type CompressionMask uint8
-
-const (
-	AllowNone CompressionMask = 1 << None
-	AllowLZ4  CompressionMask = 1 << LZ4
-)
-
-// OfferedCompression lists the algorithms this endpoint accepts in OPEN.
-func OfferedCompression(enabled bool) CompressionMask {
-	if enabled {
-		return AllowNone | AllowLZ4
-	}
-	return AllowNone
-}
-
-func (m CompressionMask) valid() bool { return m == AllowNone || m == AllowNone|AllowLZ4 }
-
-func (m CompressionMask) supports(c Compression) bool { return c <= LZ4 && m&(1<<c) != 0 }
-
-// SelectCompression chooses an algorithm both endpoints advertised in OPEN.
-func SelectCompression(client, server CompressionMask) (Compression, error) {
-	if !client.valid() || !server.valid() {
-		return None, ErrInvalidFrame
-	}
-	if (client & server).supports(LZ4) {
-		return LZ4, nil
-	}
-	return None, nil
-}
 
 // Control carries the fields of one control frame, in host byte order. Only the
 // fields specified for Kind are serialized.
@@ -66,13 +35,9 @@ type Control struct {
 	Flags          byte
 	Ack            uint64
 	Epoch          uint64
-	ReplayEnd      uint64 // frozen outbound tail in resumed READY / READY_OK
+	ReplayEnd      uint64 // frozen first-write boundary in resumed READY / READY_OK
 	SID            session.ID
 	Token          [32]byte
-	Mask           CompressionMask
-	Compression    Compression
-	MaxPlain       uint32
-	GraceMS        uint32
 	TxAck, TxTried uint64
 	Reason         session.Reason
 	PingID         uint64
@@ -81,18 +46,18 @@ type Control struct {
 func (f Control) valid() bool {
 	switch f.Kind {
 	case ACK:
-		return f.Flags == 0 || f.Flags == Gap || f.Flags == Paused
+		return f.Flags == 0 || f.Flags == Gap
 	case Ready, ReadyOK:
-		return (f.Flags == 0 || f.Flags == Paused) && (f.Epoch > 1 || (f.Epoch == 1 && f.ReplayEnd == 0))
+		return f.Flags == 0 && (f.Epoch > 1 || (f.Epoch == 1 && f.ReplayEnd == 0))
 	}
 	if f.Flags != 0 {
 		return false
 	}
 	switch f.Kind {
 	case Open:
-		return f.Ack == 0 && f.Mask.valid() && validMax(f.MaxPlain)
+		return f.Ack == 0
 	case OpenOK:
-		return f.Ack == 0 && f.Epoch != 0 && f.Compression <= LZ4 && validMax(f.MaxPlain)
+		return f.Ack == 0 && f.Epoch == 1
 	case Resume:
 		return f.TxAck <= f.TxTried
 	case ResumeOK:
@@ -100,7 +65,7 @@ func (f Control) valid() bool {
 	case ResumeDone:
 		return f.Epoch > 1
 	case Reject:
-		return f.Ack == 0 && f.Reason.Valid()
+		return f.Ack == 0 && f.Reason.Valid() && f.Reason != session.ReceiveQueueFull
 	case Close:
 		return f.Reason.Valid()
 	case Ping, Pong:
@@ -110,8 +75,6 @@ func (f Control) valid() bool {
 	}
 }
 
-func validMax(n uint32) bool { return n >= 1 && n <= MaxPlain }
-
 func (f Control) AppendFrame(dst []byte) ([]byte, error) {
 	if !f.valid() {
 		return dst, ErrInvalidFrame
@@ -119,16 +82,10 @@ func (f Control) AppendFrame(dst []byte) ([]byte, error) {
 	dst = appendHeader(dst, byte(f.Kind), f.Flags, 0, f.Ack)
 	be := binary.BigEndian
 	switch f.Kind {
-	case Open:
-		dst = append(dst, byte(f.Mask))
-		dst = be.AppendUint32(dst, f.MaxPlain)
 	case OpenOK:
 		dst = be.AppendUint64(dst, f.Epoch)
 		dst = append(dst, f.SID[:]...)
 		dst = append(dst, f.Token[:]...)
-		dst = append(dst, byte(f.Compression))
-		dst = be.AppendUint32(dst, f.MaxPlain)
-		dst = be.AppendUint32(dst, f.GraceMS)
 	case Resume:
 		dst = append(dst, f.SID[:]...)
 		dst = append(dst, f.Token[:]...)
@@ -167,22 +124,13 @@ func DecodeControl(frame []byte) (Control, error) {
 	f := Control{Kind: Kind(frame[0]), Flags: frame[1], Ack: be.Uint64(frame[10:18])}
 	b := frame[headerSize:]
 	switch f.Kind {
-	case Open:
-		if len(b) != 5 {
-			return Control{}, ErrInvalidFrame
-		}
-		f.Mask = CompressionMask(b[0])
-		f.MaxPlain = be.Uint32(b[1:5])
 	case OpenOK:
-		if len(b) != 65 {
+		if len(b) != 56 {
 			return Control{}, ErrInvalidFrame
 		}
 		f.Epoch = be.Uint64(b)
 		copy(f.SID[:], b[8:24])
 		copy(f.Token[:], b[24:56])
-		f.Compression = Compression(b[56])
-		f.MaxPlain = be.Uint32(b[57:61])
-		f.GraceMS = be.Uint32(b[61:65])
 	case Resume:
 		if len(b) != 64 {
 			return Control{}, ErrInvalidFrame
@@ -216,7 +164,7 @@ func DecodeControl(frame []byte) (Control, error) {
 			return Control{}, ErrInvalidFrame
 		}
 		f.Reason = session.Reason(be.Uint16(b))
-	case ACK:
+	case Open, ACK:
 		if len(b) != 0 {
 			return Control{}, ErrInvalidFrame
 		}
@@ -232,17 +180,4 @@ func DecodeControl(frame []byte) (Control, error) {
 		return Control{}, ErrInvalidFrame
 	}
 	return f, nil
-}
-
-// NegotiatedData checks the server selection against OPEN and fixes the two
-// directional limits. The resulting codec is reused on resumed bindings.
-func NegotiatedData(open, ok Control, initiator bool) (*DataCodec, error) {
-	if open.Kind != Open || ok.Kind != OpenOK || !open.valid() || !ok.valid() || !open.Mask.supports(ok.Compression) {
-		return nil, ErrInvalidFrame
-	}
-	local, peer := int(open.MaxPlain), int(ok.MaxPlain)
-	if !initiator {
-		local, peer = peer, local
-	}
-	return NewDataCodec(local, peer, ok.Compression)
 }

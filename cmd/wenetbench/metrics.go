@@ -147,13 +147,14 @@ type records struct {
 	BytesOut uint64 `json:"bytes_out"`
 }
 type snapshot struct {
-	Version   int           `json:"version"`
-	Build     build         `json:"build"`
-	Limits    server.Limits `json:"limits"`
-	Endpoints []string      `json:"endpoints"`
-	Stats     server.Stats  `json:"stats"`
-	Process   process       `json:"process"`
-	Records   records       `json:"records"`
+	Version     int           `json:"version"`
+	Build       build         `json:"build"`
+	Limits      server.Limits `json:"limits"`
+	Compression string        `json:"compression"`
+	Endpoints   []string      `json:"endpoints"`
+	Stats       server.Stats  `json:"stats"`
+	Process     process       `json:"process"`
+	Records     records       `json:"records"`
 }
 type report struct {
 	Version               int           `json:"version"`

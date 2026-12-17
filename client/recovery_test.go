@@ -380,10 +380,29 @@ func TestApplicationMessageEvents(t *testing.T) {
 }
 
 func TestReplayCallbackClientClose(t *testing.T) {
+	t.Run("detached", func(t *testing.T) { testReplayCallbackClientClose(t, true) })
+	t.Run("recovering", func(t *testing.T) { testReplayCallbackClientClose(t, false) })
+}
+
+func testReplayCallbackClientClose(t *testing.T, detached bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	svc := startService(t, tcp.New())
 	d := &dialDriver{Driver: tcp.New()}
+	// Hold the second dial until Close returns to exercise the interval
+	// before the first RESUME, regardless of the client's retry backoff.
+	resume := make(chan struct{})
+	if detached {
+		d.wrap = func(n int, link transport.Link) transport.Link {
+			if n == 2 {
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+			}
+			return link
+		}
+	}
 	c, events, observed := newPeer(t, svc, d)
 	started, release := make(chan struct{}), make(chan struct{})
 	returned := make(chan error, 1)
@@ -416,7 +435,9 @@ func TestReplayCallbackClientClose(t *testing.T) {
 	}
 	d.cut()
 	waitEvent(t, ctx, events, "OnDisconnect")
-	waitEvent(t, ctx, events, "OnReconnect")
+	if !detached {
+		waitEvent(t, ctx, events, "OnReconnect")
+	}
 	close(release)
 	select {
 	case err := <-returned:
@@ -425,6 +446,10 @@ func TestReplayCallbackClientClose(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("client joined its own callback", ctx.Err())
+	}
+	if detached {
+		close(resume)
+		waitEvent(t, ctx, events, "OnReconnect")
 	}
 	waitEvent(t, ctx, events, "OnResumeComplete")
 	if msg, err := peer.receive(ctx); err != nil || string(msg) != "last reply" {
@@ -497,7 +522,7 @@ func TestTransportRecoveryMatrix(t *testing.T) {
 		{"AES-GCM/LZ4", true, true}, {"plaintext/LZ4", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			options := []server.Option{server.WithEncryption(tc.encrypt), server.WithCompression(true)}
+			options := []server.Option{server.WithEncryption(tc.encrypt), server.WithCompression(tc.compression)}
 			svc := startServiceWithOptions(t, nil, nil, options, ds...)
 			testTransportRecovery(t, svc, ds, tc.encrypt, tc.compression)
 		})
@@ -512,7 +537,7 @@ func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver, en
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
 			d := &dialDriver{Driver: driver}
-			c, events, observed := newPeer(t, svc, d, WithCompression(compression))
+			c, events, observed := newPeer(t, svc, d)
 			var opens atomic.Int32
 			observed.onOpen = func(context.Context, session.Session) { opens.Add(1) }
 			originalCalls := svc.h.calls.Load()
@@ -555,8 +580,11 @@ func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver, en
 				t.Fatal("payload after recovery", err)
 			}
 			awaitAck(t, ctx, s.(session.Diagnostics), 3)
-			if retained := s.(session.Diagnostics).Stats().SendBufBytes; (retained < uint64(len(payload))) != compression {
-				t.Fatalf("compression %t after recovery, retained %d", compression, retained)
+			c.mu.Lock()
+			enabled := c.current.offer.Compression == byte(wire.LZ4)
+			c.mu.Unlock()
+			if enabled != compression {
+				t.Fatalf("compression %t after recovery, want %t", enabled, compression)
 			}
 			again, err := c.Connect(ctx)
 			if err != nil || again != s || opens.Load() != 1 || svc.h.calls.Load() != originalCalls+1 {
@@ -1037,12 +1065,16 @@ func TestCloseDeliversQueuedMessages(t *testing.T) {
 			defer unblock()
 			closed := make(chan error, 1)
 			var received [][]byte
+			pending := make(chan session.Diagnostics, 1)
 			_, key, err := ed25519.GenerateKey(rand.Reader)
 			if err != nil {
 				t.Fatal(err)
 			}
 			svc := startServiceWithOptions(t, key, func(h *serviceHandler) {
-				h.open = func(context.Context, session.Session) { <-release }
+				h.open = func(_ context.Context, s session.Session) {
+					pending <- s.(session.Diagnostics)
+					<-release
+				}
 				h.onMessage = func(_ context.Context, _ session.Session, payload []byte) error {
 					received = append(received, payload)
 					return nil
@@ -1067,8 +1099,16 @@ func TestCloseDeliversQueuedMessages(t *testing.T) {
 			if err := closeSession(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if n := svc.s.Stats().RecvBufBytes; n == 0 {
-				t.Fatal("peer released pending callbacks")
+			// The closed engine can still own a callback backlog after retirement.
+			var peer session.Diagnostics
+			select {
+			case peer = <-pending:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			waitTrace(t, ctx, "registry retirement", func() bool { return svc.s.Stats().ActiveSessions == 0 })
+			if peer.Stats().RecvBufBytes != 7 || svc.s.Stats().RecvBufBytes != 0 {
+				t.Fatal("incorrect pending callback accounting", peer.Stats(), svc.s.Stats())
 			}
 			unblock()
 			select {
@@ -1079,31 +1119,32 @@ func TestCloseDeliversQueuedMessages(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
-			if n := svc.s.Stats().RecvBufBytes; n != 0 {
+			if n := peer.Stats().RecvBufBytes; n != 0 {
 				t.Fatalf("peer kept %d bytes after OnClose", n)
 			}
 		})
 	}
 }
 
-func TestEndpointCompressionNegotiation(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		serverOpts []server.Option
-		clientOpts []Option
-		compressed bool
-	}{
-		{name: "defaults"},
-		{name: "server enabled", serverOpts: []server.Option{server.WithCompression(true)}, compressed: true},
-		{name: "client opts out", serverOpts: []server.Option{server.WithCompression(true)}, clientOpts: []Option{WithCompression(false)}},
-		{name: "client only", clientOpts: []Option{WithCompression(true)}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+func TestServerControlsBothDirections(t *testing.T) {
+	for _, compressed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compression=%t", compressed), func(t *testing.T) {
+			_, key, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			limits := server.DefaultLimits()
+			limits.MaxPlain = 1024
+			opts := []server.Option{server.WithLimits(limits)}
+			if compressed {
+				opts = append(opts, server.WithCompression(true))
+			}
+			svc := startServiceWithOptions(t, key, nil, opts, tcp.New())
+			relay := startRelay(t, svc.endpoints["tcp"], key, nil)
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
-			svc := startServiceWithOptions(t, nil, nil, tc.serverOpts, tcp.New())
 			o := new(observations)
-			c, err := New(svc.endpoints["tcp"], o, tc.clientOpts...)
+			c, err := New(relay.endpoint, o, WithLimits(Limits{SendMessages: 2, ReceiveMessages: 1, ReplayMessages: 1}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1112,10 +1153,19 @@ func TestEndpointCompressionNegotiation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			c.mu.Lock()
+			h := c.current.offer
+			c.mu.Unlock()
+			if h.MaxPlain != 1024 || h.GraceMS != 120000 || (h.Compression == byte(wire.LZ4)) != compressed {
+				t.Fatal(h)
+			}
 			local, remote := o.get(handle), receiveSession(t, ctx, svc.h)
-			payload := bytes.Repeat([]byte{'x'}, 1024)
+			payload := bytes.Repeat([]byte{'x'}, limits.MaxPlain)
 			for _, endpoints := range [][2]*observedSession{{local, remote}, {remote, local}} {
 				from, to := endpoints[0], endpoints[1]
+				if err := from.Send(ctx, append(payload, 'x')); !errors.Is(err, session.ErrTooLarge) {
+					t.Fatal(err)
+				}
 				if err := from.Send(ctx, payload); err != nil {
 					t.Fatal(err)
 				}
@@ -1124,10 +1174,12 @@ func TestEndpointCompressionNegotiation(t *testing.T) {
 					t.Fatalf("OnMessage length %d, error %v", len(got), err)
 				}
 				awaitAck(t, ctx, from, 1)
-				// Replay history retains the exact DATA body transmitted on this binding.
-				n := from.Stats().SendBufBytes
-				if n == 0 || n > uint64(len(payload)) || (n < uint64(len(payload))) != tc.compressed {
-					t.Fatalf("retained DATA body has %d bytes for %d-byte payload", n, len(payload))
+				if st := from.Stats(); st.Enqueued != 1 || st.Acked != 1 {
+					t.Fatal(st)
+				}
+				frames := relay.observed(1, from == local, wire.Data)
+				if len(frames) != 1 || (frames[0].flags == 1) != compressed {
+					t.Fatalf("unexpected DATA flags, compression=%t, frames=%+v", compressed, frames)
 				}
 			}
 		})

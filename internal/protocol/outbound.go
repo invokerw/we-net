@@ -19,35 +19,42 @@ type outbound struct {
 func (e *Engine) nextWrite(b *activeBinding) (outbound, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.active != b {
-		return outbound{}, false
-	}
-	now := time.Now()
-	if ctrl := b.nextControl(now); ctrl.Kind != 0 {
-		ctrl.Ack = e.rx.received
+	for e.active == b {
+		if ctrl := b.nextControl(); ctrl.Kind != 0 {
+			ctrl.Ack = e.rx.received
+			b.carried(e.rx.received, time.Now())
+			return outbound{control: ctrl}, true
+		}
+		if b.sent == e.tx.last || (e.state == session.StateRecovering && b.sent >= b.replayEnd) {
+			return outbound{}, true
+		}
+		seq := b.sent + 1
+		item := e.tx.lookup(seq)
+		if item.preparing {
+			return outbound{}, true
+		}
+		if !item.prepared {
+			item.refs++
+			item.preparing = true
+			return outbound{item: item, prepare: true}, true
+		}
+		if !b.takeDataSlot() {
+			continue
+		}
+		now := time.Now()
+		item.refs++
+		retry := seq <= e.tx.tried
+		if !retry {
+			e.tx.startWrite(item)
+		}
+		b.sent = seq
+		if b.rtoStart.IsZero() {
+			b.resetRTO(now)
+		}
 		b.carried(e.rx.received, now)
-		return outbound{control: ctrl}, true
+		return outbound{item: item, ack: e.rx.received, retry: retry}, true
 	}
-	seq := b.nextSequence()
-	if seq == 0 {
-		return outbound{}, true
-	}
-	item := e.tx.lookup(seq)
-	if item.preparing {
-		return outbound{}, true
-	}
-	item.refs++
-	if !item.prepared {
-		item.preparing = true
-		return outbound{item: item, prepare: true}, true
-	}
-	b.sent = seq
-	e.tx.markTried(item)
-	if b.rtoStart.IsZero() {
-		b.resetRTO(now)
-	}
-	b.carried(e.rx.received, now)
-	return outbound{item: item, ack: e.rx.received, retry: seq <= b.replayEnd}, true
+	return outbound{}, false
 }
 
 func (b *activeBinding) carried(rx uint64, now time.Time) {
@@ -55,14 +62,14 @@ func (b *activeBinding) carried(rx uint64, now time.Time) {
 	b.ackBy = time.Time{}
 }
 
-func (b *activeBinding) nextControl(now time.Time) wire.Control {
+func (b *activeBinding) nextControl() wire.Control {
 	e := b.engine
 	switch {
 	case e.state == session.StateClosed:
 		return wire.Control{Kind: wire.Close, Reason: e.reason}
 	case b.ackNow:
 		b.ackNow = false
-		return wire.Control{Kind: wire.ACK, Flags: e.rx.flags()}
+		return wire.Control{Kind: wire.ACK}
 	case e.state == session.StateRecovering && !b.localDone && b.sent == b.replayEnd && e.rx.handled == b.peerReplayEnd:
 		b.writingDone = true
 		return wire.Control{Kind: wire.ResumeDone, Epoch: b.epoch}
@@ -73,20 +80,12 @@ func (b *activeBinding) nextControl(now time.Time) wire.Control {
 	case b.pingPending:
 		b.pingPending = false
 		b.pingID++
-		b.pingAt, b.lastProbe = now, now
+		b.pingAt = time.Now()
 		wake(b.timer)
 		return wire.Control{Kind: wire.Ping, PingID: b.pingID}
 	default:
 		return wire.Control{}
 	}
-}
-
-func (b *activeBinding) nextSequence() uint64 {
-	e := b.engine
-	if b.peerPaused || (e.state == session.StateRecovering && b.sent >= b.replayEnd) {
-		return 0
-	}
-	return e.tx.nextSequence(b.sent)
 }
 
 func (e *Engine) prepare(b *activeBinding, job outbound) {
@@ -99,14 +98,12 @@ func (e *Engine) prepare(b *activeBinding, job outbound) {
 		if err != nil {
 			e.terminate(session.ProtocolError)
 		} else {
-			saved := item.stored - body.StoredBytes()
+			e.tx.bytes -= uint64(item.stored - body.StoredBytes())
 			item.body, item.stored, item.prepared = body, body.StoredBytes(), true
 			item.payload = nil
-			e.tx.releaseBytes(saved)
 		}
 	}
 	e.tx.releaseEntry(item)
-	e.storageChanged()
 	if e.active != nil && e.active != b {
 		wake(e.active.writer)
 	}
@@ -123,6 +120,5 @@ func (e *Engine) finishWrite(b *activeBinding, job outbound, err error) {
 		}
 	}
 	e.tx.releaseEntry(job.item)
-	e.storageChanged()
 	e.mu.Unlock()
 }

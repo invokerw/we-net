@@ -12,7 +12,7 @@ import (
 )
 
 // A candidate owns a reservation from OPEN/RESUME until commit, abandonment
-// or eviction. Only the registry accesses its entry.
+// or expiry. Only the registry accesses its entry.
 type candidate struct {
 	entry  *entry
 	cancel context.CancelFunc
@@ -30,16 +30,17 @@ func (r *sessionRegistry) reserve(ctx context.Context, cancel context.CancelFunc
 		return nil, wire.Control{}, err
 	}
 	if req.Kind == wire.Open {
-		return r.open(cancel, offer, req)
+		return r.open(cancel, offer)
 	}
 	e := r.shard(req.SID)[req.SID]
-	if e == nil {
+	// Reserve fences the live link, so reject disabled takeovers first.
+	if e == nil || r.limits.GracePeriod == 0 {
 		return nil, wire.Control{}, session.SessionGone
 	}
 	if !e.digest.Matches(req.Token) {
 		return nil, wire.Control{}, session.AuthDenied
 	}
-	if err := e.offer.CheckResume(offer, e.compression); err != nil {
+	if err := e.offer.CheckResume(offer); err != nil {
 		return nil, wire.Control{}, err
 	}
 	if e.candidate != nil {
@@ -47,22 +48,27 @@ func (r *sessionRegistry) reserve(ctx context.Context, cancel context.CancelFunc
 	}
 	cur, err := e.engine.Reserve(req)
 	if err != nil {
+		// The old link can overflow between reconcile and Reserve. The close
+		// reason is valid only on that link, and its token is already retired.
+		if err == session.ReceiveQueueFull {
+			err = session.SessionGone
+		}
 		return nil, wire.Control{}, err
 	}
 	e.epoch++
 	cand := &candidate{entry: e, cancel: cancel, resume: true}
 	e.candidate = cand
-	r.reconcile(time.Now()) // an active takeover itself can exceed the detached budget
+	r.reconcile(time.Now()) // an active takeover starts its own grace period
 	if e.candidate != cand {
 		return nil, wire.Control{}, session.SessionGone
 	}
 	return cand, wire.Control{Kind: wire.ResumeOK, Epoch: e.epoch, Ack: cur.Rx, TxAck: cur.TxAck, TxTried: cur.TxTried}, nil
 }
 
-func (r *sessionRegistry) open(cancel context.CancelFunc, offer protocol.Offer, req wire.Control) (*candidate, wire.Control, error) {
-	compression, err := wire.SelectCompression(req.Mask, wire.CompressionMask(offer.CompressionMask))
+func (r *sessionRegistry) open(cancel context.CancelFunc, offer protocol.Offer) (*candidate, wire.Control, error) {
+	codec, err := offer.DataCodec()
 	if err != nil {
-		return nil, wire.Control{}, session.Incompatible
+		return nil, wire.Control{}, err
 	}
 	var id session.ID
 	for {
@@ -72,16 +78,13 @@ func (r *sessionRegistry) open(cancel context.CancelFunc, offer protocol.Offer, 
 		}
 	}
 	token, digest := secure.NewToken()
-	ok := wire.Control{Kind: wire.OpenOK, SID: id, Token: token, Epoch: 1, Compression: compression, MaxPlain: offer.MaxPlain, GraceMS: offer.GraceMS}
-	codec, err := wire.NegotiatedData(req, ok, false)
-	if err != nil {
-		return nil, wire.Control{}, session.Incompatible
-	}
-	eng, err := protocol.NewEngine(id, r.limits.Limits, codec, r.sendBudget, r.recvBudget)
+	ok := wire.Control{Kind: wire.OpenOK, SID: id, Token: token, Epoch: 1}
+	eng, err := protocol.NewEngine(id, r.limits.Limits, codec)
 	if err != nil {
 		return nil, wire.Control{}, err
 	}
-	e := &entry{engine: eng, digest: digest, epoch: 1, offer: offer, compression: compression}
+	eng.SetLogger(r.logger)
+	e := &entry{engine: eng, digest: digest, epoch: 1, offer: offer}
 	e.candidate = &candidate{entry: e, cancel: cancel}
 	r.register(e)
 	return e.candidate, ok, nil
@@ -97,8 +100,8 @@ func (r *sessionRegistry) abandon(c *candidate, cause error) {
 	}
 }
 
-// The network exchange runs outside r.mu. The session may have expired or
-// been evicted while we waited for READY, even if the candidate is valid.
+// The network exchange runs outside r.mu. The session may have expired
+// while we waited for READY, even if the candidate is valid.
 func (r *sessionRegistry) commit(ctx context.Context, c *candidate, link *protocol.Binding, ready wire.Control, finishHandshake func()) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

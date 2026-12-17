@@ -1,14 +1,15 @@
 package protocol
 
 import (
+	"encoding/hex"
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 )
 
-// Apply the frame only while this binding owns the session. A wait for
-// replay completion or receiver space must recheck ownership on wakeup.
+// Apply the frame only while this binding owns the session. Recheck ownership
+// on wakeup if we have to wait for replay completion.
 func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 	e.mu.Lock()
 	if e.active != b || e.state == session.StateClosed {
@@ -48,36 +49,40 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 			return false
 		}
 	}
+	// A full queue still admits controls and duplicates. Only the next new
+	// DATA can overflow. Snapshot before discard and log outside the lock.
+	if f.Kind == wire.Data && seq > e.rx.received && e.rx.queued == len(e.rx.ring) {
+		logger, state, rx := e.logger, e.state, e.rx.received
+		queued, capacity := e.rx.queued, len(e.rx.ring)
+		e.terminate(session.ReceiveQueueFull)
+		e.mu.Unlock()
+		logger.Warn("session receive queue full", "sid", hex.EncodeToString(e.id[:]),
+			"epoch", b.epoch, "state", state, "queued", queued, "capacity", capacity,
+			"received", rx, "rejected", seq)
+		return false
+	}
 	now := time.Now()
 	b.lastIn = now
-	e.applyACK(b, f, now)
+	if f.Ack > e.tx.ack {
+		e.tx.acknowledge(f.Ack)
+		b.resetRTO(now)
+	}
 	switch f.Kind {
 	case wire.ResumeDone:
 		b.peerDone = true
 		e.completeResume(b)
 	case wire.Data:
-		for !e.receive(b, frame.Message, now) {
-			// Keep one authenticated, in-order record at the reader while the
-			// receiver is full. Its sequence and ACK of receipt are uncommitted.
-			b.readBlocked = true
-			wake(b.timer)
-			space := e.rx.changed.watch()
-			e.mu.Unlock()
-			select {
-			case <-space:
-			case <-b.ctx.Done():
-			}
-			e.mu.Lock()
-			if e.active != b || e.state == session.StateClosed {
-				e.mu.Unlock()
-				return false
-			}
-			now = time.Now()
+		if seq <= e.rx.received {
+			e.stats.Duplicates++
+			b.advertise()
+			break
 		}
-		if b.readBlocked {
-			b.readBlocked = false
-			b.lastIn = now
-			b.resetRTO(now)
+		e.rx.append(frame.Message)
+		if e.rx.received-b.advertised >= ackEvery {
+			b.advertise()
+		} else if b.ackBy.IsZero() {
+			b.ackBy = now.Add(ackDelay)
+			wake(b.timer)
 		}
 	case wire.Ping:
 		b.pongID, b.pongPending = f.PingID, true
@@ -104,62 +109,7 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 	return true
 }
 
-func (e *Engine) applyACK(b *activeBinding, f wire.Control, now time.Time) {
-	if f.Ack < e.tx.ack {
-		return
-	}
-	progress := f.Ack > e.tx.ack
-	e.tx.acknowledge(f.Ack)
-	wasPaused := b.peerPaused
-	if f.Kind == wire.ACK {
-		b.peerPaused = f.Flags == wire.Paused
-	}
-	if progress || wasPaused != b.peerPaused {
-		b.resetRTO(now)
-	}
-	if progress || f.Kind == wire.ACK {
-		wake(b.writer)
-	}
-}
-
 func (b *activeBinding) advertise() {
 	b.ackNow = true
 	wake(b.writer)
-}
-
-func (e *Engine) receive(b *activeBinding, m wire.Received, now time.Time) bool {
-	if m.Seq <= e.rx.received {
-		e.stats.Duplicates++
-		b.advertise()
-		return true
-	}
-	if e.rx.paused {
-		b.advertise()
-		return false
-	}
-	if !e.rx.append(m) {
-		b.advertise()
-		wake(b.timer)
-		return false
-	}
-	if e.rx.paused || e.rx.received-b.advertised >= ackEvery {
-		b.advertise()
-	} else if b.ackBy.IsZero() {
-		b.ackBy = now.Add(ackDelay)
-		wake(b.timer)
-	}
-	return true
-}
-
-// resumeReceive returns the global notification only when it is the remaining
-// constraint. A local dequeue wakes the timer to install this subscription.
-func (e *Engine) resumeReceive(b *activeBinding) <-chan struct{} {
-	if !e.rx.paused {
-		return nil
-	}
-	quota := e.rx.resume()
-	if !e.rx.paused && b != nil {
-		b.advertise()
-	}
-	return quota
 }

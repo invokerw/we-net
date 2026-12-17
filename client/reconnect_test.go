@@ -101,7 +101,7 @@ func TestSecurityModeMismatchBeforeOpen(t *testing.T) {
 			defer c.Close(ctx)
 			done := make(chan error, 1)
 			go func() {
-				_, err := protocol.ServerBinding(ctx, remote, "tcp", tc.server, secure.Hello{MaxPlain: 1024, CompressionMask: 1})
+				_, err := protocol.ServerBinding(ctx, remote, "tcp", tc.server, secure.Hello{MaxPlain: 1024})
 				remote.Close()
 				done <- err
 			}()
@@ -143,7 +143,7 @@ func TestRetryTiming(t *testing.T) {
 			trace <- attempt{time.Now(), local}
 			go func() {
 				defer remote.Close()
-				b, err := protocol.ServerBinding(ctx, remote, "tcp", pool, secure.Hello{MaxPlain: 1024, GraceMS: 120000, CompressionMask: 1})
+				b, err := protocol.ServerBinding(ctx, remote, "tcp", pool, secure.Hello{MaxPlain: 1024, GraceMS: 120000})
 				if err != nil {
 					return
 				}
@@ -159,7 +159,7 @@ func TestRetryTiming(t *testing.T) {
 					_ = b.WriteControl(ctx, wire.Control{Kind: wire.Reject, Reason: reason})
 					return
 				}
-				ok := wire.Control{Kind: wire.OpenOK, Epoch: uint64(n - 2), SID: session.ID{1}, MaxPlain: 1024, GraceMS: 120000}
+				ok := wire.Control{Kind: wire.OpenOK, Epoch: uint64(n - 2), SID: session.ID{1}}
 				if req.Kind == wire.Resume {
 					ok.Kind = wire.ResumeOK
 				}
@@ -173,7 +173,7 @@ func TestRetryTiming(t *testing.T) {
 				if b.WriteControl(ctx, wire.Control{Kind: wire.ReadyOK, Epoch: r.Epoch}) != nil {
 					return
 				}
-				// Consume ACK/PING/CLOSE so both the flow and graceful close can progress.
+				// Consume control frames so probes and graceful close can progress.
 				for {
 					f, err := b.ReadActive(ctx, nil)
 					if err != nil || f.Control.Kind == wire.Close {
@@ -384,7 +384,15 @@ func TestConnectWaiterAndClientClose(t *testing.T) {
 }
 
 func TestLostReadyUsesOriginalGraceDeadline(t *testing.T) {
-	for _, grace := range []time.Duration{0, time.Second} {
+	for _, tc := range []struct {
+		grace time.Duration
+		dials int
+	}{
+		{0, 1},
+		{20 * time.Millisecond, 2}, // Only the first retry fits within grace.
+		{time.Second, 3},
+	} {
+		grace := tc.grace
 		t.Run(grace.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -392,7 +400,7 @@ func TestLostReadyUsesOriginalGraceDeadline(t *testing.T) {
 				local, remote := pair()
 				go func() {
 					defer remote.Close()
-					b, err := protocol.ServerBinding(ctx, remote, "tcp", nil, secure.Hello{MaxPlain: 1024, GraceMS: uint32(grace.Milliseconds()), CompressionMask: 1})
+					b, err := protocol.ServerBinding(ctx, remote, "tcp", nil, secure.Hello{MaxPlain: 1024, GraceMS: uint32(grace.Milliseconds())})
 					if err != nil {
 						t.Error(err)
 						return
@@ -401,7 +409,7 @@ func TestLostReadyUsesOriginalGraceDeadline(t *testing.T) {
 						t.Error(err)
 						return
 					}
-					ok := wire.Control{Kind: wire.OpenOK, SID: session.ID{1}, Epoch: 1, MaxPlain: 1024, GraceMS: uint32(grace.Milliseconds())}
+					ok := wire.Control{Kind: wire.OpenOK, SID: session.ID{1}, Epoch: 1}
 					if err := b.WriteControl(ctx, ok); err != nil {
 						t.Error(err)
 						return
@@ -422,6 +430,9 @@ func TestLostReadyUsesOriginalGraceDeadline(t *testing.T) {
 						t.Errorf("dial %d reset the grace deadline to %v", dials, deadline)
 					}
 					if dials == 2 {
+						if elapsed := time.Since(start); elapsed > grace/2 {
+							t.Errorf("first RESUME after %v consumed over half of %v", elapsed, grace)
+						}
 						return nil, net.ErrClosed
 					}
 					<-dial.Done()
@@ -436,8 +447,8 @@ func TestLostReadyUsesOriginalGraceDeadline(t *testing.T) {
 				if s != nil || !errors.Is(err, session.SessionGone) || time.Since(start) != grace || c.current != nil {
 					t.Fatalf("Connect returned %v, %v after %v", s, err, time.Since(start))
 				}
-				if (grace == 0 && dials != 1) || (grace > 0 && dials != 3) {
-					t.Fatalf("unexpected dial count %d", dials)
+				if dials != tc.dials {
+					t.Fatalf("got %d dials, want %d", dials, tc.dials)
 				}
 			})
 		})

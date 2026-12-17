@@ -26,8 +26,8 @@ type Stats struct {
 	Retransmits  uint64          `json:"retransmits"`
 	Received     uint64          `json:"received"`
 	Duplicates   uint64          `json:"duplicates"`
-	Inflight     uint64          `json:"inflight"`
-	SendBufBytes uint64          `json:"send_buf_bytes"`
+	Inflight     uint64          `json:"inflight"`       // attempted minus acknowledged, including evicted history
+	SendBufBytes uint64          `json:"send_buf_bytes"` // pending, retained history and pinned payloads counted once
 	RecvBufBytes uint64          `json:"recv_buf_bytes"`
 	RTT          time.Duration   `json:"rtt"`
 	AckChanged   <-chan struct{} `json:"-"`

@@ -13,7 +13,7 @@ def measure(binary, output, scenario):
     env = {**os.environ, "GOMAXPROCS": "4"}
     with tempfile.TemporaryDirectory() as tmp:
         key = Path(tmp) / "bench.pub"
-        args = [binary, "serve", "-listen", "tcp://127.0.0.1:0", "-public-key-out", key,
+        args = [binary, "serve", "-compression", "none", "-listen", "tcp://127.0.0.1:0", "-public-key-out", key,
                 "-max-conns-per-ip", "2048", "-max-handshakes-per-ip", "64"]
         with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, text=True) as server:
             try:
@@ -25,10 +25,10 @@ def measure(binary, output, scenario):
                 args = [binary, "run", "-server-key", key, "-endpoint", endpoint[1],
                         "-scenario", scenario, "-clients", "1000", "-rate", "20",
                         "-ramp", "10s", "-duration", "60s", "-drain", "30s", "-batch", "1",
-                        "-payload", "256", "-pattern", "random", "-compression", "none",
+                        "-payload", "256", "-pattern", "random",
                         "-seed", "42", "-json", path]
                 if scenario == "slow":
-                    args += ["-recv-slots", "8", "-slow-pause", "2s"]
+                    args += ["-slow-pause", "2s"]
                 print(f"Running {scenario} on {endpoint[1]}", flush=True)
                 subprocess.run(args, env=env, timeout=180, check=True)
                 report = json.loads(path.read_text())
