@@ -100,22 +100,19 @@ func TestInterruptedOpenStorm(t *testing.T) {
 			first = ok
 		}
 		link.Close()
-		until(t, func() bool { return s.Stats().DetachedSessions == uint64(i+1) })
+		until(t, func() bool {
+			r := &s.sessions
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return r.shard(ok.SID)[ok.SID] == nil
+		})
 		runtime.ReadMemStats(&mem)
 		peak = max(peak, mem.HeapAlloc)
 	}
 	if len(s.h.sessions) != 0 {
 		t.Fatal("published incomplete handshake")
 	}
-	if v := s.Stats(); v.DetachedSessions != count || v.SendBufBytes+v.RecvBufBytes+v.ActiveSessions != 0 {
-		t.Fatal(v)
-	}
-	// Drive the real expiry wheel past the deadline without a two-minute wait.
-	r := &s.sessions
-	r.mu.Lock()
-	r.reconcile(time.Now().Add(s.limits.GracePeriod))
-	r.mu.Unlock()
-	if v := s.Stats(); v.DetachedSessions != 0 {
+	if v := s.Stats(); v.DetachedSessions+v.SendBufBytes+v.RecvBufBytes+v.ActiveSessions != 0 {
 		t.Fatal(v)
 	}
 	s.reject(t, resumeRequest(first), session.SessionGone)

@@ -353,7 +353,7 @@ OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。READY 和 READY_OK 分别携带�
 
 `ReceiveMessages` 应能容纳业务短暂停顿期间的突发流量，包括补发消息。待发空间不足时，`TrySend` 立即返回 `ErrWouldBlock`，`Send` 和 `SendBatch` 只在 `Active` 状态下等待可用槽位。断线和恢复时的行为见第 8 节。
 
-单端每个会话的环内原始载荷至多为 `(SendMessages + H + ReceiveMessages) × MaxPlain`。默认满载为 1.5 MiB。槽位、写者尚未释放的载荷、回调中的消息、编解码工作区和传输缓冲另计。服务端不再按字节或离线数量淘汰会话。应用管理玩家数量和离线保留策略。首次 OPEN_OK 后、READY 前断线的未发布会话也可能保留至宽限期结束，部署时需考虑这部分占用。
+单端每个会话的环内原始载荷至多为 `(SendMessages + H + ReceiveMessages) × MaxPlain`。默认满载为 1.5 MiB。槽位、写者尚未释放的载荷、回调中的消息、编解码工作区和传输缓冲另计。服务端不再按字节或离线数量淘汰会话。应用管理玩家数量和离线保留策略。首次握手在服务端提交前中断或超时，服务端立即释放会话和令牌，不计入离线会话。
 
 ## 7. 会话生命周期与恢复
 
@@ -413,7 +413,8 @@ sequenceDiagram
 4. 业务协程按序记录 `OnMessage` 成功返回的最后序号 `handled`。它跨链路保留，可能落后于已经确认入队的 `rx`。写者发完自己的补发区间，且 `handled == 对端.replayEnd` 时，发送一次 RESUME_DONE。即使双方补发区间均为空，也要等待此前已入队的回调处理完并交换确认。ACK、PING、PONG 和 CLOSE在此期间正常工作。
 5. 每端等自己的 RESUME_DONE 写成功，并收到对端同一代次的 RESUME_DONE 后进入 `Active`，通知 `OnResumeComplete`，按序发送排队的新消息。确认须覆盖本端截止序号，且对端的补发 DATA 已收齐。错误代次、重复确认、提前确认或提前发送新 DATA 都会导致 `ProtocolError`。校验失败的帧不推进 ACK。
 6. 同一时刻只允许一个候选绑定，其他尝试返回 `Busy`。每次预留的 `epoch` 单调递增。旧链路的 DATA、ACK、RESUME_DONE、写完成和定时器事件不能修改新绑定。若补发途中再次断线，本端放弃未完成的确认，保留原补发截止序号。下次按最新 `rx` 和现存缓存重新校验，已入队的消息无需重复投递。上轮等待发送的新消息仍在原截止序号之后。
-7. 候选中断或握手超时会释放候选槽。客户端从 OPEN_OK 起持有恢复资料，即使丢失首次 READY_OK 也能恢复。首次通过 RESUME 建立的本端会话仍只触发 `OnOpen`，同样执行双向确认。OPEN_OK 丢失的未公布会话按期限回收，客户端可重新 OPEN。失败尝试沿用原离线截止时间，已提交会话再次断线才开启新宽限期。
+7. 首次 OPEN 在服务端提交前失败时，服务端撤销临时 SID 和令牌，释放队列，不触发业务回调。客户端未收到 OPEN_OK 时直接重试 OPEN。已尝试写出 READY 后断链，服务端可能已经提交。启用恢复时，客户端优先 RESUME，成功后仍只触发一次 `OnOpen`，同样执行双向确认。若服务端明确拒绝本次恢复并返回 `SessionGone`，尚未交付会话的客户端在原 `Connect` 内重新 OPEN。
+8. 已提交会话的恢复候选中断或握手超时会释放候选槽，保留原会话和离线截止时间。恢复提交后再次断线才开启新宽限期。
 
 **恢复示例**　客户端已尝试写到 45，服务端已尝试写到 105。客户端上报 `C.rx=104`，服务端上报 `S.rx=42`。双方均可覆盖时，客户端补 43、44、45，服务端补 105。若客户端只剩 44、45，即使服务端还保留 105，两端也都发送零条恢复 DATA。[实测序号与验收命令](bidirectional-resume.md)
 
@@ -424,7 +425,7 @@ sequenceDiagram
 | reason | 使用场景 | 客户端动作 |
 | --- | --- | --- |
 | `1 AuthDenied` | 恢复令牌与会话不匹配。 | 停止恢复。应用可建立新会话，重新登录并同步状态。 |
-| `2 SessionGone` | 原进程找不到可恢复的 ID，包括到期、应用主动关闭或进程重启。 | 结束旧 Session。新 OPEN 后由业务登录并同步状态。 |
+| `2 SessionGone` | 原进程找不到可恢复的 ID，包括首次握手未提交、到期、应用主动关闭或进程重启。 | 首次 `Connect` 中的 RESUME 收到该拒绝时自动重新 OPEN。已交付会话结束后，由业务决定何时重新登录并同步状态。 |
 | `3 CursorMismatch` | 双向水位或缓冲连续性检查失败。 | 结束旧 Session，新 OPEN 后全量同步。 |
 | `4 Incompatible` | 链路握手成功后，端点不能满足合法的压缩或容量参数，例如监听器已禁用原会话选定的 LZ4。 | 保留已有会话，按第 9 节的退避策略在原端点重试 OPEN 或 RESUME。 |
 | `5 Busy` | 已有候选链路占用该会话。 | 在 `Connect` 的 ctx 或恢复宽限期内退避重试。临时 I/O 错误同样处理。 |
@@ -595,7 +596,7 @@ func (c *Client) Stats() Stats
 
 `New` 要求一个 `scheme://host:port[/path]` 地址和一个 `EventHandler`。默认使用[自动模式](#52-链路握手)，按服务端配置使用加密、压缩和消息上限。使用 `WithServerPublicKey(key)` 启用严格模式。可选的 `WithTrustedWSS()` 仅约束传输层，要求内置 WSS 驱动启用证书验证，不影响严格模式。其他配置包括 `WithDriver(...)`、`WithReconnect(policy)`、`WithLimits(limits)`、`WithTLSConfig(cfg)`、`WithLogger(l)`。
 
-`Connect(ctx)` 等待首次握手完成。应用登录结果通过 DATA 交付。并发调用共享一次建连，发起者的 ctx 限制整个建连过程，其他调用方可独立取消等待。从 HELLO 读取宽限期，收到 OPEN_OK 后保存会话 ID、令牌和代次。即使 READY_OK 丢失，下一次也用 RESUME 恢复同一会话。首次建连超时或取消时返回 `ctx.Err()`，释放未交付的会话，不调用业务回调。
+`Connect(ctx)` 等待首次握手完成。应用登录结果通过 DATA 交付。并发调用共享一次建连，发起者的 ctx 限制整个建连过程，其他调用方可独立取消等待。从 HELLO 读取宽限期，收到 OPEN_OK 后保存会话 ID、令牌和代次。首次恢复收到 `REJECT(SessionGone)` 后重新 OPEN 时，清除旧会话的 ID、令牌、代次和宽限期，沿用原 ctx、网关公钥和退避进度。首次建连超时或取消时返回 `ctx.Err()`，释放未交付的会话，不调用业务回调。
 
 首次交付会话时调用一次 `OnOpen`。客户端可在其中发送登录请求，随后返回并由 `OnMessage` 处理结果。会话存续期间，`Connect` 返回同一对象。断线后由后台恢复。重新绑定时调用 `OnReconnect`，双向补发处理完成时调用 `OnResumeComplete`，最终失败时由 `OnClose` 报告原因。会话结束后可再次 `Connect` 发起新的 OPEN。切换地址或协议时，业务用新地址创建另一个 `Client`，重新登录并同步游戏状态。
 

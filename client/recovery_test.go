@@ -698,8 +698,21 @@ func TestCandidateDisconnects(t *testing.T) {
 					if st.DialAttempts < minDials || svc.h.calls.Load() != n+1 {
 						t.Fatal(st, svc.h.calls.Load(), n)
 					}
-					if wantResume := !opening || (point.dir == "write" && point.n == 3) || (point.dir == "read" && point.n == 4); (st.ResumeSuccesses == 1) != wantResume {
-						t.Fatal(st)
+					switch {
+					case opening && point.dir == "write" && point.n == 3 && !after:
+						// READY never reached the server. Resolve the uncertain write
+						// with RESUME, then OPEN again on SessionGone.
+						if st.ResumeFailures == 0 || st.ResumeSuccesses != 0 || st.DialAttempts != st.ResumeAttempts+2 {
+							t.Fatal(st)
+						}
+					case !opening || (point.dir == "write" && point.n == 3) || (point.dir == "read" && point.n == 4):
+						if st.ResumeSuccesses != 1 {
+							t.Fatal(st)
+						}
+					default:
+						if st.ResumeAttempts != 0 {
+							t.Fatal(st)
+						}
 					}
 					if err := s.Close(ctx); err != nil {
 						t.Fatal(err)

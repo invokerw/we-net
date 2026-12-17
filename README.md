@@ -59,7 +59,7 @@ limits.ReplayMessages = 32 // 最多保留最近 32 条已尝试写出且未确�
 srv, err := server.New(listen, handler, server.WithLimits(limits))
 ```
 
-服务端默认 `MaxPlain` 为 8 KiB，按压缩前的载荷计算。默认宽限期 120 秒，设为 0 关闭断线恢复。两端独立设置待发、重放、接收三个队列，默认各 64 个槽位，载荷按需分配。所有限制都拒绝负值。默认单端单会话的环内原始载荷最多 **1.5 MiB**。应用负责限制玩家数量、登录时长和离线保留数量，部署时还要为首次握手中断后等待恢复的会话预留内存。
+服务端默认 `MaxPlain` 为 8 KiB，按压缩前的载荷计算。默认宽限期 120 秒，设为 0 关闭断线恢复。两端独立设置待发、重放、接收三个队列，默认各 64 个槽位，载荷按需分配。所有限制都拒绝负值。默认单端单会话的环内原始载荷最多 **1.5 MiB**。应用负责限制玩家数量、登录时长和离线保留数量。
 
 ### 压缩和加密
 
@@ -114,6 +114,8 @@ srv, err := server.New(listen, handler, server.WithLimits(limits))
 要排空回复再关闭，可以在 `OnResumeComplete` 中用带超时的上下文调用 `Close`。在 `OnMessage` 中请直接使用回调上下文。若回复还没尝试写出，且恢复可能要等回调先返回，`Session.Close` 和 `Client.Close` 会停止接受新消息，返回 `session.ErrWouldBlock`，并在后台继续排空。等待 ACK 期间断线也适用这一规则。请在回调内处理该错误并返回 `nil`，无需重发回复。取消传给 `Close` 的上下文会中断排空。详见 [v7 回调关闭规则](docs/handshake-v7.md#回调中发送最后一条回复后关闭)。
 
 首次连接和断线恢复都通过 `READY` 和 `READY_OK` 交换接收进度。两帧的 `Flags` 固定为 0。
+
+首次握手在服务端提交前中断，服务端立即释放会话。启用恢复时，若客户端尝试发送 `READY` 后断线，未收到 `READY_OK`，会先用原令牌 `RESUME`。只有首次 `Connect` 中的 `RESUME` 收到 `REJECT(SessionGone)` 才会自动重新 `OPEN`。已交付的会话恢复失败后，由业务决定何时重新登录。详见[首次握手中断](docs/handshake-v7.md#首次握手中断)。
 
 ## 文档与实测
 

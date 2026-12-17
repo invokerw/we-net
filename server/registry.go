@@ -59,10 +59,7 @@ func (r *sessionRegistry) register(e *entry) {
 	e.pending = e.engine.Subscribe(r.changes)
 }
 
-// A failed first handshake can leave a resumable entry. Start its handler
-// exactly once, when either OPEN or a subsequent RESUME commits.
-// 一个逻辑 Session 对应一个长期存活的业务消息消费协程。
-// 即使底层 TCP 连接更换多次，这个协程和业务 Session 对象依然可以复用
+// 首次 OPEN 提交后启动业务协程。后续 RESUME 复用同一个协程和会话对象。
 func (r *sessionRegistry) startHandler(e *entry) {
 	events := e.pending
 	if events == nil {
@@ -84,6 +81,10 @@ func (r *sessionRegistry) retire(e *entry) {
 	if e.candidate != nil {
 		e.candidate.cancel()
 		e.candidate = nil
+	}
+	if e.pending != nil {
+		e.pending.Discard()
+		e.pending = nil
 	}
 	r.changes.Forget(e.engine)
 	stats := e.engine.Stats()

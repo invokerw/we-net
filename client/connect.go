@@ -21,7 +21,7 @@ type logicalSession struct {
 
 	security secure.ClientPolicy // persists across all retries of this session
 
-	// OPEN_OK establishes the session ID, even if READY_OK is lost.
+	// OPEN_OK supplies a provisional ID until the first binding commits.
 	offer    protocol.Offer
 	engine   *protocol.Engine
 	token    [32]byte
@@ -95,6 +95,19 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 
 func (c *Client) start(ctx context.Context, l *logicalSession) (session.Session, error) {
 	err := c.dialWithRetry(ctx, l, false)
+	// A lost READY_OK leaves the server's commit uncertain. Only an explicit
+	// RESUME rejection during this initial Connect permits a fresh OPEN.
+	for err == errResumeGone {
+		l.engine.Stop(session.SessionGone)
+		l.events.Discard()
+		c.mu.Lock()
+		l.engine, l.events, l.notified = nil, nil, nil
+		l.offer, l.token, l.epoch = protocol.Offer{}, [32]byte{}, 0
+		c.mu.Unlock()
+		// Keep the original caller's context, gateway pin and backoff. The
+		// rejected SID's grace deadline ended with the previous dial loop.
+		err = c.dialWithRetry(ctx, l, true)
+	}
 	if err == nil {
 		select {
 		case <-l.notified:

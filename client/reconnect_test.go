@@ -383,6 +383,90 @@ func TestConnectWaiterAndClientClose(t *testing.T) {
 	})
 }
 
+func TestInitialResumeGoneReopens(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		const grace = 20 * time.Millisecond
+		start := time.Now()
+		dials := 0
+		driver := scriptDriver{tcp.New(), func(dial context.Context, _ string) (transport.Link, error) {
+			dials++
+			n := dials
+			if n > 3 {
+				return nil, session.ProtocolError
+			}
+			if n == 3 {
+				// The new OPEN must outlive the rejected SID's grace period,
+				// but remain bounded by the original Connect caller.
+				deadline, _ := dial.Deadline()
+				want, _ := ctx.Deadline()
+				if !deadline.Equal(want) || time.Since(start) <= grace {
+					t.Errorf("new OPEN at %v with deadline %v, want %v", time.Since(start), deadline, want)
+				}
+			}
+			local, remote := pair()
+			go func() {
+				defer remote.Close()
+				b, err := protocol.ServerBinding(ctx, remote, "tcp", nil, secure.Hello{MaxPlain: 1024, GraceMS: uint32(grace.Milliseconds())})
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if n == 2 {
+					req, err := b.ReadCandidate(ctx, wire.Resume)
+					if err != nil || req.SID != (session.ID{1}) || req.Token != ([32]byte{1}) {
+						t.Error("expected RESUME with the first OPEN_OK credentials", err)
+						return
+					}
+					b.Reject(ctx, session.SessionGone)
+					return
+				}
+				if _, err := b.ReadCandidate(ctx, wire.Open); err != nil {
+					t.Error(err)
+					return
+				}
+				ok := wire.Control{Kind: wire.OpenOK, Epoch: 1, SID: session.ID{byte(n)}, Token: [32]byte{byte(n)}}
+				if err := b.WriteControl(ctx, ok); err != nil {
+					t.Error(err)
+					return
+				}
+				if _, err := b.ReadCandidate(ctx, wire.Ready); err != nil {
+					t.Error(err)
+					return
+				}
+				if n == 1 {
+					return // Lose READY_OK before the first Connect completes.
+				}
+				if err := b.WriteControl(ctx, wire.Control{Kind: wire.ReadyOK, Epoch: 1}); err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = b.ReadActive(ctx, nil)
+			}()
+			return local, nil
+		}}
+		events := make(chan string, 4)
+		c, err := New("tcp://test:1", &observations{events: events}, WithDriver(driver))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close(ctx)
+		s, err := c.Connect(ctx)
+		if err != nil || s.ID() != (session.ID{3}) || c.current.token != ([32]byte{3}) {
+			t.Fatal("failed to publish the fresh session", err)
+		}
+		waitEvent(t, ctx, events, "OnOpen")
+		if st := c.Stats(); st.DialAttempts != 3 || st.ResumeAttempts != 1 || st.ResumeFailures != 1 || st.ResumeSuccesses != 0 {
+			t.Fatal(st)
+		}
+		if err := s.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+		waitEvent(t, ctx, events, "OnClose")
+	})
+}
+
 func TestLostReadyUsesOriginalGraceDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		grace time.Duration

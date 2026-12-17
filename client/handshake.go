@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol"
@@ -12,7 +13,10 @@ import (
 
 const attemptTimeout = 5 * time.Second
 
-func response(ctx context.Context, b *protocol.Binding, expected wire.Kind) (wire.Control, error) {
+// Distinguish an explicit RESUME rejection from a local grace deadline.
+var errResumeGone = fmt.Errorf("client: RESUME rejected: %w", session.SessionGone)
+
+func response(ctx context.Context, b *protocol.Binding, expected wire.Kind, resuming bool) (wire.Control, error) {
 	f, err := b.ReadCandidate(ctx, expected, wire.Reject)
 	if errors.Is(err, wire.ErrInvalidFrame) {
 		return f, session.ProtocolError
@@ -21,6 +25,9 @@ func response(ctx context.Context, b *protocol.Binding, expected wire.Kind) (wir
 		return f, err
 	}
 	if f.Kind == wire.Reject {
+		if resuming && f.Reason == session.SessionGone {
+			return f, errResumeGone
+		}
 		return f, f.Reason
 	}
 	return f, nil
@@ -78,7 +85,7 @@ func (c *Client) attempt(ctx context.Context, l *logicalSession) (err error) {
 	if err = b.WriteControl(handshake, ready); err != nil {
 		return err
 	}
-	ok, err := response(handshake, b, wire.ReadyOK)
+	ok, err := response(handshake, b, wire.ReadyOK, resuming)
 	if err != nil {
 		return err
 	}
@@ -107,7 +114,7 @@ func (c *Client) open(ctx context.Context, b *protocol.Binding, l *logicalSessio
 	if err := b.WriteControl(ctx, wire.Control{Kind: wire.Open}); err != nil {
 		return wire.Control{}, err
 	}
-	ok, err := response(ctx, b, wire.OpenOK)
+	ok, err := response(ctx, b, wire.OpenOK, false)
 	if err != nil {
 		return ok, err
 	}
@@ -132,7 +139,7 @@ func (l *logicalSession) resume(ctx context.Context, b *protocol.Binding) (wire.
 	if err := b.WriteControl(ctx, req); err != nil {
 		return wire.Control{}, err
 	}
-	ok, err := response(ctx, b, wire.ResumeOK)
+	ok, err := response(ctx, b, wire.ResumeOK, true)
 	if err != nil {
 		return ok, err
 	}

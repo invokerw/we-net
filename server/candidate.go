@@ -95,7 +95,13 @@ func (r *sessionRegistry) abandon(c *candidate, cause error) {
 	defer r.mu.Unlock()
 	if e := c.entry; e.candidate == c {
 		e.candidate = nil
-		e.engine.Abandon(cause)
+		if c.resume {
+			e.engine.Abandon(cause)
+		} else {
+			// Only a committed OPEN can survive loss of its link. Retire the
+			// provisional SID and token before releasing the registry lock.
+			e.engine.Stop(session.SessionGone)
+		}
 		r.reconcile(time.Now())
 	}
 }
