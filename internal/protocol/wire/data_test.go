@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math/rand"
+	"sync"
 	"testing"
 
 	"github.com/invokerw/we-net/session"
@@ -159,6 +160,41 @@ func TestDataBoundariesAndCompressionChoice(t *testing.T) {
 	if _, err := body.AppendFrame(nil, 0, 0); !errors.Is(err, ErrInvalidFrame) {
 		t.Fatalf("zero sequence = %v", err)
 	}
+}
+
+func TestConcurrentLZ4RetainsBodies(t *testing.T) {
+	c := mustCodec(t, DefaultMaxPlain, LZ4)
+	var wg sync.WaitGroup
+	for worker := range 32 {
+		wg.Go(func() {
+			var bodies [8]DataBody
+			payload := func(i int) []byte {
+				return bytes.Repeat([]byte{byte(worker), byte(i)}, 1024)
+			}
+			for i := range bodies {
+				body, err := c.Prepare(payload(i))
+				if err != nil || body.flags != compressed {
+					t.Errorf("worker %d message %d: flags=%d err=%v", worker, i, body.flags, err)
+					return
+				}
+				bodies[i] = body
+			}
+			// Later calls to Prepare may have reused the same encoder.
+			for i, body := range bodies {
+				frame, err := body.AppendFrame(nil, uint64(i+1), 0)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				msg, _, err := c.Decode(frame)
+				if err != nil || !bytes.Equal(msg.Payload, payload(i)) {
+					t.Errorf("worker %d message %d: retained payload mismatch, err=%v", worker, i, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestInvalidDataDoesNotExposeACK(t *testing.T) {
