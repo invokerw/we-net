@@ -16,6 +16,7 @@ const (
 	DefaultMaxPlain = 8 * 1024
 
 	kindData             = 0x10
+	uncompressed         = 0x00
 	compressed           = 0x01
 	compressionThreshold = 512
 )
@@ -62,7 +63,7 @@ func (c *DataCodec) Prepare(payload []byte) (DataBody, error) {
 	if len(payload) > c.maxPlain {
 		return DataBody{}, session.ErrTooLarge
 	}
-	data := DataBody{body: payload}
+	data := DataBody{flags: uncompressed, body: payload}
 	if c.compression == LZ4 && len(payload) >= compressionThreshold {
 		body, err := compressLZ4(payload)
 		if err != nil {
@@ -105,7 +106,7 @@ func (c *DataCodec) Decode(frame []byte) (Received, uint64, error) {
 	body := frame[headerSize:]
 	var payload []byte
 	switch frame[1] {
-	case 0:
+	case uncompressed:
 		if len(body) > c.maxPlain {
 			return Received{}, 0, ErrInvalidFrame
 		}

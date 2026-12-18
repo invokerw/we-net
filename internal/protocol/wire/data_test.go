@@ -120,15 +120,15 @@ func TestDataBoundariesAndCompressionChoice(t *testing.T) {
 		compression Compression
 		flag        byte
 	}{
-		{"empty", nil, LZ4, 0},
-		{"below threshold", make([]byte, 511), LZ4, 0},
+		{"empty", nil, LZ4, uncompressed},
+		{"below threshold", make([]byte, 511), LZ4, uncompressed},
 		{"at threshold", make([]byte, 512), LZ4, compressed},
-		{"incompressible", random, LZ4, 0},
-		{"break even with length prefix", breakEven, LZ4, 0},
+		{"incompressible", random, LZ4, uncompressed},
+		{"break even with length prefix", breakEven, LZ4, uncompressed},
 		{"save one byte with length prefix", oneByteSaved, LZ4, compressed},
 		{"maximum compressed payload", make([]byte, MaxPlain), LZ4, compressed},
-		{"forbidden", make([]byte, 512), None, 0},
-		{"wire maximum", make([]byte, MaxPlain), None, 0},
+		{"forbidden", make([]byte, 512), None, uncompressed},
+		{"wire maximum", make([]byte, MaxPlain), None, uncompressed},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := mustCodec(t, MaxPlain, tt.compression)
