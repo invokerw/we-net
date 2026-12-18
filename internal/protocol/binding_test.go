@@ -226,7 +226,7 @@ func transfer(t *testing.T, ctx context.Context, cb, sb *protocol.Binding, clien
 	}{{cb, sb, clientData, serverData, 8192}, {sb, cb, serverData, clientData, 8192}} {
 		for i, msg := range [][]byte{nil, bytes.Repeat([]byte{'a'}, dir.max), bytes.Repeat([]byte{'b'}, dir.max)} {
 			seq := firstSeq + uint64(i)
-			data, err := dir.tx.Prepare(msg)
+			data, err := dir.tx.EncodeBody(msg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -238,7 +238,7 @@ func transfer(t *testing.T, ctx context.Context, cb, sb *protocol.Binding, clien
 				t.Fatalf("DATA %d: %v", seq, err)
 			}
 		}
-		if _, err := dir.tx.Prepare(make([]byte, dir.max+1)); !errors.Is(err, session.ErrTooLarge) {
+		if _, err := dir.tx.EncodeBody(make([]byte, dir.max+1)); !errors.Is(err, session.ErrTooLarge) {
 			t.Fatal("send limit", err)
 		}
 	}

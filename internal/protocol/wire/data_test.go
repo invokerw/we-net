@@ -50,7 +50,7 @@ func TestDesignVectors(t *testing.T) {
 		if err != nil || msg.Seq != tt.seq || ack != 18 || !bytes.Equal(msg.Payload, tt.payload) {
 			t.Fatalf("decode seq %d: seq=%d ack=%d len=%d err=%v", tt.seq, msg.Seq, ack, len(msg.Payload), err)
 		}
-		body, err := c.Prepare(msg.Payload)
+		body, err := c.EncodeBody(msg.Payload)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -81,7 +81,7 @@ func TestBidirectionalLimits(t *testing.T) {
 			sender := mustCodec(t, limit, compression)
 			receiver := mustCodec(t, limit, compression)
 			payload := bytes.Repeat([]byte{1}, limit)
-			body, err := sender.Prepare(payload)
+			body, err := sender.EncodeBody(payload)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -94,7 +94,7 @@ func TestBidirectionalLimits(t *testing.T) {
 				t.Fatalf("receive at limit %d = %v", limit, err)
 			}
 			payload = append(payload, 1)
-			if _, err := sender.Prepare(payload); !errors.Is(err, session.ErrTooLarge) {
+			if _, err := sender.EncodeBody(payload); !errors.Is(err, session.ErrTooLarge) {
 				t.Fatalf("send above peer limit %d = %v", limit, err)
 			}
 			smaller := mustCodec(t, limit-1, LZ4)
@@ -132,7 +132,7 @@ func TestDataBoundariesAndCompressionChoice(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := mustCodec(t, MaxPlain, tt.compression)
-			data, err := c.Prepare(tt.payload)
+			data, err := c.EncodeBody(tt.payload)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -153,7 +153,7 @@ func TestDataBoundariesAndCompressionChoice(t *testing.T) {
 			}
 		})
 	}
-	body, err := c.Prepare(nil)
+	body, err := c.EncodeBody(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,14 +172,14 @@ func TestConcurrentLZ4RetainsBodies(t *testing.T) {
 				return bytes.Repeat([]byte{byte(worker), byte(i)}, 1024)
 			}
 			for i := range bodies {
-				body, err := c.Prepare(payload(i))
+				body, err := c.EncodeBody(payload(i))
 				if err != nil || body.flags != compressed {
 					t.Errorf("worker %d message %d: flags=%d err=%v", worker, i, body.flags, err)
 					return
 				}
 				bodies[i] = body
 			}
-			// Later calls to Prepare may have reused the same encoder.
+			// Later calls to EncodeBody may have reused the same encoder.
 			for i, body := range bodies {
 				frame, err := body.AppendFrame(nil, uint64(i+1), 0)
 				if err != nil {

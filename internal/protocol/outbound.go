@@ -90,7 +90,7 @@ func (b *activeBinding) nextControl() wire.Control {
 
 func (e *Engine) prepare(b *activeBinding, job outbound) {
 	item := job.item
-	body, err := e.codec.Prepare(item.payload)
+	body, err := e.codec.EncodeBody(item.payload)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	item.preparing = false

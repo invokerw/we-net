@@ -57,9 +57,9 @@ type DataBody struct {
 // StoredBytes is the capacity retained by the send buffer for this body.
 func (d DataBody) StoredBytes() int { return cap(d.body) }
 
-// Prepare takes ownership of a send-buffer message on success. The raw path
+// EncodeBody takes ownership of a send-buffer message on success. The raw path
 // reuses its payload. The compressed path retains only the length and LZ4 block.
-func (c *DataCodec) Prepare(payload []byte) (DataBody, error) {
+func (c *DataCodec) EncodeBody(payload []byte) (DataBody, error) {
 	if len(payload) > c.maxPlain {
 		return DataBody{}, session.ErrTooLarge
 	}

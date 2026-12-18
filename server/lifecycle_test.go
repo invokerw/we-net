@@ -306,7 +306,7 @@ func TestResumeRejectsTruncatedReplay(t *testing.T) {
 	s.send(t, link, req)
 	s.commit(t, link, s.read(t, link, wire.ResumeOK), 0, req.TxTried)
 	codec, _ := wire.NewDataCodec(s.limits.MaxPlain, wire.None)
-	body, _ := codec.Prepare([]byte("first"))
+	body, _ := codec.EncodeBody([]byte("first"))
 	if err := link.WriteData(s.ctx, body, 1, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +526,7 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 			s := startServer(t, WithLimits(limits))
 			old, ok, app := s.openPeer(t)
 			codec, _ := wire.NewDataCodec(limits.MaxPlain, wire.None)
-			body, _ := codec.Prepare([]byte{11})
+			body, _ := codec.EncodeBody([]byte{11})
 			if err := app.Session.(session.BatchSender).SendBatch(s.ctx, [][]byte{{21}, {22}}); err != nil {
 				t.Fatal(err)
 			}

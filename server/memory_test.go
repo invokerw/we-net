@@ -44,7 +44,7 @@ func TestDetachedStorm(t *testing.T) {
 	defer endSamples()
 	codec, _ := wire.NewDataCodec(limits.MaxPlain, wire.None)
 	payload := make([]byte, size)
-	body, err := codec.Prepare(payload)
+	body, err := codec.EncodeBody(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +127,7 @@ func TestFullSessionQueues(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := make([]byte, s.limits.MaxPlain)
-	body, err := codec.Prepare(payload)
+	body, err := codec.EncodeBody(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
