@@ -70,7 +70,11 @@ func (p *ClientPolicy) Handshake(ctx context.Context, link RecordLink) (RecordLi
 		return nil, Hello{}, err
 	}
 	defer clear(serverKey)
-	return newConn(link, serverKey, digest(h, q, a), true), offer, nil
+	conn, err := newConn(link, serverKey, true)
+	if err != nil {
+		return nil, Hello{}, err
+	}
+	return conn, offer, nil
 }
 
 func unwrapServerKey(clientKey, h, q, a []byte) ([]byte, error) {
@@ -119,10 +123,14 @@ func Server(ctx context.Context, link RecordLink, pool *KeyPool, offer Hello) (R
 	copy(a, header(keyAck))
 	rand.Read(a[headerSize:])
 	a = gcm.Seal(a, a[headerSize:], serverKey[:], append(digest(h, q), a[:headerSize]...))
+	conn, err := newConn(link, serverKey[:], false)
+	if err != nil {
+		return nil, err
+	}
 	if err := link.WriteRecord(ctx, a); err != nil {
 		return nil, err
 	}
-	return newConn(link, serverKey[:], digest(h, q, a), false), nil
+	return conn, nil
 }
 
 func unwrapClientKey(private *rsa.PrivateKey, h, q []byte) ([]byte, error) {

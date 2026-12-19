@@ -1,11 +1,9 @@
-// Package secure implements the we-net/7 handshake and record protection.
+// Package secure implements the we-net/8 handshake and record protection.
 package secure
 
 import (
 	"context"
 	"crypto/cipher"
-	"crypto/hkdf"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -19,7 +17,6 @@ import (
 const (
 	tagSize       = 16
 	maxRecordSize = 1<<16 - 1
-	recordsPerKey = 1 << 20
 )
 
 // RecordLink transfers ownership of each received record to the reader.
@@ -34,57 +31,43 @@ var (
 	ErrRekey          = errors.New("secure: fresh handshake required")
 )
 
-// Conn has one reader and one writer. Only the master key is shared, immutable
-// for the life of this physical link. Counters include every control record.
+// Conn has one reader and one writer. They share the link's AES-GCM context
+// but use disjoint nonce prefixes and independent counters for all records.
 type Conn struct {
 	link   RecordLink
-	master [keySize]byte
+	aead   cipher.AEAD
 	tx, rx direction
 	closed atomic.Bool
 }
 
 type direction struct {
 	counter uint64
-	aead    cipher.AEAD
-	aad     [sha256.Size + nonceSize]byte // transcript hash || direction || counter
+	nonce   [nonceSize]byte // direction || counter
 }
 
-func newConn(link RecordLink, key, transcript []byte, client bool) *Conn {
-	c := &Conn{link: link}
-	copy(c.master[:], key)
+func newConn(link RecordLink, serverKey []byte, client bool) (*Conn, error) {
+	aead, err := newGCM(serverKey)
+	if err != nil {
+		return nil, err
+	}
+	c := &Conn{link: link, aead: aead}
 	up, down := &c.tx, &c.rx
 	if !client {
 		up, down = down, up
 	}
-	copy(up.aad[:], transcript)
-	copy(down.aad[:], transcript)
-	binary.BigEndian.PutUint32(up.aad[sha256.Size:], 1)
-	binary.BigEndian.PutUint32(down.aad[sha256.Size:], 2)
-	return c
+	binary.BigEndian.PutUint32(up.nonce[:], 1)
+	binary.BigEndian.PutUint32(down.nonce[:], 2)
+	return c, nil
 }
 
-// next consumes a nonce. Any subsequent failure retires the entire link.
-func (d *direction) next(master []byte) error {
+// nextNonce consumes a nonce. Any subsequent failure retires the entire link.
+func (d *direction) nextNonce() ([]byte, error) {
 	if d.counter == math.MaxUint64 {
-		return ErrRekey
+		return nil, ErrRekey
 	}
-	nonce := d.aad[sha256.Size:]
-	if d.aead == nil || d.counter%recordsPerKey == 0 {
-		info := append([]byte("we-net/7 traffic"), nonce[:4]...)
-		info = binary.BigEndian.AppendUint64(info, d.counter/recordsPerKey)
-		key, err := hkdf.Key(sha256.New, master, d.aad[:sha256.Size], string(info), keySize)
-		if err != nil {
-			return err
-		}
-		d.aead, err = newGCM(key)
-		clear(key)
-		if err != nil {
-			return err
-		}
-	}
-	binary.BigEndian.PutUint64(nonce[4:], d.counter)
+	binary.BigEndian.PutUint64(d.nonce[4:], d.counter)
 	d.counter++
-	return nil
+	return d.nonce[:], nil
 }
 
 func (c *Conn) Close() error { c.closed.Store(true); return c.link.Close() }
@@ -104,10 +87,11 @@ func (c *Conn) WriteRecord(ctx context.Context, frame []byte) (err error) {
 	if len(frame) > maxRecordSize-tagSize {
 		return session.ErrTooLarge
 	}
-	if err := c.tx.next(c.master[:]); err != nil {
+	nonce, err := c.tx.nextNonce()
+	if err != nil {
 		return err
 	}
-	record := c.tx.aead.Seal(nil, c.tx.aad[sha256.Size:], frame, c.tx.aad[:])
+	record := c.aead.Seal(nil, nonce, frame, nil)
 	return c.link.WriteRecord(ctx, record)
 }
 
@@ -123,7 +107,8 @@ func (c *Conn) ReadRecord(ctx context.Context) (_ []byte, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := c.rx.next(c.master[:]); err != nil {
+	nonce, err := c.rx.nextNonce()
+	if err != nil {
 		return nil, err
 	}
 	record, err := c.link.ReadRecord(ctx)
@@ -133,7 +118,7 @@ func (c *Conn) ReadRecord(ctx context.Context) (_ []byte, err error) {
 	if len(record) < tagSize || len(record) > maxRecordSize {
 		return nil, ErrAuthentication
 	}
-	frame, err := c.rx.aead.Open(record[:0], c.rx.aad[sha256.Size:], record, c.rx.aad[:])
+	frame, err := c.aead.Open(record[:0], nonce, record, nil)
 	if err != nil {
 		return nil, ErrAuthentication
 	}

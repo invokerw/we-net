@@ -438,7 +438,7 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 				}
 				limitCtx, cancel := context.WithTimeout(s.ctx, time.Second)
 				defer cancel()
-				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 7, 1}) {
+				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 8, 1}) {
 					t.Fatal("missing SERVER_HELLO", err)
 				}
 				// Withhold KEY_REQ. The original handshake deadline must still apply.

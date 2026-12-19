@@ -28,7 +28,7 @@ type vector struct {
 
 func fixture(t *testing.T) vector {
 	t.Helper()
-	return readVector(t, "testdata/handshake-v7.json")
+	return readVector(t, "testdata/handshake-v8.json")
 }
 
 func readVector(t *testing.T, path string) vector {
@@ -84,8 +84,11 @@ func (s *script) Close() error { s.closed = true; return nil }
 func vectorSide(t *testing.T, v vector, client bool) (*Conn, *script) {
 	t.Helper()
 	s := new(script)
-	tx := digest(unhex(t, v.Hello), unhex(t, v.Req), unhex(t, v.Ack))
-	return newConn(s, unhex(t, v.ServerKey), tx, client), s
+	c, err := newConn(s, unhex(t, v.ServerKey), client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, s
 }
 
 func TestInterop(t *testing.T) {
@@ -118,7 +121,8 @@ func TestInterop(t *testing.T) {
 		if !client {
 			tx, rx = rx, tx
 		}
-		for j, i := range []uint64{0, 1, 1<<20 - 1, 1 << 20} {
+		// Cross the old key boundary and exercise the high half of the counter.
+		for j, i := range []uint64{0, 1, 1<<20 - 1, 1 << 20, 1 << 32} {
 			c.tx.counter, c.rx.counter = i, i
 			if err := c.WriteRecord(t.Context(), frame); err != nil || !bytes.Equal(s.writes[j], unhex(t, tx[j])) {
 				t.Fatalf("client=%t write %d: %v", client, i, err)
@@ -133,7 +137,7 @@ func TestInterop(t *testing.T) {
 
 func TestTerminalRecordFailures(t *testing.T) {
 	v := fixture(t)
-	for _, name := range []string{"modified", "skipped", "replayed", "short", "write failure", "counter limit", "read counter limit"} {
+	for _, name := range []string{"modified", "reflected", "skipped", "replayed", "short", "write failure", "counter limit", "read counter limit"} {
 		t.Run(name, func(t *testing.T) {
 			c, s := vectorSide(t, v, true)
 			var err error
@@ -159,6 +163,8 @@ func TestTerminalRecordFailures(t *testing.T) {
 				switch name {
 				case "modified":
 					b[0] ^= 1
+				case "reflected":
+					b = unhex(t, v.Up[0])
 				case "skipped":
 					b = unhex(t, v.Down[1])
 				case "short":
@@ -195,7 +201,7 @@ func TestToken(t *testing.T) {
 }
 
 func TestRejectLegacyBeforeKeyExchange(t *testing.T) {
-	for _, file := range []string{"testdata/handshake-v4.json", "testdata/handshake-v5.json", "testdata/handshake-v6.json"} {
+	for _, file := range []string{"testdata/handshake-v4.json", "testdata/handshake-v5.json", "testdata/handshake-v6.json", "testdata/handshake-v7.json"} {
 		v := readVector(t, file)
 		s := &script{reads: [][]byte{unhex(t, v.Hello)}}
 		policy := ClientPolicy{Pinned: unhex(t, v.Pinned)}
@@ -238,6 +244,12 @@ func TestHandshakeRejectsInvalidInput(t *testing.T) {
 		if _, err := unwrapServerKey(unhex(t, v.ClientKey), h, q, b); err == nil {
 			t.Fatal("changed ACK", i)
 		}
+	}
+	// KEY_ACK authenticates the handshake even with the same ClientKey.
+	modifiedReq := bytes.Clone(q)
+	modifiedReq[headerSize] ^= 1
+	if _, err := unwrapServerKey(unhex(t, v.ClientKey), h, modifiedReq, a); !errors.Is(err, session.EncryptionMismatch) {
+		t.Fatal("KEY_ACK accepted a different KEY_REQ", err)
 	}
 	// A genuine ACK from another transcript cannot complete a new request.
 	s := &script{reads: [][]byte{h, a}}
@@ -306,7 +318,7 @@ func TestKCPStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := s.writes[0]
-	if len(b) != 576 || !bytes.Equal(b[:4], []byte{'W', 'N', 7, 4}) || !bytes.Equal(b[4:], make([]byte, 572)) {
+	if len(b) != 576 || !bytes.Equal(b[:4], []byte{'W', 'N', 8, 4}) || !bytes.Equal(b[4:], make([]byte, 572)) {
 		t.Fatal("invalid START")
 	}
 	for _, i := range []int{0, 2, 3, 4, 575} {
@@ -336,7 +348,7 @@ func TestLostKeyAckDoesNotPermitPlaintextRetry(t *testing.T) {
 }
 
 func TestRejectLegacyHandshakeRecords(t *testing.T) {
-	for _, file := range []string{"testdata/handshake-v5.json", "testdata/handshake-v6.json"} {
+	for _, file := range []string{"testdata/handshake-v5.json", "testdata/handshake-v6.json", "testdata/handshake-v7.json"} {
 		v := readVector(t, file)
 		h, q, a := unhex(t, v.Hello), unhex(t, v.Req), unhex(t, v.Ack)
 		priv, err := x509.ParsePKCS8PrivateKey(unhex(t, v.TestPrivateKey))

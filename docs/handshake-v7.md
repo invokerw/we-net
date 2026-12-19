@@ -1,6 +1,6 @@
 # we-net/7 · 独立队列与有限恢复
 
-> 2026-12-17 · 已实现。从 [we-net/6](handshake-v6.md) 升级时，客户端与服务端需要配套发布。旧会话和令牌无法跨版本恢复。
+> 2026-12-17 · 本版从 [we-net/6](handshake-v6.md) 升级。[we-net/8](handshake-v8.md) 沿用本文的队列和恢复规则，更新了握手版本与记录加密方式。
 
 **同一逻辑会话内，按序、连续地向游戏交付消息，每个序号最多交付一次。** 短暂断线后，双方能补齐缺口并按时完成双向确认就继续使用原会话。历史不足、会话过期、恢复超时或接收过载时，明确结束旧会话，由游戏重新登录并同步状态。禁止跳过缺失消息继续交付后续数据。
 
@@ -136,7 +136,7 @@
 
 ## 5. 协议与实现迁移
 
-升级时先在原版本排空旧会话。分批部署时可用独立端点隔离版本。`SERVER_HELLO`、`KEY_REQ`、`KEY_ACK` 和 KCP `START` 使用 `57 4e 07 kind` 前缀。签名域为 `we-net/7 hello`，密钥派生标签为 `we-net/7 traffic`。公共帧头布局和 DATA 压缩位保持不变。自研客户端可以用 [v7 测试向量](../internal/protocol/secure/testdata/handshake-v7.json) 和[生成脚本](../internal/protocol/secure/testdata/generate.mjs)核对实现。
+升级时先在原版本排空旧会话。分批部署时可用独立端点隔离版本。`SERVER_HELLO`、`KEY_REQ`、`KEY_ACK` 和 KCP `START` 使用 `57 4e 07 kind` 前缀。签名域为 `we-net/7 hello`，密钥派生标签为 `we-net/7 traffic`。公共帧头布局和 DATA 压缩位保持不变。仓库保留 [v7 测试向量](../internal/protocol/secure/testdata/handshake-v7.json)用于验证旧版本拒绝行为。
 
 | 位置 | 实现变化 |
 | --- | --- |
