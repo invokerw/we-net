@@ -93,8 +93,10 @@ func vectorSide(t *testing.T, v vector, client bool) (*Conn, *script) {
 
 func TestInterop(t *testing.T) {
 	v := fixture(t)
-	h, q, a := unhex(t, v.Hello), unhex(t, v.Req), unhex(t, v.Ack)
-	offer, public, err := (&ClientPolicy{Pinned: unhex(t, v.Pinned)}).acceptHello(h)
+	serverHelloRecord := unhex(t, v.Hello)
+	keyRequestRecord := unhex(t, v.Req)
+	keyAckRecord := unhex(t, v.Ack)
+	offer, public, err := (&ClientPolicy{Pinned: unhex(t, v.Pinned)}).acceptHello(serverHelloRecord)
 	if err != nil || offer != (Hello{Encrypted: true, Compression: 1, MaxPlain: 8192, GraceMS: 120000}) {
 		t.Fatal(offer, err)
 	}
@@ -106,11 +108,11 @@ func TestInterop(t *testing.T) {
 	if !key.PublicKey.Equal(public) {
 		t.Fatal("unexpected exchange key")
 	}
-	clientKey, err := unwrapClientKey(key, h, q)
+	clientKey, err := unwrapClientKey(key, serverHelloRecord, keyRequestRecord)
 	if err != nil || !bytes.Equal(clientKey, unhex(t, v.ClientKey)) {
 		t.Fatal("KEY_REQ", err)
 	}
-	serverKey, err := unwrapServerKey(clientKey, h, q, a)
+	serverKey, err := unwrapServerKey(clientKey, serverHelloRecord, keyRequestRecord, keyAckRecord)
 	if err != nil || !bytes.Equal(serverKey, unhex(t, v.ServerKey)) {
 		t.Fatal("KEY_ACK", err)
 	}
@@ -213,17 +215,24 @@ func TestRejectLegacyBeforeKeyExchange(t *testing.T) {
 
 func TestHandshakeRejectsInvalidInput(t *testing.T) {
 	v := fixture(t)
-	h, q, a := unhex(t, v.Hello), unhex(t, v.Req), unhex(t, v.Ack)
+	serverHelloRecord := unhex(t, v.Hello)
+	keyRequestRecord := unhex(t, v.Req)
+	keyAckRecord := unhex(t, v.Ack)
 	var policy ClientPolicy
-	for _, i := range []int{0, 2, 3, 4, 5, 6, 8, 12, 14, 46, 100, 470, 502, len(h) - 1} {
-		b := bytes.Clone(h)
+	for _, i := range []int{0, 2, 3, 4, 5, 6, 8, 12, 14, 46, 100, 470, 502, len(serverHelloRecord) - 1} {
+		b := bytes.Clone(serverHelloRecord)
 		b[i] ^= 1
 		if _, _, err := policy.acceptHello(b); err == nil {
 			t.Fatalf("accepted changed hello byte %d", i)
 		}
 	}
-	for _, b := range [][]byte{nil, h[:50], h[:len(h)-1], append(bytes.Clone(h), 0)} {
-		if _, _, err := policy.acceptHello(b); !errors.Is(err, session.ProtocolError) {
+	for _, invalidHello := range [][]byte{
+		nil,
+		serverHelloRecord[:50],
+		serverHelloRecord[:len(serverHelloRecord)-1],
+		append(bytes.Clone(serverHelloRecord), 0),
+	} {
+		if _, _, err := policy.acceptHello(invalidHello); !errors.Is(err, session.ProtocolError) {
 			t.Fatal("invalid hello length", err)
 		}
 	}
@@ -239,20 +248,20 @@ func TestHandshakeRejectsInvalidInput(t *testing.T) {
 		}
 	}
 	for _, i := range []int{3, 4, 16, 47} {
-		b := bytes.Clone(a)
-		b[i] ^= 1
-		if _, err := unwrapServerKey(unhex(t, v.ClientKey), h, q, b); err == nil {
+		modifiedAck := bytes.Clone(keyAckRecord)
+		modifiedAck[i] ^= 1
+		if _, err := unwrapServerKey(unhex(t, v.ClientKey), serverHelloRecord, keyRequestRecord, modifiedAck); err == nil {
 			t.Fatal("changed ACK", i)
 		}
 	}
 	// KEY_ACK authenticates the handshake even with the same ClientKey.
-	modifiedReq := bytes.Clone(q)
+	modifiedReq := bytes.Clone(keyRequestRecord)
 	modifiedReq[headerSize] ^= 1
-	if _, err := unwrapServerKey(unhex(t, v.ClientKey), h, modifiedReq, a); !errors.Is(err, session.EncryptionMismatch) {
+	if _, err := unwrapServerKey(unhex(t, v.ClientKey), serverHelloRecord, modifiedReq, keyAckRecord); !errors.Is(err, session.EncryptionMismatch) {
 		t.Fatal("KEY_ACK accepted a different KEY_REQ", err)
 	}
 	// A genuine ACK from another transcript cannot complete a new request.
-	s := &script{reads: [][]byte{h, a}}
+	s := &script{reads: [][]byte{serverHelloRecord, keyAckRecord}}
 	if _, _, err := policy.Handshake(t.Context(), s); !errors.Is(err, session.EncryptionMismatch) || len(s.writes) != 1 {
 		t.Fatal("replayed KEY_ACK", err)
 	}
@@ -272,22 +281,22 @@ func TestRotationAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	offer := Hello{MaxPlain: 1, Compression: 0, Encrypted: true}
-	h, selected, err := encodeHello(offer, pool)
+	serverHelloRecord, selected, err := encodeHello(offer, pool)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, public, err := (&ClientPolicy{Pinned: pub}).acceptHello(h)
+	_, public, err := (&ClientPolicy{Pinned: pub}).acceptHello(serverHelloRecord)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wrap := func(n int) []byte {
-		wrapped, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, public, make([]byte, n), digest(h))
+		wrapped, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, public, make([]byte, n), digest(serverHelloRecord))
 		if err != nil {
 			t.Fatal(err)
 		}
 		return append(header(keyReq), wrapped...)
 	}
-	q := wrap(16)
+	keyRequestRecord := wrap(16)
 	if err := pool.Rotate(); err != nil {
 		t.Fatal(err)
 	}
@@ -295,18 +304,18 @@ func TestRotationAndReplay(t *testing.T) {
 	if err != nil || fresh.PublicKey.Equal(public) {
 		t.Fatal("pool did not rotate", err)
 	}
-	if _, err := unwrapClientKey(selected, h, q); err != nil {
+	if _, err := unwrapClientKey(selected, serverHelloRecord, keyRequestRecord); err != nil {
 		t.Fatal("lost in-flight exchange", err)
 	}
-	if _, err := unwrapClientKey(selected, next, q); !errors.Is(err, session.EncryptionMismatch) {
+	if _, err := unwrapClientKey(selected, next, keyRequestRecord); !errors.Is(err, session.EncryptionMismatch) {
 		t.Fatal("replayed KEY_REQ across hellos", err)
 	}
-	for _, bad := range [][]byte{wrap(15), wrap(17), q[1:], append(bytes.Clone(q), 0)} {
-		if _, err := unwrapClientKey(selected, h, bad); err == nil {
+	for _, bad := range [][]byte{wrap(15), wrap(17), keyRequestRecord[1:], append(bytes.Clone(keyRequestRecord), 0)} {
+		if _, err := unwrapClientKey(selected, serverHelloRecord, bad); err == nil {
 			t.Fatal("invalid KEY_REQ")
 		}
 	}
-	s := &script{reads: [][]byte{q}}
+	s := &script{reads: [][]byte{keyRequestRecord}}
 	if _, err := Server(t.Context(), s, pool, offer); !errors.Is(err, session.EncryptionMismatch) || len(s.writes) != 1 {
 		t.Fatal("unexpected response to rejected KEY_REQ", err)
 	}
@@ -350,19 +359,23 @@ func TestLostKeyAckDoesNotPermitPlaintextRetry(t *testing.T) {
 func TestRejectLegacyHandshakeRecords(t *testing.T) {
 	for _, file := range []string{"testdata/handshake-v5.json", "testdata/handshake-v6.json", "testdata/handshake-v7.json"} {
 		v := readVector(t, file)
-		h, q, a := unhex(t, v.Hello), unhex(t, v.Req), unhex(t, v.Ack)
+		serverHelloRecord := unhex(t, v.Hello)
+		keyRequestRecord := unhex(t, v.Req)
+		keyAckRecord := unhex(t, v.Ack)
 		priv, err := x509.ParsePKCS8PrivateKey(unhex(t, v.TestPrivateKey))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := unwrapClientKey(priv.(*rsa.PrivateKey), h, q); !errors.Is(err, session.ProtocolError) {
+		_, err = unwrapClientKey(priv.(*rsa.PrivateKey), serverHelloRecord, keyRequestRecord)
+		if !errors.Is(err, session.ProtocolError) {
 			t.Fatal(file, "KEY_REQ", err)
 		}
-		if _, err := unwrapServerKey(unhex(t, v.ClientKey), h, q, a); !errors.Is(err, session.ProtocolError) {
+		_, err = unwrapServerKey(unhex(t, v.ClientKey), serverHelloRecord, keyRequestRecord, keyAckRecord)
+		if !errors.Is(err, session.ProtocolError) {
 			t.Fatal(file, "KEY_ACK", err)
 		}
 		legacy := bytes.Clone(startRecord)
-		legacy[2] = h[2]
+		legacy[2] = serverHelloRecord[2]
 		if err := ReadStart(t.Context(), &script{reads: [][]byte{legacy}}); !errors.Is(err, session.ProtocolError) {
 			t.Fatal(file, "START", err)
 		}

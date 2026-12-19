@@ -98,6 +98,7 @@ func (e *Engine) prepare(b *activeBinding, job outbound) {
 		if err != nil {
 			e.terminate(session.ProtocolError)
 		} else {
+			// 更新内存统计
 			e.tx.bytes -= uint64(item.stored - body.StoredBytes())
 			item.body, item.stored, item.prepared = body, body.StoredBytes(), true
 			item.payload = nil

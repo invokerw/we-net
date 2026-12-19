@@ -131,7 +131,7 @@ func encodeHello(h Hello, pool *KeyPool) ([]byte, *rsa.PrivateKey, error) {
 	return append(b, sig...), key.private, nil
 }
 
-func (p *ClientPolicy) acceptHello(b []byte) (Hello, *rsa.PublicKey, error) {
+func (policy *ClientPolicy) acceptHello(b []byte) (Hello, *rsa.PublicKey, error) {
 	if len(b) < helloPrefix+4 || !bytes.HasPrefix(b, header(serverHello)) || b[4] > 1 {
 		return Hello{}, nil, session.ProtocolError
 	}
@@ -144,7 +144,7 @@ func (p *ClientPolicy) acceptHello(b []byte) (Hello, *rsa.PublicKey, error) {
 		if len(b) != helloPrefix+4 || binary.BigEndian.Uint32(b[helloPrefix:]) != 0 {
 			return Hello{}, nil, session.ProtocolError
 		}
-		if p.Pinned != nil {
+		if policy.Pinned != nil {
 			return Hello{}, nil, session.EncryptionMismatch
 		}
 		return h, nil, nil
@@ -155,7 +155,7 @@ func (p *ClientPolicy) acceptHello(b []byte) (Hello, *rsa.PublicKey, error) {
 		return Hello{}, nil, session.ProtocolError
 	}
 	signer := ed25519.PublicKey(b[derEnd:signedLen])
-	if p.Pinned != nil && !bytes.Equal(p.Pinned, signer) {
+	if policy.Pinned != nil && !bytes.Equal(policy.Pinned, signer) {
 		return Hello{}, nil, session.EncryptionMismatch
 	}
 	if !ed25519.Verify(signer, append([]byte(helloDomain), b[:signedLen]...), b[signedLen+2:]) {
@@ -173,8 +173,8 @@ func (p *ClientPolicy) acceptHello(b []byte) (Hello, *rsa.PublicKey, error) {
 	}
 	// The first offer in auto mode establishes continuity, not identity.
 	// Pin before KEY_REQ so a lost KEY_ACK cannot cause a plaintext retry.
-	if p.Pinned == nil {
-		p.Pinned = slices.Clone(signer)
+	if policy.Pinned == nil {
+		policy.Pinned = slices.Clone(signer)
 	}
 	return h, key, nil
 }
