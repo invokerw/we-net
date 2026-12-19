@@ -3,8 +3,6 @@ package secure
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
@@ -30,14 +28,6 @@ func digest(records ...[]byte) []byte {
 	return hasher.Sum(nil)
 }
 
-func newGCM(key []byte) (cipher.AEAD, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCM(block)
-}
-
 func (policy *ClientPolicy) Handshake(ctx context.Context, link RecordLink) (RecordLink, Hello, error) {
 	serverHelloRecord, err := link.ReadRecord(ctx)
 	if err != nil {
@@ -53,7 +43,8 @@ func (policy *ClientPolicy) Handshake(ctx context.Context, link RecordLink) (Rec
 	var clientKey [keySize]byte
 	rand.Read(clientKey[:])
 	defer clear(clientKey[:])
-	wrapped, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, clientKey[:], digest(serverHelloRecord))
+	rsaCipher := NewRSAEncryptor(pub)
+	wrapped, err := rsaCipher.Encrypt(clientKey[:], digest(serverHelloRecord))
 	if err != nil {
 		return nil, Hello{}, session.EncryptionMismatch
 	}
@@ -81,14 +72,14 @@ func unwrapServerKey(clientKey, serverHelloRecord, keyRequestRecord, keyAckRecor
 	if len(keyAckRecord) != headerSize+nonceSize+keySize+tagSize || !bytes.HasPrefix(keyAckRecord, header(keyAck)) {
 		return nil, session.ProtocolError
 	}
-	gcm, err := newGCM(clientKey)
+	aesCipher, err := NewAESCipher(clientKey)
 	if err != nil {
 		return nil, err
 	}
 	nonce := keyAckRecord[headerSize : headerSize+nonceSize]
 	ciphertext := keyAckRecord[headerSize+nonceSize:]
 	additionalData := append(digest(serverHelloRecord, keyRequestRecord), keyAckRecord[:headerSize]...)
-	key, err := gcm.Open(nil, nonce, ciphertext, additionalData)
+	key, err := aesCipher.Decrypt(nil, nonce, ciphertext, additionalData)
 	if err != nil {
 		return nil, session.EncryptionMismatch
 	}
@@ -115,7 +106,7 @@ func Server(ctx context.Context, link RecordLink, pool *KeyPool, offer Hello) (R
 		return nil, err
 	}
 	defer clear(clientKey)
-	gcm, err := newGCM(clientKey)
+	aesCipher, err := NewAESCipher(clientKey)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +118,7 @@ func Server(ctx context.Context, link RecordLink, pool *KeyPool, offer Hello) (R
 	nonce := keyAckRecord[headerSize:]
 	rand.Read(nonce)
 	additionalData := append(digest(serverHelloRecord, keyRequestRecord), keyAckRecord[:headerSize]...)
-	keyAckRecord = gcm.Seal(keyAckRecord, nonce, serverKey[:], additionalData)
+	keyAckRecord = aesCipher.Encrypt(keyAckRecord, nonce, serverKey[:], additionalData)
 	conn, err := newConn(link, serverKey[:], false)
 	if err != nil {
 		return nil, err
@@ -143,7 +134,8 @@ func unwrapClientKey(private *rsa.PrivateKey, serverHelloRecord, keyRequestRecor
 		return nil, session.ProtocolError
 	}
 	wrapped := keyRequestRecord[headerSize:]
-	key, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, private, wrapped, digest(serverHelloRecord))
+	rsaCipher := NewRSADecryptor(private)
+	key, err := rsaCipher.Decrypt(wrapped, digest(serverHelloRecord))
 	if err != nil || len(key) != keySize {
 		return nil, session.EncryptionMismatch
 	}

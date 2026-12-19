@@ -3,7 +3,6 @@ package secure
 
 import (
 	"context"
-	"crypto/cipher"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -35,7 +34,7 @@ var (
 // but use disjoint nonce prefixes and independent counters for all records.
 type Conn struct {
 	link   RecordLink
-	aead   cipher.AEAD
+	aes    *AESCipher
 	tx, rx direction
 	closed atomic.Bool
 }
@@ -46,11 +45,11 @@ type direction struct {
 }
 
 func newConn(link RecordLink, serverKey []byte, client bool) (*Conn, error) {
-	aead, err := newGCM(serverKey)
+	aesCipher, err := NewAESCipher(serverKey)
 	if err != nil {
 		return nil, err
 	}
-	c := &Conn{link: link, aead: aead}
+	c := &Conn{link: link, aes: aesCipher}
 	up, down := &c.tx, &c.rx
 	if !client {
 		up, down = down, up
@@ -91,7 +90,7 @@ func (c *Conn) WriteRecord(ctx context.Context, frame []byte) (err error) {
 	if err != nil {
 		return err
 	}
-	record := c.aead.Seal(nil, nonce, frame, nil)
+	record := c.aes.Encrypt(nil, nonce, frame, nil)
 	return c.link.WriteRecord(ctx, record)
 }
 
@@ -118,7 +117,7 @@ func (c *Conn) ReadRecord(ctx context.Context) (_ []byte, err error) {
 	if len(record) < tagSize || len(record) > maxRecordSize {
 		return nil, ErrAuthentication
 	}
-	frame, err := c.aead.Open(record[:0], nonce, record, nil)
+	frame, err := c.aes.Decrypt(record[:0], nonce, record, nil)
 	if err != nil {
 		return nil, ErrAuthentication
 	}
