@@ -8,8 +8,7 @@ import (
 	"time"
 )
 
-// Control and measurement records are application messages, carried by the
-// same logical session as the traffic under test.
+// 压测控制消息和测量消息都属于应用层消息，与被测流量共用同一个逻辑会话。
 const (
 	startMsg byte = iota + 1
 	readyMsg
@@ -26,8 +25,8 @@ const benchVersion = 4
 const headerBytes = 21
 const maxPayload = 60 * 1024
 
-// The first application record identifies the run and role. Player zero is
-// the monitor. This consistency check assumes a trusted benchmark network.
+// 首条应用消息标明测试轮次和角色，玩家编号 0 代表监控端。
+// 此处的一致性检查假定压测网络可信。
 type benchLogin struct {
 	run    uint64
 	player uint32
@@ -85,7 +84,7 @@ func (w workload) validate() error {
 func (w workload) hasPush() bool   { return w.Scenario == "push" || w.Scenario == "mixed" }
 func (w workload) hasUpload() bool { return w.Scenario != "push" }
 func (w workload) count() uint64 {
-	// The first message is due at zero. Multiply seconds and remainder separately.
+	// 首条消息在起始时刻发送。整秒和不足一秒的部分分别乘以发送速率。
 	seconds, rest := w.Duration/time.Second, w.Duration%time.Second
 	return uint64(seconds)*uint64(w.Rate) + (uint64(rest)*uint64(w.Rate)+999999999)/1000000000
 }
@@ -105,7 +104,7 @@ func (w workload) fill(dst []byte, seq uint64, kind byte) {
 	binary.BigEndian.PutUint32(dst[9:], w.Player)
 	binary.BigEndian.PutUint64(dst[13:], seq)
 	if kind == echoMsg {
-		kind = uploadMsg // Echo retains the upload payload and changes only its type.
+		kind = uploadMsg // 回显保留原始上行载荷，只修改消息类型。
 	}
 	body := dst[headerBytes:]
 	state := mix(w.Seed ^ uint64(w.Player)<<32 ^ seq ^ uint64(kind)<<56)
@@ -132,8 +131,8 @@ func (w workload) message(seq uint64, kind byte) []byte {
 	return b
 }
 
-// Normal streams retain just a contiguous prefix. Only misordered sequences
-// need extra bookkeeping, bounded by the sender's advertised workload.
+// 消息按序到达时，只需记录已连续收到的最大序号。
+// 只有乱序时才需额外记录序号，记录数量不超过发送方声明的消息总数。
 type audit struct {
 	Received     uint64 `json:"received"`
 	Gaps         uint64 `json:"gaps"`

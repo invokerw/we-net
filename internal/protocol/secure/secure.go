@@ -1,4 +1,4 @@
-// Package secure implements the we-net/8 handshake and record protection.
+// Package secure 实现 we-net/8 握手、记录加密和认证。
 package secure
 
 import (
@@ -18,7 +18,7 @@ const (
 	maxRecordSize = 1<<16 - 1
 )
 
-// RecordLink transfers ownership of each received record to the reader.
+// RecordLink 将每条接收记录的所有权交给读取方。
 type RecordLink interface {
 	ReadRecord(context.Context) ([]byte, error)
 	WriteRecord(context.Context, []byte) error
@@ -30,8 +30,8 @@ var (
 	ErrRekey          = errors.New("secure: fresh handshake required")
 )
 
-// Conn has one reader and one writer. They share the link's AES-GCM context
-// but use disjoint nonce prefixes and independent counters for all records.
+// Conn 支持一个读协程和一个写协程。两者共用链路的 AES-GCM 上下文，
+// 收发两个方向使用不同的 nonce 前缀，并分别对记录计数。
 type Conn struct {
 	link   RecordLink
 	aes    *AESCipher
@@ -41,7 +41,7 @@ type Conn struct {
 
 type direction struct {
 	counter uint64
-	nonce   [nonceSize]byte // direction || counter
+	nonce   [nonceSize]byte // 按顺序拼接方向标识和计数器
 }
 
 func newConn(link RecordLink, serverKey []byte, client bool) (*Conn, error) {
@@ -59,7 +59,7 @@ func newConn(link RecordLink, serverKey []byte, client bool) (*Conn, error) {
 	return c, nil
 }
 
-// nextNonce consumes a nonce. Any subsequent failure retires the entire link.
+// nextNonce 消耗一个 nonce。此后若操作失败，必须废弃整条链路。
 func (d *direction) nextNonce() ([]byte, error) {
 	if d.counter == math.MaxUint64 {
 		return nil, ErrRekey
@@ -124,7 +124,7 @@ func (c *Conn) ReadRecord(ctx context.Context) (_ []byte, err error) {
 	return frame, nil
 }
 
-// RejectRecord gives queued transports a chance to deliver a terminal record.
+// RejectRecord 在写入拒绝记录后短暂等待，让使用发送队列的传输驱动有机会送达该记录。
 func RejectRecord(ctx context.Context, link RecordLink, record []byte) {
 	if err := link.WriteRecord(ctx, record); err != nil {
 		return

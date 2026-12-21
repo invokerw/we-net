@@ -1,4 +1,4 @@
-// Package protocol exchanges we-net frames on ordered physical links.
+// Package protocol 在有序的物理链路上收发 we-net 协议帧。
 package protocol
 
 import (
@@ -11,20 +11,20 @@ import (
 	"github.com/invokerw/we-net/transport"
 )
 
-// Binding owns a physical link and allows one reader and one writer.
+// Binding 持有一条物理链路，允许一个读协程和一个写协程并发工作。
 type Binding struct {
 	channel secure.RecordLink
 	Offer
 }
 
-// Offer is authenticated on encrypted links. The version is fixed by the
-// handshake header. WSS also binds the session to an outer TLS transport.
+// Offer 保存握手参数，在加密链路上需通过认证。协议版本由握手头固定。
+// 使用 WSS 时，会话还与外层 TLS 传输绑定。
 type Offer struct {
 	secure.Hello
 	WSS bool
 }
 
-// DataCodec uses the server's HELLO settings for both directions.
+// DataCodec 根据服务端 HELLO 中的配置创建双向共用的数据编解码器。
 func (o Offer) DataCodec() (*wire.DataCodec, error) {
 	codec, err := wire.NewDataCodec(int(o.MaxPlain), wire.Compression(o.Compression))
 	if err != nil {
@@ -33,7 +33,7 @@ func (o Offer) DataCodec() (*wire.DataCodec, error) {
 	return codec, nil
 }
 
-// CheckResume runs before the client presents its token and before the server reserves a link.
+// CheckResume 在客户端提交令牌前、服务端预留链路前检查恢复参数。
 func (o Offer) CheckResume(next Offer) error {
 	if o.Encrypted != next.Encrypted || o.WSS != next.WSS {
 		return session.EncryptionMismatch
@@ -44,6 +44,8 @@ func (o Offer) CheckResume(next Offer) error {
 	return nil
 }
 
+// ClientBinding 按当前会话的安全策略完成链路握手，失败时关闭链路。
+// 返回的候选链路还需通过 OPEN 或 RESUME 绑定到逻辑会话。
 func ClientBinding(ctx context.Context, link transport.Link, scheme string, policy *secure.ClientPolicy) (*Binding, error) {
 	if scheme == transport.SchemeKCP {
 		if err := secure.WriteStart(ctx, link); err != nil {
@@ -59,6 +61,7 @@ func ClientBinding(ctx context.Context, link transport.Link, scheme string, poli
 	return &Binding{channel: channel, Hello: h, WSS: scheme == transport.SchemeWSS}, nil
 }
 
+// ServerBinding 发送服务端握手参数。配置了密钥池时先完成换钥，再接收会话请求。
 func ServerBinding(ctx context.Context, link transport.Link, scheme string, pool *secure.KeyPool, h secure.Hello) (*Binding, error) {
 	if scheme == transport.SchemeKCP {
 		if err := secure.ReadStart(ctx, link); err != nil {
@@ -84,7 +87,7 @@ func (b *Binding) WriteControl(ctx context.Context, f wire.Control) error {
 	return b.channel.WriteRecord(ctx, p)
 }
 
-// Reject finishes the candidate exchange.
+// Reject 发送拒绝帧，结束候选链路的握手。
 func (b *Binding) Reject(ctx context.Context, reason session.Reason) {
 	record, err := (wire.Control{Kind: wire.Reject, Reason: reason}).AppendFrame(nil)
 	if err == nil {
@@ -92,6 +95,7 @@ func (b *Binding) Reject(ctx context.Context, reason session.Reason) {
 	}
 }
 
+// WriteData 复用已编码的帧体，按本次写入的序号和确认进度组帧，再交给当前链路。
 func (b *Binding) WriteData(ctx context.Context, body wire.DataBody, seq, ack uint64) error {
 	p, err := body.AppendFrame(nil, seq, ack)
 	if err != nil {
@@ -100,8 +104,8 @@ func (b *Binding) WriteData(ctx context.Context, body wire.DataBody, seq, ack ui
 	return b.channel.WriteRecord(ctx, p)
 }
 
-// ReadCandidate accepts only the listed handshake kinds. The client can include REJECT.
-// The first server read can allow both OPEN and RESUME. No watermarks are published on error.
+// ReadCandidate 只接受指定类型的握手帧。客户端可以接受 REJECT，
+// 服务端首次读取时可同时接受 OPEN 和 RESUME。出错时不返回任何序号水位。
 func (b *Binding) ReadCandidate(ctx context.Context, expected ...wire.Kind) (wire.Control, error) {
 	p, err := b.channel.ReadRecord(ctx)
 	if err != nil {
@@ -119,12 +123,13 @@ func (b *Binding) ReadCandidate(ctx context.Context, expected ...wire.Kind) (wir
 	return wire.Control{}, wire.ErrInvalidFrame
 }
 
-// ActiveFrame uses Control.Kind and Control.Ack for all kinds. DATA also owns Message.
+// ActiveFrame 的所有帧都使用 Control.Kind 和 Control.Ack，DATA 帧还包含 Message。
 type ActiveFrame struct {
 	Control wire.Control
 	Message wire.Received
 }
 
+// ReadActive 只接受绑定生效后的 DATA 和控制帧。整帧解码通过后才向引擎返回 ACK。
 func (b *Binding) ReadActive(ctx context.Context, c *wire.DataCodec) (ActiveFrame, error) {
 	p, err := b.channel.ReadRecord(ctx)
 	if err != nil {

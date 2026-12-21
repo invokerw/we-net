@@ -36,8 +36,8 @@ func (l recordingLink) WriteRecord(ctx context.Context, p []byte) error {
 	}
 }
 
-// Use the real adapter and AES-GCM records. Tests can inject faults only after
-// ReadActive has authenticated and decoded a complete frame.
+// 使用真实的传输适配器和 AES-GCM 加密记录。
+// 只有在 ReadActive 完成整帧认证和解码后，测试才能注入故障。
 func tcpBindings(t testing.TB, ctx context.Context, key ed25519.PrivateKey, capture chan<- []byte) (*Binding, *Binding) {
 	t.Helper()
 	pool, err := secure.NewKeyPool(key, 1)
@@ -219,7 +219,7 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 		if err := e.Activate(local, 0); err != nil {
 			t.Fatal(err)
 		}
-		<-capture // KEY_REQ
+		<-capture // 跳过握手时的 KEY_REQ
 		f, err := peer.ReadActive(ctx, e.codec)
 		if err != nil || f.Message.Seq != 1 || !bytes.Equal(payload, f.Message.Payload) {
 			t.Fatal(round, f.Control, err)
@@ -238,8 +238,8 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
-		// Observe a subsequent control write before retiring the binding. The
-		// record may reach the peer before the DATA writer publishes its stats.
+		// 对端可能在 DATA 写协程更新统计之前就收到记录。
+		// 等观察到后续控制帧写出后，再解除绑定。
 		if err := peer.WriteControl(ctx, wire.Control{Kind: wire.Ping, PingID: 7}); err != nil {
 			t.Fatal(err)
 		}

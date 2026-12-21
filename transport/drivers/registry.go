@@ -1,4 +1,4 @@
-// Package drivers assembles the built-in transports without import-time registration.
+// Package drivers 统一管理内置传输驱动，导入包时不会自动注册。
 package drivers
 
 import (
@@ -8,7 +8,7 @@ import (
 	"github.com/invokerw/we-net/transport/ws"
 )
 
-// NewRegistry installs tcp, ws, wss and kcp. Explicit drivers override built-ins by scheme.
+// NewRegistry 注册 tcp、ws、wss 和 kcp 驱动。显式传入的驱动会覆盖同名协议的内置驱动。
 func NewRegistry(overrides ...transport.Driver) (*transport.Registry, error) {
 	r := new(transport.Registry)
 	custom := make(map[string]bool)

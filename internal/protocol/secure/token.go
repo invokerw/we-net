@@ -8,7 +8,7 @@ import (
 
 type TokenDigest [sha256.Size]byte
 
-// NewToken returns the client secret and the digest kept by the server.
+// NewToken 返回交给客户端的恢复令牌和服务端保存的令牌摘要。
 func NewToken() ([32]byte, TokenDigest) {
 	var token [32]byte
 	rand.Read(token[:])

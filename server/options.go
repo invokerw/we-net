@@ -14,6 +14,7 @@ import (
 	"github.com/invokerw/we-net/transport"
 )
 
+// Limits 配置单个会话的消息和恢复限制，以及所有监听端点共享的连接和握手限制。
 type Limits struct {
 	session.Limits // 每个会话独立生效的收发和重放限制
 
@@ -26,6 +27,7 @@ type Limits struct {
 	HandshakeTimeout time.Duration // 新建或恢复会话时单次握手的超时时间
 }
 
+// DefaultLimits 返回完整的默认配置，调用方可按需修改后传给 WithLimits。
 func DefaultLimits() Limits {
 	return Limits{
 		Limits:           session.DefaultLimits(),
@@ -39,7 +41,7 @@ func DefaultLimits() Limits {
 }
 
 type encryptionConfig struct {
-	enabled  *bool // nil lets WithServerKey enable encryption on its own
+	enabled  *bool // 为 nil 时，单独设置 WithServerKey 即可启用加密
 	signer   ed25519.PrivateKey
 	poolSize int
 }
@@ -65,9 +67,9 @@ func (c encryptionConfig) newKeyPool() (*secure.KeyPool, error) {
 	return secure.NewKeyPool(c.signer, max(1, c.poolSize))
 }
 
-// WithEncryption enables or disables RSA key exchange and AES-GCM records.
-// When enabled, New generates one in-memory Ed25519 identity per Server unless
-// WithServerKey supplies it. Encryption is off by default.
+// WithEncryption 控制是否启用 RSA 换钥和 AES-GCM 记录加密，默认关闭。
+// 启用后，若未通过 WithServerKey 指定身份，New 会为每个 Server
+// 生成一对仅存于内存的 Ed25519 身份密钥。
 func WithEncryption(enabled bool) Option {
 	return func(s *Server) error {
 		s.encryption.enabled = &enabled
@@ -75,8 +77,8 @@ func WithEncryption(enabled bool) Option {
 	}
 }
 
-// WithServerKey enables encryption and fixes the Ed25519 identity used to sign
-// every handshake, including recovery. It conflicts with WithEncryption(false).
+// WithServerKey 启用加密，并指定每次握手签名使用的 Ed25519 身份密钥，
+// 断线恢复时也使用该密钥。此选项与 WithEncryption(false) 冲突。
 func WithServerKey(key ed25519.PrivateKey) Option {
 	return func(s *Server) error {
 		if len(key) != ed25519.PrivateKeySize {
@@ -87,8 +89,8 @@ func WithServerKey(key ed25519.PrivateKey) Option {
 	}
 }
 
-// WithRSAKeyPoolSize sets how many in-memory RSA-3072 exchange keys to
-// generate before serving. The default is one. Requires encryption.
+// WithRSAKeyPoolSize 设置服务启动前在内存中生成的 RSA-3072 密钥对数量。
+// 这些密钥用于握手换钥，默认生成一对。使用此选项需要开启加密。
 func WithRSAKeyPoolSize(n int) Option {
 	return func(s *Server) error {
 		if n < 1 {
@@ -99,11 +101,12 @@ func WithRSAKeyPoolSize(n int) Option {
 	}
 }
 
+// WithDriver 注册有序传输驱动，覆盖同一协议的内置驱动。
 func WithDriver(d transport.Driver) Option {
 	return func(s *Server) error { s.overrides = append(s.overrides, d); return nil }
 }
 
-// WithCompression enables LZ4 for both directions. The default is false.
+// WithCompression 控制是否启用双向 LZ4 压缩，默认关闭。
 func WithCompression(enabled bool) Option {
 	return func(s *Server) error {
 		s.compression = enabled
@@ -111,6 +114,7 @@ func WithCompression(enabled bool) Option {
 	}
 }
 
+// Validate 检查队列容量、协议字段的取值范围和连接准入参数。
 func (l Limits) Validate() error {
 	if err := l.Limits.Validate(); err != nil {
 		return err
@@ -127,18 +131,20 @@ func (l Limits) Validate() error {
 	return nil
 }
 
+// WithLimits 校验并替换整套限制。恢复宽限期向上取整到毫秒。
 func WithLimits(l Limits) Option {
 	return func(s *Server) error {
 		if err := l.Validate(); err != nil {
 			return err
 		}
 		s.limits = l
-		// The local deadline and HELLO share the same whole milliseconds.
+		// 本地截止时间和 HELLO 中的宽限期使用相同的整数毫秒值。
 		s.limits.GracePeriod = ((l.GracePeriod + time.Millisecond - 1) / time.Millisecond) * time.Millisecond
 		return nil
 	}
 }
 
+// WithLogger 设置服务端及其会话引擎共用的日志记录器，默认使用 slog.Default()。
 func WithLogger(l *slog.Logger) Option {
 	return func(s *Server) error {
 		if l == nil {

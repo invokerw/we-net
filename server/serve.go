@@ -8,7 +8,7 @@ import (
 	"github.com/invokerw/we-net/transport"
 )
 
-// Serve binds all configured listeners and runs until shutdown or cancellation.
+// Serve 监听所有配置的地址，持续运行直到服务关闭或 ctx 被取消。
 func (s *Server) Serve(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -68,8 +68,8 @@ func (s *Server) Serve(ctx context.Context) error {
 			}
 		}
 	}
-	// Cancel Accept first. A KCP listener owns the UDP socket of its accepted
-	// sessions, which must stay writable until their final ACK/CLOSE exchange.
+	// 先取消 Accept。KCP 监听器与已接入的会话共用 UDP 套接字，
+	// 在这些会话完成最后的 ACK 和 CLOSE 交换之前，套接字必须保持可写。
 	for _, ln := range earlyClose {
 		ln.Close()
 	}
@@ -95,6 +95,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	return serveErr
 }
 
+// accept 在接入链路后先申请连接和握手名额，通过后再启动有超时限制的握手协程。
 func (s *Server) accept(ln transport.Listener, scheme string) error {
 	for {
 		link, err := ln.Accept(s.acceptCtx)
@@ -111,6 +112,7 @@ func (s *Server) accept(ln transport.Listener, scheme string) error {
 	}
 }
 
+// beginShutdown 只由首次停服请求设置排空期限。先冻结发送队列，再取消接入和握手。
 func (s *Server) beginShutdown(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -133,7 +135,8 @@ func (s *Server) finishSessions() {
 	s.sessions.drain(ctx)
 }
 
-// Shutdown freezes outgoing queues and drains active bindings until ctx ends.
+// Shutdown 停止接入并冻结发送队列，等待服务清理完毕或 ctx 结束。
+// 首次停服请求的上下文控制排空期限。后续调用各自等待，不改变已有期限。
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.beginShutdown(ctx)
 	select {

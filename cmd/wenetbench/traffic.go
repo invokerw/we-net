@@ -89,8 +89,8 @@ func (f *sender) send(ctx context.Context, msgs [][]byte) error {
 }
 func (f *sender) finish() { f.join.Do(func() { close(f.jobs); <-f.done }) }
 
-// Pacing uses absolute planned times. A stalled sender can catch up within the
-// generation interval. The report retains every scheduled message in Planned.
+// 按计划的绝对时间发送消息，发送方从阻塞中恢复后可在流量生成期内赶上进度。
+// 报告中的 Planned 统计所有计划发送的消息。
 func generate(ctx context.Context, w workload, s *sender, start time.Time, kind byte, onSend func(uint64)) error {
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()

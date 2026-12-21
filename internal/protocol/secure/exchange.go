@@ -14,10 +14,10 @@ import (
 const keySize = 16
 const nonceSize = 12
 
-// ClientPolicy belongs to one logical session. The zero value follows the
-// server's offer. A configured or learned pin always requires encryption.
+// ClientPolicy 保存单个逻辑会话的安全策略，零值表示跟随服务端配置。
+// 一旦通过配置或首次握手固定了服务端公钥，后续连接就必须加密。
 type ClientPolicy struct {
-	Pinned ed25519.PublicKey
+	Pinned ed25519.PublicKey // 预先指定或首次加密握手时记住的服务端签名公钥
 }
 
 func digest(records ...[]byte) []byte {
@@ -28,6 +28,8 @@ func digest(records ...[]byte) []byte {
 	return hasher.Sum(nil)
 }
 
+// Handshake 读取并校验 SERVER_HELLO。明文模式直接复用原链路，
+// 加密模式下完成 KEY_REQ 和 KEY_ACK 交换后返回本次链路的加密通道。
 func (policy *ClientPolicy) Handshake(ctx context.Context, link RecordLink) (RecordLink, Hello, error) {
 	serverHelloRecord, err := link.ReadRecord(ctx)
 	if err != nil {
@@ -86,6 +88,8 @@ func unwrapServerKey(clientKey, serverHelloRecord, keyRequestRecord, keyAckRecor
 	return key, nil
 }
 
+// Server 先发送本端握手参数。启用加密时为每条链路生成独立的 ServerKey，
+// 写出 KEY_ACK 后再将加密通道交给会话握手流程。
 func Server(ctx context.Context, link RecordLink, pool *KeyPool, offer Hello) (RecordLink, error) {
 	serverHelloRecord, private, err := encodeHello(offer, pool)
 	if err != nil {

@@ -1,6 +1,6 @@
-// Package kcp carries length-prefixed records over kcp-go's reliable UDP stream.
-// The first write creates the remote session. KCP has no peer FIN. The session
-// protocol signals normal shutdown with CLOSE and detects silent peers by timeout.
+// Package kcp 通过 kcp-go 提供的可靠 UDP 字节流传输带长度前缀的记录。
+// 首次写入时在对端创建会话。KCP 没有 FIN，双方通过会话协议的 CLOSE 通知正常关闭，
+// 通过超时检测对端是否失去响应。
 package kcp
 
 import (
@@ -16,15 +16,22 @@ import (
 	"github.com/invokerw/we-net/transport/internal/stream"
 )
 
+// Driver 保存 KCP 拨号和监听共用的参数。使用 New 获取默认窗口和 MTU。
 type Driver struct{ data, parity, sendWindow, receiveWindow, mtu int }
 type Option func(*Driver)
 
+// WithFEC 设置每组数据分片和校验分片数。两者同时为 0 时关闭前向纠错。
 func WithFEC(data, parity int) Option { return func(d *Driver) { d.data, d.parity = data, parity } }
+
+// WithWindow 设置 KCP 发送和接收窗口的大小，单位为报文段。
 func WithWindow(send, receive int) Option {
 	return func(d *Driver) { d.sendWindow, d.receiveWindow = send, receive }
 }
 
+// WithMTU 设置 KCP 的最大传输单元，单位为字节。
 func WithMTU(mtu int) Option { return func(d *Driver) { d.mtu = mtu } }
+
+// New 默认关闭前向纠错，收发窗口均为 128，MTU 为 1400 字节。
 func New(opts ...Option) *Driver {
 	d := &Driver{sendWindow: 128, receiveWindow: 128, mtu: 1400}
 	for _, opt := range opts {
@@ -62,7 +69,7 @@ func (d *Driver) link(conn net.Conn) (transport.Link, error) {
 	return stream.NewLink(s, d.Scheme()), nil
 }
 
-// connectedPacket adapts KCP's WriteTo to a UDP socket already connected by DialContext.
+// connectedPacket 将 KCP 的 WriteTo 调用适配到已由 DialContext 建连的 UDP 套接字。
 type connectedPacket struct{ *net.UDPConn }
 
 func (c connectedPacket) WriteTo(b []byte, _ net.Addr) (int, error) { return c.Write(b) }

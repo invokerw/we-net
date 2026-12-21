@@ -15,11 +15,10 @@ import (
 	"github.com/invokerw/we-net/transport/tcp"
 )
 
-// The test owns the test signing key. This TCP relay changes only frames
-// selected by the scenario, and records no resume tokens.
+// 测试使用自己的签名密钥。TCP 中继只修改测试场景选定的帧，不记录恢复令牌。
 type traceFrame struct {
 	link     int
-	up       bool // client to server
+	up       bool // 从客户端发往服务端
 	kind     wire.Kind
 	flags    byte
 	seq, ack uint64
@@ -30,7 +29,7 @@ type frameRelay struct {
 	mu       sync.Mutex
 	frames   []traceFrame
 	cuts     map[int]context.CancelFunc
-	// Return false to drop a record. Tests may also gate or edit that record.
+	// 返回 false 表示丢弃该记录。测试也可以暂缓转发或修改记录。
 	filter func(context.Context, traceFrame, []byte) bool
 }
 

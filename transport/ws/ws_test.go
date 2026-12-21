@@ -165,7 +165,7 @@ func TestDialCancellationDuringUpgrade(t *testing.T) {
 
 func TestClientRejectsUnofferedExtension(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Model a server that advertises compression to a client that offered none.
+		// 模拟客户端未请求压缩扩展，服务端却在响应中声明启用压缩的情形。
 		r.Header.Set("Sec-WebSocket-Extensions", "permessage-deflate")
 		upgrader := websocket.Upgrader{EnableCompression: true}
 		if c, err := upgrader.Upgrade(w, r, nil); err == nil {

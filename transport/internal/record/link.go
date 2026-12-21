@@ -1,4 +1,4 @@
-// Package record supplies error, ownership and lifecycle handling shared by transports.
+// Package record 为各传输驱动统一处理错误、记录所有权和链路生命周期。
 package record
 
 import (
@@ -28,7 +28,7 @@ type link struct {
 	out    counters
 }
 
-// New takes ownership of conn and enforces the common record contract.
+// New 接管 conn，并确保读写操作遵循统一的记录传输约定。
 func New(conn Conn, scheme string) transport.Link {
 	l := &link{conn: conn, scheme: scheme}
 	l.close = sync.OnceValue(func() error {
@@ -97,7 +97,7 @@ func (l *link) WriteRecord(ctx context.Context, record []byte) error {
 	return nil
 }
 
-// Each direction has a single I/O goroutine and any number of Stats readers.
+// 收发两个方向各有一个 I/O 协程，读取 Stats 的协程数量不限。
 type counters struct {
 	records atomic.Uint64
 	bytes   atomic.Uint64

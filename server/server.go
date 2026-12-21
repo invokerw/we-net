@@ -1,4 +1,4 @@
-// Package server accepts game sessions across transport endpoints.
+// Package server 在多个传输端点接入游戏会话。
 package server
 
 import (
@@ -15,14 +15,16 @@ import (
 	"github.com/invokerw/we-net/transport/drivers"
 )
 
-// EventHandler handles server lifecycle events and is shared by all sessions.
+// EventHandler 处理服务端生命周期事件，所有会话共用同一个处理器。
 type EventHandler interface {
 	session.EventHandler
+	// OnBoot 在所有监听器绑定成功后、开始接收连接前调用一次。
 	OnBoot(*Server)
+	// OnShutdown 在已启动的服务完成链路清理和所有会话回调后调用一次。
 	OnShutdown(*Server)
 }
 
-// BuiltinHandler can be embedded to implement only the events of interest.
+// BuiltinHandler 可嵌入业务类型，这样只需实现关心的事件处理方法。
 type BuiltinHandler struct{ session.BuiltinHandler }
 
 func (BuiltinHandler) OnBoot(*Server)     {}
@@ -34,26 +36,27 @@ type serverConfig struct {
 	overrides   []transport.Driver
 	handler     EventHandler
 
-	encryption encryptionConfig // used only during New
+	encryption encryptionConfig // 仅在 New 中使用
 	limits     Limits
 	logger     *slog.Logger
 }
 
+// Server 在多个监听端点之间共享会话注册表、连接名额和握手密钥。
 type Server struct {
 	serverConfig
 
 	// 运行时资源
-	drivers *transport.Registry
-	keys    *secure.KeyPool
+	drivers *transport.Registry // 按端点协议选择监听驱动
+	keys    *secure.KeyPool     // 所有端点共用，未启用协议加密时为 nil
 
 	// 生命周期管理
-	mu                sync.Mutex // service startup and shutdown
-	serving, stopping bool
-	acceptCtx         context.Context
-	stopAccept        context.CancelFunc
-	drainCtx          context.Context // 控制停服时已有会话的消息排空过程
-	done              chan struct{}
-	workers           sync.WaitGroup
+	mu                sync.Mutex         // 保护服务的启动和关闭过程
+	serving, stopping bool               // Serve 是否仍在运行、是否已开始停服
+	acceptCtx         context.Context    // 控制连接接入、候选握手和离线会话回收
+	stopAccept        context.CancelFunc // 停止接入，已绑定的链路仍可排空消息
+	drainCtx          context.Context    // 控制停服时已有会话的消息排空过程
+	done              chan struct{}      // 停服清理结束时关闭，唤醒所有 Shutdown 调用方
+	workers           sync.WaitGroup     // 等待接入、握手和过期回收协程退出
 
 	// 连接准入管理
 	admission admission
@@ -61,10 +64,11 @@ type Server struct {
 	sessions sessionRegistry
 }
 
+// Option 在 New 创建服务端时应用，所有监听端点共享配置。
 type Option func(*Server) error
 
-// New creates a server with one handler for all listen endpoints and sessions.
-// Application login runs after the handshake. Compression and encryption are off by default.
+// New 创建服务端，所有监听端点和会话共用同一个事件处理器。
+// 应用登录在握手完成后进行。压缩和加密默认关闭。
 func New(listen []string, handler EventHandler, opts ...Option) (*Server, error) {
 	if len(listen) == 0 {
 		return nil, errors.New("server: at least one listen endpoint required")
@@ -97,7 +101,7 @@ func New(listen []string, handler EventHandler, opts ...Option) (*Server, error)
 		}
 	}
 	s.keys, err = s.encryption.newKeyPool()
-	s.encryption = encryptionConfig{} // the pool owns its copy of the signing key
+	s.encryption = encryptionConfig{} // 密钥池已持有签名密钥的副本
 	if err != nil {
 		return nil, err
 	}
@@ -110,8 +114,8 @@ func New(listen []string, handler EventHandler, opts ...Option) (*Server, error)
 	return s, nil
 }
 
-// RotateRSAKeys generates a new exchange pool for subsequent handshakes.
-// In-flight handshakes and active sessions keep their selected keys.
+// RotateRSAKeys 为后续握手生成新的 RSA 密钥池。
+// 正在进行的握手和活动会话继续使用各自已选定的密钥。
 func (s *Server) RotateRSAKeys() error {
 	if s.keys == nil {
 		return errors.New("server: encryption disabled")

@@ -54,7 +54,7 @@ type truncateConn struct {
 }
 
 func (c *truncateConn) Write(p []byte) (int, error) {
-	const record = 18 + 16 + 73 // DATA header, AES-GCM tag, test payload
+	const record = 18 + 16 + 73 // DATA 帧头、AES-GCM 认证标签和测试载荷
 	if len(p) == record+2 && int(binary.BigEndian.Uint16(p)) == record {
 		n, err := c.Conn.Write(p[:len(p)/2])
 		c.written <- n

@@ -10,10 +10,10 @@ import (
 	"github.com/invokerw/we-net/transport"
 )
 
-// Count completed native records in either direction, including handshakes.
+// 统计两个方向上已完成收发的传输层记录，包括握手记录。
 type meter struct {
 	in, out, bytesIn, bytesOut atomic.Uint64
-	endpoints                  []string // listeners bind in order, before OnBoot publishes them
+	endpoints                  []string // 各监听器依次绑定，随后由 OnBoot 发布端点地址
 }
 type meteredDriver struct {
 	transport.Driver
@@ -70,7 +70,7 @@ type recoveryEvent struct {
 	id       session.ID
 }
 
-// Each player can interrupt its own physical link while the client handles recovery.
+// 每个玩家都能单独断开自己的物理链路，断线恢复由客户端负责。
 type cutDriver struct {
 	transport.Driver
 	mu   sync.Mutex

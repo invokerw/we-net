@@ -22,7 +22,7 @@ func TestTCPRecords(t *testing.T) {
 	}
 	defer ln.Close()
 
-	// A deadline on one Accept must leave the listener ready for the next caller.
+	// 一次 Accept 超时后，监听器仍须能接受下一次调用。
 	wait, stop := context.WithTimeout(ctx, 20*time.Millisecond)
 	_, err = ln.Accept(wait)
 	stop()

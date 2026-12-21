@@ -1,4 +1,4 @@
-// Command wenetbench drives instrumented game clients against a matching benchmark server.
+// Command wenetbench 驱动带有指标采集功能的游戏客户端，对配套服务端进行压测。
 package main
 
 import (

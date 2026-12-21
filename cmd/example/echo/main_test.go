@@ -110,7 +110,7 @@ func TestEchoLogin(t *testing.T) {
 				}
 				want("data " + loginOK)
 			}
-			// Both the login decision and a pending login survive a link replacement.
+			// 更换链路后，已确定的登录结果和等待处理的登录请求都应保留。
 			if err := (<-dial.links).Close(); err != nil {
 				t.Fatal(err)
 			}

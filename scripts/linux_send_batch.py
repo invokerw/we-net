@@ -15,7 +15,7 @@ import tempfile
 
 
 PLAYERS, RATE = 8, 80
-# (upload burst, maximum messages in one API call). Echoes always use Send.
+# 元组依次表示单次突发上行消息数和单次 API 调用的消息数上限。回显始终使用 Send。
 CASES = {"single": (1, 1), "grouped-single": (16, 1), "batch16": (16, 16)}
 
 
@@ -55,7 +55,7 @@ def measure(binary, case, traced, seconds, env):
                     raise RuntimeError(f"server did not bind: {line!r}")
                 pid = server.pid
                 if traced:
-                    # Signal the Go server so the tracer can finish its summary.
+                    # 将信号发给 Go 服务进程，让跟踪工具能完成统计汇总。
                     children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
                     pid, = [int(c) for c in children if Path(f"/proc/{c}/exe").resolve() == binary]
                 run = command("client", ["run", "-endpoint", ready[1], "-server-key", key,

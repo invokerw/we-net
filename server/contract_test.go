@@ -17,7 +17,7 @@ import (
 	"github.com/invokerw/we-net/transport/tcp"
 )
 
-// These consumer-side assertions pin the section 8 method signatures independently of implementations.
+// 从调用方验证设计文档第 8 节约定的方法签名，不依赖具体实现。
 var _ interface {
 	Serve(context.Context) error
 	Shutdown(context.Context) error

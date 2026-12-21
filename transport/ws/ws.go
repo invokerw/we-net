@@ -1,4 +1,4 @@
-// Package ws maps each ordered record to one binary WebSocket message.
+// Package ws 将每条有序记录映射为一条 WebSocket 二进制消息。
 package ws
 
 import (
@@ -17,6 +17,7 @@ import (
 	"github.com/invokerw/we-net/transport/internal/record"
 )
 
+// Driver 为 WS 或 WSS 端点提供拨号和监听能力。
 type Driver struct {
 	secure      bool
 	tls         *tls.Config
@@ -27,6 +28,7 @@ type Driver struct {
 
 type Option func(*Driver)
 
+// WithTLSConfig 复制 WSS 握手使用的 TLS 配置，优先于 HTTP 客户端的 TLS 配置。
 func WithTLSConfig(cfg *tls.Config) Option {
 	return func(d *Driver) {
 		if cfg != nil {
@@ -35,14 +37,19 @@ func WithTLSConfig(cfg *tls.Config) Option {
 	}
 }
 
-// WithHTTPClient takes the client's transport dialers, proxy, TLS settings, cookie jar and timeout.
-// The transport must be an *http.Transport to expose the duplex connection.
+// WithHTTPClient 复用 HTTP 客户端的拨号函数、代理、TLS 配置、Cookie 存储和超时设置。
+// 要取得双向连接，客户端的传输层必须使用 *http.Transport。
 func WithHTTPClient(c *http.Client) Option { return func(d *Driver) { d.client = c } }
+
+// WithCheckOrigin 设置服务端在 WebSocket 升级时使用的请求来源校验函数。
 func WithCheckOrigin(check func(*http.Request) bool) Option {
 	return func(d *Driver) { d.origin = check }
 }
 
+// WithReadTimeout 限制读取一条完整消息的时间。设为 0 时不额外设置读取期限。
 func WithReadTimeout(t time.Duration) Option { return func(d *Driver) { d.readTimeout = t } }
+
+// New 创建明文 WS 驱动。
 func New(opts ...Option) *Driver {
 	d := new(Driver)
 	for _, opt := range opts {
@@ -51,6 +58,7 @@ func New(opts ...Option) *Driver {
 	return d
 }
 
+// NewTLS 创建 WSS 驱动。用作监听器时需配置服务端证书或提供证书回调。
 func NewTLS(opts ...Option) *Driver { d := New(opts...); d.secure = true; return d }
 func (d *Driver) Scheme() string {
 	if d.secure {
@@ -106,14 +114,14 @@ func (d *Driver) Dial(ctx context.Context, endpoint string) (transport.Link, err
 	}
 	if d.tls != nil {
 		dial.TLSClientConfig = d.tls
-		dial.NetDialTLSContext = nil // Apply the explicit TLS config during the handshake.
+		dial.NetDialTLSContext = nil // 握手时使用显式指定的 TLS 配置。
 	}
 	if dial.TLSClientConfig != nil {
 		dial.TLSClientConfig = dial.TLSClientConfig.Clone()
 		dial.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	}
-	// Gorilla applies deadlines to the HTTP upgrade. Also interrupt a pending upgrade
-	// when a context without a deadline is explicitly canceled after the TCP dial.
+	// Gorilla 会将截止时间应用到 HTTP 协议升级。若 ctx 未设置截止时间，
+	// 在 TCP 建连后显式取消 ctx 时，也要中断尚未完成的升级。
 	var stop func() bool
 	watch := func(open func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
 		return func(ctxDial context.Context, network, addr string) (net.Conn, error) {
@@ -148,8 +156,8 @@ func (d *Driver) Dial(ctx context.Context, endpoint string) (transport.Link, err
 		c.Close()
 		return nil, ctx.Err()
 	}
-	// No extensions were offered. Gorilla can otherwise enable compression
-	// from a server response alone, changing the meaning of the read limit.
+	// 客户端未请求任何扩展，须拒绝服务端返回的扩展。
+	// 否则 Gorilla 可能仅凭服务端响应就启用压缩，改变读取上限的含义。
 	if len(resp.Header.Values("Sec-WebSocket-Extensions")) != 0 {
 		c.Close()
 		return nil, errors.New("ws: unexpected WebSocket extension")

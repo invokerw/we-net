@@ -109,7 +109,7 @@ func TestDataBoundariesAndCompressionChoice(t *testing.T) {
 	c := mustCodec(t, MaxPlain, LZ4)
 	random := make([]byte, 1024)
 	rand.New(rand.NewSource(42)).Read(random)
-	// A nine-byte run makes a 510-byte block. The length prefix uses the two bytes saved.
+	// 开头连续 9 个零字节使数据块压缩到 510 字节，长度前缀正好占用省下的 2 字节。
 	breakEven := bytes.Clone(random[:512])
 	clear(breakEven[:9])
 	oneByteSaved := bytes.Clone(breakEven)
@@ -179,7 +179,7 @@ func TestConcurrentLZ4RetainsBodies(t *testing.T) {
 				}
 				bodies[i] = body
 			}
-			// Later calls to EncodeBody may have reused the same encoder.
+			// 后续调用 EncodeBody 时可能已复用同一个编码器。
 			for i, body := range bodies {
 				frame, err := body.AppendFrame(nil, uint64(i+1), 0)
 				if err != nil {

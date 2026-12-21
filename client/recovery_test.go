@@ -389,8 +389,8 @@ func testReplayCallbackClientClose(t *testing.T, detached bool) {
 	defer cancel()
 	svc := startService(t, tcp.New())
 	d := &dialDriver{Driver: tcp.New()}
-	// Hold the second dial until Close returns to exercise the interval
-	// before the first RESUME, regardless of the client's retry backoff.
+	// 让第二次拨号等到 Close 返回，确保覆盖首次 RESUME 前的这段时间，
+	// 不受客户端重试退避时长的影响。
 	resume := make(chan struct{})
 	if detached {
 		d.wrap = func(n int, link transport.Link) transport.Link {
@@ -618,9 +618,9 @@ func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver, en
 	}
 }
 
-// Drop one encrypted record at a known position on a single TCP connection.
-// Reads are HELLO, KEY_ACK, OPEN_OK/RESUME_OK, READY_OK.
-// Writes are KEY_REQ, OPEN/RESUME, READY.
+// 在一条 TCP 连接的指定位置丢弃一条加密记录。
+// 读取顺序为 HELLO、KEY_ACK、OPEN_OK 或 RESUME_OK、READY_OK。
+// 写入顺序为 KEY_REQ、OPEN 或 RESUME、READY。
 type cutRecord struct {
 	transport.Link
 	read, write int
@@ -700,8 +700,8 @@ func TestCandidateDisconnects(t *testing.T) {
 					}
 					switch {
 					case opening && point.dir == "write" && point.n == 3 && !after:
-						// READY never reached the server. Resolve the uncertain write
-						// with RESUME, then OPEN again on SessionGone.
+						// READY 未到达服务端。先用 RESUME 确认上次写入的结果，
+						// 收到 SessionGone 后再发起 OPEN。
 						if st.ResumeFailures == 0 || st.ResumeSuccesses != 0 || st.DialAttempts != st.ResumeAttempts+2 {
 							t.Fatal(st)
 						}
@@ -770,7 +770,7 @@ func TestLifecycleShutdownAndNewLogin(t *testing.T) {
 		if st := a.s.Stats(); st.ActiveSessions+st.DetachedSessions+st.SendBufBytes+st.HandshakesInFlight != 0 {
 			t.Fatal(st)
 		}
-		// Changing endpoints is an explicit application login with a new client.
+		// 切换端点时，应用需要显式创建新客户端并重新登录。
 		next, _, _ := newPeer(t, b, &dialDriver{Driver: tcp.New()})
 		fresh, err := next.Connect(ctx)
 		if err != nil {
@@ -798,7 +798,7 @@ func TestReplacedServerEndsOldSession(t *testing.T) {
 	a, b := startKeyedService(t, key, tcp.New()), startKeyedService(t, key, tcp.New())
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
-	// Simulate a new process behind the same advertised endpoint.
+	// 模拟同一对外端点背后的服务进程已更换。
 	var replaced atomic.Bool
 	d := &dialDriver{Driver: scriptDriver{tcp.New(), func(ctx context.Context, ep string) (transport.Link, error) {
 		if ep != a.endpoints["tcp"] {
@@ -873,8 +873,8 @@ func TestShutdownBeforeConnectReturns(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	// Hold publication after the first READY. The peer can shut down while
-	// Connect still owns this candidate and no application handler exists.
+	// 首次发送 READY 后暂缓交付会话。此时 Connect 仍持有候选连接，
+	// 业务处理器尚未启动，对端就可能停服。
 	c.mu.Lock()
 	l := c.current
 	release := make(chan struct{})
@@ -1112,7 +1112,7 @@ func TestCloseDeliversQueuedMessages(t *testing.T) {
 			if err := closeSession(ctx); err != nil {
 				t.Fatal(err)
 			}
-			// The closed engine can still own a callback backlog after retirement.
+			// 引擎关闭并移除后，仍可能有积压的回调尚未处理。
 			var peer session.Diagnostics
 			select {
 			case peer = <-pending:

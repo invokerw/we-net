@@ -16,8 +16,8 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// tapLink exposes complete validated frames and can hold a DATA write in
-// flight after the peer has already received it. All timer tests use fake time.
+// tapLink 让测试能观察校验通过的完整帧，并能在对端收到 DATA 后让写调用继续阻塞。
+// 所有定时器测试都使用虚拟时钟。
 type tapLink struct {
 	in   chan ActiveFrame
 	out  chan sentFrame
@@ -235,7 +235,7 @@ func TestContinuousWritesWithoutACK(t *testing.T) {
 
 func TestPendingUntilWriteSlotAvailable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		// Keep the semaphore inside the fake clock so Wait observes blocked writes.
+		// 在虚拟时钟环境内创建信号量，让 Wait 能检测到阻塞的写操作。
 		original := dataWriteSlots
 		dataWriteSlots = make(chan struct{}, 1)
 		defer func() { dataWriteSlots = original }()
@@ -348,7 +348,7 @@ func TestOrderedReceiveAndDelayedACK(t *testing.T) {
 				t.Fatal(i, m)
 			}
 		}
-		// A reverse DATA carries an ordinary pending ACK before its deadline.
+		// 反向 DATA 在延迟确认期限到达前捎带待发的普通 ACK。
 		p.data(44, nil)
 		if _, err = e.Send(t.Context(), nil); err != nil {
 			t.Fatal(err)
@@ -580,7 +580,7 @@ func TestSendStorageLifetimes(t *testing.T) {
 		if retry.body.StoredBytes() != stored {
 			t.Fatal("retry body size changed")
 		}
-		p.ack(1, 0) // releases the ring slot while the retry still owns the storage
+		p.ack(1, 0) // 释放环形队列的槽位，此时重试中的写协程仍持有载荷
 		if s := a.Stats(); s.Inflight != 0 || s.SendBufBytes != uint64(stored+1) {
 			t.Fatal(s)
 		}
@@ -768,7 +768,7 @@ func TestReceiveCapacity(t *testing.T) {
 	}
 }
 
-// The peer may have received part or all of a record when a write fails.
+// 写入失败时，对端可能已经收到部分甚至整条记录。
 type failingWrite struct{ *tapLink }
 
 func (p failingWrite) WriteData(context.Context, wire.DataBody, uint64, uint64) error {

@@ -55,7 +55,7 @@ func (h *testHandler) OnOpen(ctx context.Context, s session.Session) {
 	app := businessSession{s, ctx, sync.OnceFunc(func() { close(start) }), make(chan []byte), make(chan error, 1)}
 	s.SetContext(app)
 	h.sessions <- app
-	// Some tests inspect receive buffers before the application starts consuming.
+	// 部分测试需要在应用开始消费消息前检查接收缓冲区。
 	select {
 	case <-start:
 	case <-ctx.Done():
@@ -441,7 +441,7 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 8, 1}) {
 					t.Fatal("missing SERVER_HELLO", err)
 				}
-				// Withhold KEY_REQ. The original handshake deadline must still apply.
+				// 暂不发送 KEY_REQ，验证原握手截止时间仍然生效。
 				if _, err = held.ReadRecord(limitCtx); err == nil || limitCtx.Err() != nil {
 					t.Fatal("candidate missed handshake deadline", err)
 				}
@@ -624,8 +624,8 @@ func TestShutdownDeadlineRejectsSendersAndRevokes(t *testing.T) {
 	if err := app.TrySend(nil); err != nil {
 		t.Fatal(err)
 	}
-	// The first write leaves the send queue before its ACK. Hold that ACK
-	// to keep the shutdown drain pending.
+	// 消息在首次写出前就已离开待发队列，无需等待 ACK。
+	// 暂不发送该 ACK，让停服流程继续等待队列排空。
 	codec, _ := wire.NewDataCodec(l.MaxPlain, wire.None)
 	if f, err := raw.ReadActive(s.ctx, codec); err != nil || f.Message.Seq != 1 {
 		t.Fatal(f, err)

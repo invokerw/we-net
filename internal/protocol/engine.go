@@ -11,8 +11,8 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// ActiveLink carries validated frames after the READY exchange. Each binding
-// has one reader and one writer. Close must interrupt both directions.
+// ActiveLink 在 READY 交换完成后传输已校验的帧。每个绑定各有一个读协程和一个写协程。
+// Close 必须能同时中断两个方向的 I/O。
 type ActiveLink interface {
 	ReadActive(context.Context, *wire.DataCodec) (ActiveFrame, error)
 	WriteData(context.Context, wire.DataBody, uint64, uint64) error
@@ -22,33 +22,44 @@ type ActiveLink interface {
 
 var _ ActiveLink = (*Binding)(nil)
 
-// Engine owns one endpoint of both ordered streams. The mutex is the commit
-// point for enqueue, acknowledgement and binding changes.
+// Engine 管理本端收发两个方向的有序消息流。
+// 消息入队、确认和链路绑定变更都在同一把互斥锁下提交。
 type Engine struct {
-	mu          sync.Mutex
-	id          session.ID
-	appContext  any
-	codec       *wire.DataCodec
-	logger      *slog.Logger
+	mu sync.Mutex
+
+	// 基础信息
+	id         session.ID      // 逻辑会话标识，换链后保持不变
+	appContext any             // 业务层通过 SetContext 保存的值，跨重连保留
+	codec      *wire.DataCodec // 首次握手确定的双向编解码参数
+	logger     *slog.Logger
+
+	// 生命周期
 	state       session.State
-	reason      session.Reason
-	active      *activeBinding
-	running     int // includes retired bindings finishing I/O
-	idle        notification
-	lifecycle   lifecycle
-	events      *Dispatcher
-	changes     *Changes
-	drainReason session.Reason
+	reason      session.Reason // 会话最终关闭原因
+	lifecycle   lifecycle      // 管理会话上下文、上线时间、离线时间和状态变更通知
+	drainReason session.Reason // 正在排空发送队列的原因，此时禁止新的发送
 
-	tx sendBuffer
-	rx recvBuffer
+	// 物理链路管理
+	active  *activeBinding // 只有当前绑定可以提交读写结果
+	running int            // 尚未退出的绑定数，包括已解绑但仍在完成 I/O 的旧链路
+	idle    notification   // running 降至 0 时唤醒所有等待关闭的调用方
 
-	reservedRx, reservedPeerEnd uint64 // peer cursors promised before READY
-	committedPeerTried          uint64 // last committed peer replay boundary across bindings
-	replayPending               bool   // preserve the cutoff across interrupted replay
-	stats                       session.Stats
+	// 事件通知
+	events  *Dispatcher // 按序向业务层分派本会话的链路事件
+	changes *Changes    // 向注册表报告状态变化，单会话客户端可留空
+
+	// 双向消息缓冲
+	tx sendBuffer // 待发队列、重放历史和对端确认进度
+	rx recvBuffer // 接收队列及本端入队、处理进度
+
+	// 断线恢复与统计
+	reservedRx, reservedPeerEnd uint64        // 对端在 READY 前承诺的接收游标和补发截止序号
+	committedPeerTried          uint64        // 最近一次提交的对端补发截止序号，换链后仍保留
+	replayPending               bool          // 补发中断后仍需保留原截止序号
+	stats                       session.Stats // 累计计数，生成快照时再补入当前队列和链路数据
 }
 
+// NewEngine 创建处于 StateOpening 的会话，按本端限制分配队列，待 Commit 后启动链路读写。
 func NewEngine(id session.ID, limits session.Limits, codec *wire.DataCodec) (*Engine, error) {
 	if err := limits.Validate(); err != nil {
 		return nil, err
@@ -63,7 +74,7 @@ func NewEngine(id session.ID, limits session.Limits, codec *wire.DataCodec) (*En
 	}, nil
 }
 
-// SetLogger configures endpoint diagnostics before the first binding.
+// SetLogger 在首次绑定链路前设置本端的诊断日志记录器。
 func (e *Engine) SetLogger(logger *slog.Logger) {
 	if logger != nil {
 		e.mu.Lock()
@@ -79,6 +90,7 @@ func (e *Engine) State() session.State {
 	return e.state
 }
 
+// Stats 返回供端点汇总的会话快照。需要订阅 ACK 变化时应使用业务句柄的 Stats。
 func (e *Engine) Stats() session.Stats {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -99,12 +111,12 @@ func (e *Engine) statsLocked() session.Stats {
 	return s
 }
 
-// Activate binds a link without a READY exchange, assuming both directions open.
+// Activate 假定收发两个方向均已就绪，跳过 READY 交换，直接绑定链路。
 func (e *Engine) Activate(link ActiveLink, peerRx uint64) error {
 	return e.Commit(link, wire.Control{Ack: peerRx}, wire.Control{}, time.Time{})
 }
 
-// Detach fences the current reader, writer and timer before interrupting I/O.
+// Detach 先隔离当前绑定的读写协程和定时器，再中断 I/O。
 func (e *Engine) Detach() {
 	e.mu.Lock()
 	b := e.active
@@ -117,6 +129,7 @@ func (e *Engine) Detach() {
 	}
 }
 
+// unbind 在持有 e.mu 时解除当前绑定。旧链路迟到的错误不能使新链路下线。
 func (e *Engine) unbind(b *activeBinding, cause error) {
 	if e.active == b {
 		e.active = nil
@@ -128,6 +141,7 @@ func (e *Engine) unbind(b *activeBinding, cause error) {
 	}
 }
 
+// disconnect 先在锁内解除绑定，再在锁外取消读写并关闭底层链路。
 func (e *Engine) disconnect(b *activeBinding, cause error) {
 	e.mu.Lock()
 	e.unbind(b, cause)
@@ -135,14 +149,14 @@ func (e *Engine) disconnect(b *activeBinding, cause error) {
 	b.stop()
 }
 
-// terminate wakes business callers immediately. The writer and timer own the
-// bounded best-effort CLOSE exchange, independently of the application queues.
+// terminate 立即唤醒等待中的业务调用方。写协程和定时器独立于业务队列，
+// 在限定时间内尽力完成 CLOSE 交换。
 func (e *Engine) terminate(reason session.Reason) {
 	e.finish(reason, false)
 }
 
-// An orderly peer CLOSE follows the last inbound DATA on the same link.
-// Leave that backlog with the receiver until its callbacks have consumed it.
+// 对端正常关闭时，CLOSE 在同一链路的最后一帧 DATA 之后到达。
+// 保留接收队列中的积压消息，直到业务回调处理完毕。
 func (e *Engine) finish(reason session.Reason, deliverReceived bool) {
 	if e.state == session.StateClosed {
 		return
@@ -163,13 +177,15 @@ func (e *Engine) finish(reason session.Reason, deliverReceived bool) {
 	}
 }
 
-// Close also releases unread inbound DATA when disposing of a raw engine.
+// Close 在直接关闭引擎时也会释放接收队列中未读取的 DATA。
 func (e *Engine) Close(ctx context.Context) error {
 	err := e.End(ctx, session.Normal)
 	e.ReleaseReceived()
 	return err
 }
 
+// End 结束逻辑会话，等待当前和已解绑的链路协程全部退出。
+// 若等待被中断，则主动断开关闭时的活动链路，并返回等待错误。
 func (e *Engine) End(ctx context.Context, reason session.Reason) error {
 	e.mu.Lock()
 	if reason == session.Normal && e.drainReason == session.Shutdown {

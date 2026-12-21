@@ -1,4 +1,4 @@
-// Package stream frames a reliable byte stream with a two-byte length prefix.
+// Package stream 使用两字节长度前缀，将可靠字节流划分为完整记录。
 package stream
 
 import (
@@ -32,7 +32,7 @@ func readRecord(r io.Reader) ([]byte, error) {
 	}
 	record := make([]byte, size)
 	if _, err := io.ReadFull(r, record); err != nil {
-		// Even an empty body is a truncation once the prefix has arrived.
+		// 收到长度前缀后，即使正文一个字节都没读到就遇到 EOF，也算记录截断。
 		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
 		}

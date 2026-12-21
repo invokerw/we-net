@@ -8,13 +8,16 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
+// lifecycle 随逻辑会话存续，由 Engine.mu 保护。换链时只更新时间和状态，保留原上下文。
 type lifecycle struct {
-	ctx                  context.Context
-	cancel               context.CancelCauseFunc
-	activeSince, offline time.Time
-	changed              notification
+	ctx                  context.Context         // 首次调用 Lifetime 时创建，供回调和后台重连共用
+	cancel               context.CancelCauseFunc // 逻辑会话关闭时传递最终原因
+	activeSince, offline time.Time               // 最近一次绑定的生效时间、本轮离线的起始时间
+	changed              notification            // 唤醒等待状态变化的调用方
 }
 
+// transition 在持有 e.mu 时切换状态，并通知等待者、会话注册表和事件分派器。
+// 同一轮恢复中，反复预留链路不重算离线宽限期，补发完成也不重算在线时长。
 func (e *Engine) transition(to session.State, cause error) {
 	from := e.state
 	if from == to {
@@ -49,28 +52,31 @@ func (e *Engine) transition(to session.State, cause error) {
 	}
 }
 
+// Status 将会话状态和对应的时间、通知通道保存在同一份快照中。
 type Status struct {
 	State                session.State
-	Reason               session.Reason
-	ActiveSince, Offline time.Time
-	Changed              <-chan struct{}
+	Reason               session.Reason  // 仅在 StateClosed 时有效
+	ActiveSince, Offline time.Time       // ActiveSince 在断线后保留，Offline 在重新绑定后归零
+	Changed              <-chan struct{} // 状态改变时关闭，收到通知后需重新获取快照
 }
 
-// Status snapshots the lifecycle and subscribes to its next transition.
+// Status 返回会话生命周期快照，并订阅下一次状态变化。
+// StateClosed 是终态，调用方应直接退出等待循环。
 func (e *Engine) Status() Status {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return Status{State: e.state, Reason: e.reason, ActiveSince: e.lifecycle.activeSince, Offline: e.lifecycle.offline, Changed: e.lifecycle.changed.watch()}
 }
 
+// Stop 立即结束逻辑会话，丢弃队列中尚未处理的消息。需要等待链路协程退出时用 End。
 func (e *Engine) Stop(reason session.Reason) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.terminate(reason)
 }
 
-// Freeze stops new sends and captures the last sequence an active writer must
-// drain. Loss of that binding during shutdown immediately terminates waiters.
+// Freeze 在停服时禁止新消息入队，返回最后一条已入队消息的序号，供 Drain 使用。
+// 若没有活动链路，或排空期间链路断开，会话立即结束，不再尝试恢复。
 func (e *Engine) Freeze() uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -82,18 +88,20 @@ func (e *Engine) Freeze() uint64 {
 	return e.tx.last
 }
 
-// Drain waits for a frozen send queue before the bounded CLOSE exchange.
+// Drain 等待对端累计确认到 Freeze 返回的 last。last 为 0 时直接关闭会话。
+// ctx 只限制等待 ACK 的时间。即使等待失败，仍以 Shutdown 结束会话并等待链路退出。
+// 返回值来自 End，不能据此判断对端是否确认了全部消息。
 func (e *Engine) Drain(ctx context.Context, last uint64) error {
 	if last != 0 {
 		_ = e.WaitAck(ctx, last)
 	}
-	// Even after the caller's drain deadline, give the writer its bounded CLOSE
-	// slot. Closing the socket immediately would hide the shutdown from the peer.
+	// 即使调用方等待排空的时间已用尽，也要给写协程留出发送 CLOSE 的时间。
+	// 立即关闭套接字会让对端收不到停服通知。
 	return e.End(context.Background(), session.Shutdown)
 }
 
-// Lifetime is canceled at logical close, including a business Close while a
-// reconnect is blocked in a dial or backoff.
+// Lifetime 返回的上下文在逻辑会话关闭时取消。即使重连正阻塞在拨号或退避阶段，
+// 业务层调用 Close 关闭会话时也会取消该上下文。
 func (e *Engine) Lifetime() context.Context {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -107,12 +115,13 @@ func (e *Engine) Lifetime() context.Context {
 	return l.ctx
 }
 
+// cancelLifetime 为每个会话生成独立的取消原因，让 WaitForClose 能识别本次关闭。
 func (e *Engine) cancelLifetime() {
 	e.lifecycle.cancel(fmt.Errorf("session %x: %w", e.id, e.reason))
 }
 
-// WaitForClose joins shutdown even if the caller is an application callback
-// whose context was cancelled by this very close. Its own deadline still applies.
+// WaitForClose 等待关闭流程结束。即使本次关闭取消了业务回调的上下文，
+// 该回调仍可等待关闭完成，原有截止时间依然有效。
 func (e *Engine) WaitForClose(ctx context.Context, done <-chan struct{}) error {
 	select {
 	case <-done:

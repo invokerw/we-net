@@ -1,4 +1,4 @@
-// Package tcp provides the TCP ordered record transport.
+// Package tcp 通过 TCP 按序传输记录。
 package tcp
 
 import (
@@ -11,7 +11,7 @@ import (
 	"github.com/invokerw/we-net/transport/internal/stream"
 )
 
-// Driver's zero value uses TCP_NODELAY and the system's Go keepalive defaults.
+// Driver 的零值启用 TCP_NODELAY，保活参数使用 Go 在当前系统上的默认值。
 type Driver struct {
 	nagle     bool
 	keepAlive time.Duration
@@ -19,10 +19,11 @@ type Driver struct {
 
 type Option func(*Driver)
 
+// WithNoDelay 控制 TCP_NODELAY，默认开启。设为 false 时允许 Nagle 算法合并小包。
 func WithNoDelay(enabled bool) Option { return func(d *Driver) { d.nagle = !enabled } }
 
-// WithKeepAlive sets the keepalive interval for accepted and dialed connections.
-// Zero selects the Go default and a negative value disables keepalive.
+// WithKeepAlive 设置主动拨号和被动接入的 TCP 连接的保活间隔。
+// 设为 0 时使用 Go 的默认值，设为负数时禁用保活。
 func WithKeepAlive(interval time.Duration) Option {
 	return func(d *Driver) { d.keepAlive = interval }
 }

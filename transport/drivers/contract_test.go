@@ -17,8 +17,8 @@ import (
 )
 
 func TestRecordContract(t *testing.T) {
-	// kcp-go lazily starts its bounded, process-wide sender pool on the first write.
-	// The workers live for the process lifetime. Per-link and listener loops are checked.
+	// kcp-go 在首次写入时启动进程共享的发送协程池，池大小有上限。
+	// 池中的协程常驻到进程退出。测试仍会检查每条链路和每个监听器的协程是否退出。
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent(), goleak.IgnoreAnyFunction("github.com/xtaci/kcp-go/v5.sendWorker"))
 	cert := httptest.NewTLSServer(nil)
 	defer cert.Close()

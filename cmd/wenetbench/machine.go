@@ -8,8 +8,8 @@ import (
 	"sync"
 )
 
-// Read once, before measurement. A restricted environment can still report
-// architecture, logical CPU count and the Go runtime version.
+// 测量前只读取一次机器信息。即使在受限环境下，
+// 仍能报告系统架构、逻辑 CPU 数量和 Go 运行时版本。
 var machineInfo = sync.OnceValues(func() (string, string) {
 	read := func(name string, args ...string) string {
 		b, _ := exec.Command(name, args...).Output()

@@ -11,6 +11,7 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
+// entry 在会话存续期间保留同一个引擎，候选连接和离线索引随链路状态更新。
 type entry struct {
 	engine  *protocol.Engine
 	pending *protocol.Dispatcher // 等待首次握手成功后启动的事件分派器
@@ -23,16 +24,16 @@ type entry struct {
 	index      int        // 在离线最小堆中的位置，`-1` 表示不在堆中
 }
 
-// mu serializes reservation, READY, expiry and freeze. It can nest
-// Engine.mu. No operation here needs to take Server.mu.
+// mu 让预留、READY 处理、过期回收和冻结操作串行执行。
+// 持有 mu 时可以再获取 Engine.mu。这里的操作都无需获取 Server.mu。
 type sessionRegistry struct {
 	mu       sync.Mutex
-	stopping bool
+	stopping bool // 停服开始后拒绝新预留及尚未提交的绑定
 	handler  EventHandler
 	logger   *slog.Logger
-	handlers sync.WaitGroup
-	limits   Limits // 资源限制
-	totals   Stats
+	handlers sync.WaitGroup // 等待已交付会话的业务回调和链路清理全部结束
+	limits   Limits         // 资源限制
+	totals   Stats          // 恢复握手计数，以及已移除会话的补发和重复帧计数
 
 	shards  [32]map[session.ID]*entry // 会话索引
 	offline expiryWheel               // 管理离线会话的过期时间
@@ -68,11 +69,13 @@ func (r *sessionRegistry) startHandler(e *entry) {
 	e.pending = nil
 	r.handlers.Go(func() {
 		events.Run(e.engine.Session(), r.handler)
-		// Join retiring writers before the server publishes OnShutdown.
+		// 在服务端调用 OnShutdown 前，等待旧链路的写协程退出。
 		_ = e.engine.End(context.Background(), session.Normal)
 	})
 }
 
+// retire 从注册表和离线索引移除会话，撤销恢复资格并保留累计统计。
+// 调用时须持有 r.mu，已启动的业务协程自行完成清理。
 func (r *sessionRegistry) retire(e *entry) {
 	id := e.engine.ID()
 	delete(r.shard(id), id)
@@ -92,6 +95,7 @@ func (r *sessionRegistry) retire(e *entry) {
 	r.totals.Duplicates += stats.Duplicates
 }
 
+// freeze 禁止新的握手提交，并在等待握手协程退出前冻结所有会话的发送队列。
 func (r *sessionRegistry) freeze() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -103,8 +107,8 @@ func (r *sessionRegistry) freeze() {
 	}
 }
 
-// Called after all handshake workers have exited. Wait outside the lock so
-// application callbacks can finish during shutdown.
+// drain 在握手协程全部退出后并发排空各会话，所有会话共用同一个停服期限。
+// 等待排空时释放注册表锁，让业务回调能在停服期间执行完毕。
 func (r *sessionRegistry) drain(ctx context.Context) {
 	var draining sync.WaitGroup
 	r.mu.Lock()

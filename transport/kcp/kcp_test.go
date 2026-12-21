@@ -15,7 +15,7 @@ import (
 	"github.com/invokerw/we-net/transport/kcp"
 )
 
-// relay forwards both directions and drops every seventh client datagram.
+// relay 双向转发数据报，每收到 7 个客户端数据报就丢弃第 7 个。
 func relay(t *testing.T, server net.Addr) (net.Addr, *atomic.Int64) {
 	t.Helper()
 	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})

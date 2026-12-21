@@ -1,5 +1,5 @@
-// Generate independent we-net/8 interop vectors with Node's crypto module.
-// The generated RSA private key is public test data. Never use it in a server.
+// 使用 Node.js 的 crypto 模块独立生成 we-net/8 互操作测试向量。
+// 生成的 RSA 私钥是公开的测试数据，严禁用于服务端。
 import { createCipheriv, createHash, generateKeyPairSync, publicEncrypt, randomBytes, sign } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 

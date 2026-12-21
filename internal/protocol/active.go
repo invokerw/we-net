@@ -10,32 +10,33 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// All mutable protocol fields below are protected by Engine.mu. A fresh
-// pointer on each activation fences even a late completion on a closed link.
+// 以下可变的协议字段均由 Engine.mu 保护。每次激活都使用新的绑定指针，
+// 即使旧链路的操作在关闭后才完成，也不会影响新绑定。
 type activeBinding struct {
 	engine                   *Engine
 	link                     ActiveLink
-	ctx                      context.Context
+	ctx                      context.Context // 仅控制本次绑定的读写和定时器
 	cancel                   context.CancelFunc
-	stopOnce                 sync.Once
-	writer, timer, pongTaken chan struct{}
+	stopOnce                 sync.Once     // 读写和超时可同时触发断链，底层链路只关闭一次
+	writer, timer, pongTaken chan struct{} // 分别通知写协程、定时器及等待应答槽位的读协程
 
-	first                              wire.Control
-	firstDeadline                      time.Time
-	advertised                         uint64
-	ackNow                             bool
-	ackBy                              time.Time
-	sent, replayEnd                    uint64 // this binding sends (sent, txLast] in order
-	epoch, peerReplayEnd               uint64
-	writingDone, localDone, peerDone   bool
-	pongPending, pingPending           bool
-	pongID, pingID                     uint64
-	pingAt                             time.Time
-	srtt                               time.Duration
-	lastIn, lastOut, rtoStart, closeBy time.Time
-	timeouts                           int
+	first                              wire.Control  // 服务端在其他帧之前写出的 READY_OK，客户端留空
+	firstDeadline                      time.Time     // 沿用候选链路的握手截止时间
+	advertised                         uint64        // 最近交给写协程通告的本端接收序号
+	ackNow                             bool          // 下一轮写入时立即发送独立 ACK
+	ackBy                              time.Time     // 延迟 ACK 的截止时间，其他帧捎带确认后清零
+	sent, replayEnd                    uint64        // 本次绑定的发送进度（初值为对端接收游标）、本端补发截止序号
+	epoch, peerReplayEnd               uint64        // 绑定代次、对端承诺的补发截止序号
+	writingDone, localDone, peerDone   bool          // RESUME_DONE 正在写出、本端已写出、已收到对端通知
+	pongPending, pingPending           bool          // 是否需要回复对端探测、是否需要主动探测
+	pongID, pingID                     uint64        // 待回送的对端探测编号、本端最近一次探测编号
+	pingAt                             time.Time     // 最近一次尚未收到匹配 PONG 的探测起始时间
+	srtt                               time.Duration // 当前链路的平滑往返时间
+	lastIn, lastOut, rtoStart, closeBy time.Time     // 最近收发时间、ACK 超时计时起点、关闭截止时间
+	timeouts                           int           // 累计确认未推进期间连续超时的次数
 }
 
+// newActiveBinding 将下一条待发送消息的序号设为 peerRx+1，并从当前时刻开始计算链路空闲时间。
 func newActiveBinding(e *Engine, link ActiveLink, peerRx, replayEnd uint64) *activeBinding {
 	ctx, cancel := context.WithCancel(context.Background())
 	now := time.Now()
@@ -49,6 +50,7 @@ func newActiveBinding(e *Engine, link ActiveLink, peerRx, replayEnd uint64) *act
 	}
 }
 
+// wake 合并重复的唤醒信号，避免持有会话锁时阻塞在通知通道上。
 func wake(ch chan<- struct{}) {
 	select {
 	case ch <- struct{}{}:
@@ -63,6 +65,7 @@ func (b *activeBinding) stop() {
 	})
 }
 
+// run 等待读、写和定时器三个循环全部结束，最后一个退出的绑定负责通知 End。
 func (b *activeBinding) run() {
 	var loops sync.WaitGroup
 	loops.Go(b.readLoop)
@@ -78,6 +81,7 @@ func (b *activeBinding) run() {
 	e.mu.Unlock()
 }
 
+// readLoop 按序读取并提交帧。无效协议帧会终止当前会话，其他读取错误只触发断链处理。
 func (b *activeBinding) readLoop() {
 	e := b.engine
 	for {
@@ -98,7 +102,7 @@ func (b *activeBinding) readLoop() {
 			return
 		}
 		if f.Control.Kind == wire.Ping {
-			// The single reply slot applies backpressure to inbound probes.
+			// 只有一个应答槽位，写协程取走应答后才能继续读取探测请求。
 			select {
 			case <-b.pongTaken:
 			case <-b.ctx.Done():
@@ -108,13 +112,12 @@ func (b *activeBinding) readLoop() {
 	}
 }
 
-// Each DATA write assembles one frame and ciphertext. The fixed record size
-// and this process-wide bound limit their storage while I/O is blocked.
-// Control writes have their own slot on each binding.
+// 每次写 DATA 都要组装一帧并生成密文。记录大小上限和进程内共享的写入名额
+// 共同限制 I/O 阻塞时的内存占用。每个绑定另有独立的控制帧写入名额。
 var dataWriteSlots = make(chan struct{}, 64)
 
-// takeDataSlot is called with the session locked. While waiting, let controls
-// interrupt the wait and recheck ownership before committing a first attempt.
+// takeDataSlot 在持有会话锁时调用。控制帧可打断等待。
+// 首次写出前需要再次确认当前绑定仍然有效。
 func (b *activeBinding) takeDataSlot() bool {
 	select {
 	case dataWriteSlots <- struct{}{}:
@@ -138,6 +141,8 @@ func (b *activeBinding) takeDataSlot() bool {
 	return false
 }
 
+// writeLoop 串行写出握手应答、控制帧和 DATA。实际 I/O 在会话锁外执行，
+// 写入结束后再检查绑定是否仍有效，避免旧链路的结果影响新链路。
 func (b *activeBinding) writeLoop() {
 	e := b.engine
 	if b.first.Kind != 0 {
@@ -172,8 +177,8 @@ func (b *activeBinding) writeLoop() {
 				return
 			}
 			if job.control.Kind == wire.Close {
-				// Some ordered links queue writes locally. Keep the final
-				// record alive until peer EOF or the existing close deadline.
+				// 部分有序链路会在本地缓存待写记录。为让最后一条记录发出，
+				// 等到对端返回 EOF 或原定关闭期限到达后再退出。
 				<-b.ctx.Done()
 				return
 			}

@@ -1,4 +1,4 @@
-// Command echo runs a we-net client and server in one process.
+// Command echo 在同一进程中运行 we-net 客户端和服务端。
 package main
 
 import (
@@ -15,7 +15,7 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// These fixed messages demonstrate an application login on a local endpoint.
+// 这些固定消息用于演示如何在本地端点上完成应用登录。
 const (
 	loginRequest = "login echo-demo"
 	loginOK      = "login ok"
@@ -32,8 +32,8 @@ func (h echoHandler) OnBoot(*server.Server) {
 	close(h.ready)
 }
 
-// OnOpen and OnMessage run serially for a given session. Only the timer
-// callback runs concurrently, and it never accesses the login state.
+// 同一会话的 OnOpen 和 OnMessage 串行执行。
+// 只有定时器回调会与它们并发执行，且该回调不访问登录状态。
 type echoSession struct {
 	deadline *time.Timer
 	loggedIn bool

@@ -20,8 +20,8 @@ import (
 	"github.com/invokerw/we-net/transport/tcp"
 )
 
-// A record pipe keeps the real AES-GCM and candidate protocol inside the fake
-// clock bubble. An unbuffered write completes when the peer reads the record.
+// 用记录管道让真实的 AES-GCM 加密和候选链路握手都在虚拟时钟环境中运行。
+// 管道没有缓冲，对端读取记录后写操作才会完成。
 type recordPipe struct {
 	transport.Link
 	in, out chan []byte
@@ -173,7 +173,7 @@ func TestRetryTiming(t *testing.T) {
 				if b.WriteControl(ctx, wire.Control{Kind: wire.ReadyOK, Epoch: r.Epoch}) != nil {
 					return
 				}
-				// Consume control frames so probes and graceful close can progress.
+				// 持续读取控制帧，让探测和正常关闭流程都能继续。
 				for {
 					f, err := b.ReadActive(ctx, nil)
 					if err != nil || f.Control.Kind == wire.Close {
@@ -209,12 +209,12 @@ func TestRetryTiming(t *testing.T) {
 			}
 			owner <- s
 		}()
-		synctest.Wait() // Join the login while the first caller is in backoff.
+		synctest.Wait() // 在首次调用方退避期间，加入同一次建连。
 		s, err := c.Connect(ctx)
 		if err != nil || s == nil || s != <-owner {
 			t.Fatal("concurrent Connect did not share the login", err)
 		}
-		cancel() // Recovery must outlive the first caller's context.
+		cancel() // 首次调用的上下文取消后，会话仍须能够恢复。
 		waitEvent(t, ctx, events, "OnOpen")
 		first, second, last := <-trace, <-trace, <-trace
 		if !first.at.Equal(start) {
@@ -302,7 +302,7 @@ func TestConnectContextReentry(t *testing.T) {
 		t.Run(tc.action, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				driver := scriptDriver{tcp.New(), func(context.Context, string) (transport.Link, error) {
-					time.Sleep(time.Second) // Keep the other login pending until this caller joins it.
+					time.Sleep(time.Second) // 让另一次建连保持等待，直到当前调用方加入。
 					return nil, session.AuthDenied
 				}}
 				c, err := New("tcp://test:1", BuiltinHandler{}, WithDriver(driver))
@@ -310,7 +310,7 @@ func TestConnectContextReentry(t *testing.T) {
 					t.Fatal(err)
 				}
 				ctx := doneHookContext{t.Context(), sync.OnceFunc(func() {
-					// Fail immediately instead of deadlocking on reentry.
+					// 重入时若锁仍被占用，立即报告失败，避免死锁。
 					if !c.mu.TryLock() {
 						t.Error("client mutex held while deriving login context")
 						return
@@ -361,8 +361,7 @@ func TestConnectWaiterAndClientClose(t *testing.T) {
 		if len(owner) != 0 || c.Stats().DialAttempts != 1 {
 			t.Fatal("waiter affected the shared login", c.Stats())
 		}
-		// The dial is blocked until cancellation. A custom parent context can
-		// run its own cleanup synchronously when the login is canceled.
+		// 拨号会一直阻塞到被取消。取消建连时，自定义父上下文可能会同步执行清理逻辑。
 		c.mu.Lock()
 		cancelLogin := c.current.cancel
 		c.current.cancel = func() {
@@ -397,8 +396,7 @@ func TestInitialResumeGoneReopens(t *testing.T) {
 				return nil, session.ProtocolError
 			}
 			if n == 3 {
-				// The new OPEN must outlive the rejected SID's grace period,
-				// but remain bounded by the original Connect caller.
+				// 旧 SID 的宽限期结束后，新的 OPEN 仍可继续，但受首次 Connect 的上下文约束。
 				deadline, _ := dial.Deadline()
 				want, _ := ctx.Deadline()
 				if !deadline.Equal(want) || time.Since(start) <= grace {
@@ -436,7 +434,7 @@ func TestInitialResumeGoneReopens(t *testing.T) {
 					return
 				}
 				if n == 1 {
-					return // Lose READY_OK before the first Connect completes.
+					return // 在首次 Connect 完成前丢弃 READY_OK。
 				}
 				if err := b.WriteControl(ctx, wire.Control{Kind: wire.ReadyOK, Epoch: 1}); err != nil {
 					t.Error(err)
@@ -473,7 +471,7 @@ func TestLostReadyUsesOriginalGraceDeadline(t *testing.T) {
 		dials int
 	}{
 		{0, 1},
-		{20 * time.Millisecond, 2}, // Only the first retry fits within grace.
+		{20 * time.Millisecond, 2}, // 宽限期内只来得及重试一次。
 		{time.Second, 3},
 	} {
 		grace := tc.grace
@@ -498,7 +496,7 @@ func TestLostReadyUsesOriginalGraceDeadline(t *testing.T) {
 						t.Error(err)
 						return
 					}
-					// Drop the link after READY, before the session is published.
+					// 在发送 READY 之后、会话交付之前断开链路。
 					if _, err := b.ReadCandidate(ctx, wire.Ready); err != nil {
 						t.Error(err)
 					}

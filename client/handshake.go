@@ -13,9 +13,10 @@ import (
 
 const attemptTimeout = 5 * time.Second
 
-// Distinguish an explicit RESUME rejection from a local grace deadline.
+// 区分服务端明确拒绝 RESUME 和本地宽限期到期这两种情况。
 var errResumeGone = fmt.Errorf("client: RESUME rejected: %w", session.SessionGone)
 
+// response 读取预期应答或 REJECT。若服务端以 SessionGone 拒绝恢复，则返回 errResumeGone。
 func response(ctx context.Context, b *protocol.Binding, expected wire.Kind, resuming bool) (wire.Control, error) {
 	f, err := b.ReadCandidate(ctx, expected, wire.Reject)
 	if errors.Is(err, wire.ErrInvalidFrame) {
@@ -33,6 +34,8 @@ func response(ctx context.Context, b *protocol.Binding, expected wire.Kind, resu
 	return f, nil
 }
 
+// attempt 执行一次拨号和握手，两阶段分别计时。校验 READY_OK 后才把链路交给引擎，
+// 提交前出错则关闭候选链路并撤销预留。
 func (c *Client) attempt(ctx context.Context, l *logicalSession) (err error) {
 	resuming := l.engine != nil
 	c.mu.Lock()
@@ -95,8 +98,8 @@ func (c *Client) attempt(ctx context.Context, l *logicalSession) (err error) {
 	if err = handshake.Err(); err != nil {
 		return err
 	}
-	// Commit wakes application I/O and schedules the link notification. Publish
-	// the outcome under the same lock that Stats uses to snapshot the binding.
+	// Commit 会唤醒业务读写并安排链路事件通知。
+	// 提交绑定、更新统计和 Stats 读取绑定快照共用同一把锁。
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	err = l.engine.Commit(b, ok, ready, time.Time{})
@@ -106,6 +109,7 @@ func (c *Client) attempt(ctx context.Context, l *logicalSession) (err error) {
 	return err
 }
 
+// open 收到 OPEN_OK 后先保存会话标识和令牌，便于 READY 的结果不确定时发起恢复。
 func (c *Client) open(ctx context.Context, b *protocol.Binding, l *logicalSession) (wire.Control, error) {
 	codec, err := b.Offer.DataCodec()
 	if err != nil {
@@ -133,6 +137,8 @@ func (c *Client) open(ctx context.Context, b *protocol.Binding, l *logicalSessio
 	return ok, nil
 }
 
+// resume 用本端游标请求恢复，核对服务端返回的绑定代次并预留补发区间。
+// 若本地历史不足，发送 REJECT 通知服务端放弃候选绑定。
 func (l *logicalSession) resume(ctx context.Context, b *protocol.Binding) (wire.Control, error) {
 	cur := l.engine.Cursors()
 	req := wire.Control{Kind: wire.Resume, SID: l.engine.ID(), Token: l.token, Ack: cur.Rx, TxAck: cur.TxAck, TxTried: cur.TxTried}

@@ -20,7 +20,7 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// Generated independently with Node crypto, see testdata/generate.mjs.
+// 测试向量由 Node.js 的 crypto 模块独立生成，见 testdata/generate.mjs。
 type vector struct {
 	Pinned, TestPrivateKey, Hello, Req, Ack, ClientKey, ServerKey, Frame string
 	Up, Down                                                             []string
@@ -123,7 +123,7 @@ func TestInterop(t *testing.T) {
 		if !client {
 			tx, rx = rx, tx
 		}
-		// Cross the old key boundary and exercise the high half of the counter.
+		// 跨过旧版协议的换钥边界，并覆盖计数器高 32 位非零的情况。
 		for j, i := range []uint64{0, 1, 1<<20 - 1, 1 << 20, 1 << 32} {
 			c.tx.counter, c.rx.counter = i, i
 			if err := c.WriteRecord(t.Context(), frame); err != nil || !bytes.Equal(s.writes[j], unhex(t, tx[j])) {
@@ -254,13 +254,13 @@ func TestHandshakeRejectsInvalidInput(t *testing.T) {
 			t.Fatal("changed ACK", i)
 		}
 	}
-	// KEY_ACK authenticates the handshake even with the same ClientKey.
+	// 即使 ClientKey 相同，KEY_ACK 也会校验本次握手的内容。
 	modifiedReq := bytes.Clone(keyRequestRecord)
 	modifiedReq[headerSize] ^= 1
 	if _, err := unwrapServerKey(unhex(t, v.ClientKey), serverHelloRecord, modifiedReq, keyAckRecord); !errors.Is(err, session.EncryptionMismatch) {
 		t.Fatal("KEY_ACK accepted a different KEY_REQ", err)
 	}
-	// A genuine ACK from another transcript cannot complete a new request.
+	// 另一次握手中的有效 KEY_ACK 不能用于完成本次请求。
 	s := &script{reads: [][]byte{serverHelloRecord, keyAckRecord}}
 	if _, _, err := policy.Handshake(t.Context(), s); !errors.Is(err, session.EncryptionMismatch) || len(s.writes) != 1 {
 		t.Fatal("replayed KEY_ACK", err)

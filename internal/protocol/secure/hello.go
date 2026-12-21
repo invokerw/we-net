@@ -24,14 +24,14 @@ const (
 	headerSize  = 4
 	helloPrefix = headerSize + 2 + 4 + 4 + 32
 	rsaSize     = 3072 / 8
-	derSize     = 422 // PKIX RSA-3072, e = 65537
+	derSize     = 422 // PKIX 格式的 RSA-3072 公钥，公钥指数 e = 65537
 	helloDomain = "we-net/8 hello"
 )
 
 func header(kind byte) []byte { return []byte{'W', 'N', 8, kind} }
 
-// KCP requires a client write before the server can accept the link. The
-// entire padded record must arrive before the server signs its response.
+// 使用 KCP 时，客户端必须先写入数据，服务端才能接入该链路。
+// 服务端收到完整的填充记录后，才能对响应签名。
 var startRecord = append(header(start), make([]byte, 576-headerSize)...)
 
 func WriteStart(ctx context.Context, link RecordLink) error {
@@ -49,11 +49,11 @@ func ReadStart(ctx context.Context, link RecordLink) error {
 	return nil
 }
 
-// Hello contains the server's fixed settings, excluding per-link randomness.
+// Hello 保存服务端的固定配置，不含为每条链路单独生成的随机数据。
 type Hello struct {
-	Encrypted         bool
-	Compression       byte
-	MaxPlain, GraceMS uint32
+	Encrypted         bool   // 是否需要换钥并对后续记录启用 AES-GCM
+	Compression       byte   // 双向 DATA 使用的压缩算法编号，0 表示不压缩
+	MaxPlain, GraceMS uint32 // 单条消息压缩前的载荷上限（字节）、断线恢复宽限期（毫秒）
 }
 
 func (h Hello) valid() bool {
@@ -65,14 +65,15 @@ type exchangeKey struct {
 	der     []byte
 }
 
-// KeyPool publishes complete replacements atomically. A handshake holds only
-// its selected key, including when a rotation occurs before KEY_REQ arrives.
+// KeyPool 以原子方式替换整组密钥。每次握手只持有选定的密钥，
+// 即使在 KEY_REQ 到达前发生轮换，也继续使用该密钥。
 type KeyPool struct {
-	signer ed25519.PrivateKey
-	size   int
-	keys   atomic.Pointer[[]exchangeKey]
+	signer ed25519.PrivateKey            // 签署 SERVER_HELLO 的身份密钥，轮换 RSA 密钥时保持不变
+	size   int                           // 每次轮换生成的 RSA 密钥对数量
+	keys   atomic.Pointer[[]exchangeKey] // 新握手可选用的完整密钥集合
 }
 
+// NewKeyPool 校验并复制签名私钥，生成首批用于握手的 RSA 密钥对。
 func NewKeyPool(signer ed25519.PrivateKey, size int) (*KeyPool, error) {
 	if len(signer) != ed25519.PrivateKeySize || !ed25519.NewKeyFromSeed(signer.Seed()).Equal(signer) || size < 1 {
 		return nil, errors.New("secure: invalid Ed25519 key or RSA pool size")
@@ -84,6 +85,7 @@ func NewKeyPool(signer ed25519.PrivateKey, size int) (*KeyPool, error) {
 	return p, nil
 }
 
+// Rotate 在整批新密钥生成成功后才发布，任一密钥生成失败时继续使用原密钥池。
 func (p *KeyPool) Rotate() error {
 	keys := make([]exchangeKey, p.size)
 	for i := range keys {
@@ -131,6 +133,7 @@ func encodeHello(h Hello, pool *KeyPool) ([]byte, *rsa.PrivateKey, error) {
 	return append(b, sig...), key.private, nil
 }
 
+// acceptHello 校验首包格式和加密策略。加密模式下还需核对签名身份、签名及换钥公钥。
 func (policy *ClientPolicy) acceptHello(b []byte) (Hello, *rsa.PublicKey, error) {
 	if len(b) < helloPrefix+4 || !bytes.HasPrefix(b, header(serverHello)) || b[4] > 1 {
 		return Hello{}, nil, session.ProtocolError
@@ -171,8 +174,8 @@ func (policy *ClientPolicy) acceptHello(b []byte) (Hello, *rsa.PublicKey, error)
 	if err != nil || !bytes.Equal(der, canonical) {
 		return Hello{}, nil, session.EncryptionMismatch
 	}
-	// The first offer in auto mode establishes continuity, not identity.
-	// Pin before KEY_REQ so a lost KEY_ACK cannot cause a plaintext retry.
+	// 自动模式下，首次握手只能为后续连接提供公钥比对依据，无法验证网关的真实身份。
+	// 在发送 KEY_REQ 前固定公钥，避免 KEY_ACK 丢失后回退到明文重试。
 	if policy.Pinned == nil {
 		policy.Pinned = slices.Clone(signer)
 	}

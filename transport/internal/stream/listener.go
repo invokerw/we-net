@@ -21,13 +21,15 @@ func NewListener(ln deadlineListener, wrap func(net.Conn) (transport.Link, error
 type listener struct {
 	ln     deadlineListener
 	wrap   func(net.Conn) (transport.Link, error)
-	accept chan struct{} // Only the current Accept may change the socket deadline.
+	accept chan struct{} // 只有当前执行的 Accept 可以修改套接字的截止时间
 	close  func() error
 }
 
 func (l *listener) Addr() net.Addr { return l.ln.Addr() }
 func (l *listener) Close() error   { return l.close() }
 
+// Accept 在 ctx 取消时通过设置截止时间中断底层等待。
+// 交给下一次调用前，须等取消回调退出并清除它设置的截止时间。
 func (l *listener) Accept(ctx context.Context) (transport.Link, error) {
 	select {
 	case l.accept <- struct{}{}:

@@ -41,7 +41,7 @@ func TestAudit(t *testing.T) {
 	}
 }
 
-// Track which public send method the benchmark exercises for each burst.
+// 记录压测中每批消息实际调用的公开发送方法。
 type recordedSends struct {
 	session.Session
 	tail    atomic.Uint64
@@ -219,7 +219,7 @@ func TestBenchLogin(t *testing.T) {
 			t.Errorf("accepted malformed login %x", b)
 		}
 	}
-	// A different run or player must never be allowed to start traffic.
+	// 测试轮次或玩家编号不匹配时，禁止开始发送压测流量。
 	for _, wrong := range []benchLogin{{17, 2}, {18, 1}} {
 		w := workload{Run: wrong.run, Player: wrong.player, Scenario: "echo", Duration: time.Second, Payload: 64, Batch: 1, Pattern: "mixed"}
 		if err := w.validate(); err != nil {

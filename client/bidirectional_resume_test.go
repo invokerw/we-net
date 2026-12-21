@@ -95,8 +95,8 @@ func newResumePair(t *testing.T, ctx context.Context, filter func(context.Contex
 	if local.ID() != remote.ID() {
 		t.Fatal("initial session mismatch")
 	}
-	// Drain each burst before sending the next. The full 104-message prefix
-	// exceeds the default receive capacity and no flow signal throttles it.
+	// 每批消息都要等接收端处理完再发下一批。前 104 条消息的总量
+	// 超过默认接收容量，协议也没有流控信号来限制发送速度。
 	sendRange(t, ctx, local, 0, clientPrefix, 1)
 	recvRange(t, ctx, remote, 0, clientPrefix, 1)
 	awaitAck(t, ctx, local, clientPrefix)
@@ -136,8 +136,7 @@ func (p *resumePair) assertData(t *testing.T, link int, up, down []uint64) {
 	}
 }
 
-// The first standalone ACK in either direction
-// must report progress beyond the receive cursor already advertised in READY.
+// 两个方向各自发出的首个独立 ACK，其确认序号都必须超过 READY 中已报告的接收游标。
 func (p *resumePair) assertReadyProgress(t *testing.T, link int, clientRx, serverRx uint64) {
 	t.Helper()
 	for _, dir := range []struct {
@@ -166,7 +165,7 @@ func missingOnFirst(f traceFrame) bool {
 	return f.link == 1 && f.kind == wire.Data && ((f.up && f.seq > clientPrefix) || (!f.up && f.seq > serverPrefix))
 }
 func TestBidirectionalResume(t *testing.T) {
-	// Each sender applies its own history depth, independently of its peer.
+	// 每个发送端独立设置重放历史深度，不受对端配置影响。
 	limits := session.DefaultLimits()
 	limits.ReplayMessages = 4
 	for _, tc := range []struct {
@@ -233,15 +232,15 @@ func TestBidirectionalResume(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())
 				}
-				// Both peers promised their suffix. The new batch exceeds both history limits.
+				// 双方已各自预留补发区间。新一批消息的数量超过两端的历史容量。
 				sendRange(t, ctx, p.local, clientPrefix+tc.up, tc.newEach, 1)
 				sendRange(t, ctx, p.remote, serverPrefix+tc.down, tc.newEach, 2)
 				close(release)
 			}
 			waitTrace(t, ctx, "resume commit", func() bool { return p.c.Stats().ResumeSuccesses == 1 && p.svc.s.Stats().ResumeSuccesses == 1 })
 			p.assertReports(t, 2, serverPrefix, clientPrefix)
-			// Each receive unblocks the corresponding OnMessage. Both replay
-			// ranges must finish before either side can receive new messages.
+			// 每接收一条消息，对应的 OnMessage 就能继续执行。
+			// 双方都处理完补发区间内的消息后，任一端才能收到新消息。
 			recvRange(t, ctx, p.remote, clientPrefix, tc.up, 1)
 			recvRange(t, ctx, p.local, serverPrefix, tc.down, 2)
 			waitTrace(t, ctx, "bidirectional completion", func() bool {
@@ -273,7 +272,7 @@ func TestReceiveQueueFullEndsClientSession(t *testing.T) {
 	limits.ReceiveMessages = 1
 	svc := startServiceWithOptions(t, nil, nil, nil, tcp.New())
 	c, events, obs := newPeer(t, svc, &dialDriver{Driver: tcp.New()}, WithLimits(limits))
-	// Leave the single slot occupied until logical close cancels the handler.
+	// 让唯一的槽位保持占用，直到逻辑会话关闭并取消回调。
 	started := make(chan struct{})
 	obs.onOpen = func(cb context.Context, _ session.Session) { close(started); <-cb.Done() }
 	s, err := c.Connect(ctx)
@@ -306,8 +305,8 @@ func TestReceiveQueueFullEndsClientSession(t *testing.T) {
 	}
 }
 
-// The unbuffered observations hold both OnMessage callbacks after admission.
-// ACKs can reach both tails while the application is still processing replay.
+// 消息入队后，用无缓冲通道阻塞两端的 OnMessage。
+// 即使应用仍在处理补发消息，两个方向的 ACK 也能确认到各自的最后一条消息。
 func TestResumeCompleteWaitsForBothHandlers(t *testing.T) {
 	for _, interrupt := range []bool{false, true} {
 		t.Run(fmt.Sprintf("interrupt_%t", interrupt), func(t *testing.T) {
@@ -325,13 +324,13 @@ func TestResumeCompleteWaitsForBothHandlers(t *testing.T) {
 			waitEvent(t, ctx, p.events, "OnReconnect")
 			awaitAck(t, ctx, p.local, clientPrefix+1)
 			awaitAck(t, ctx, p.remote, serverPrefix+1)
-			// More than the three-entry history can fit in the send queue.
-			// None of these messages has been eligible for transmission yet.
+			// 待发队列能容纳的消息数超过重放历史的 3 条上限。
+			// 这些消息目前都还不能发送。
 			const deferred = 4
 			sendRange(t, ctx, p.local, clientPrefix+1, deferred, 1)
 			sendRange(t, ctx, p.remote, serverPrefix+1, deferred, 2)
-			// Let only the server finish processing. Its DONE cannot release
-			// the client writer until the client handler returns as well.
+			// 先只让服务端完成处理。即使收到服务端的 DONE，
+			// 客户端写协程也要等本端回调返回后才能发送新消息。
 			recvRange(t, ctx, p.remote, clientPrefix, 1, 1)
 			link := 2
 			checkHeld := func() {
@@ -382,8 +381,8 @@ func TestResumeCompleteWaitsForBothHandlers(t *testing.T) {
 	}
 }
 
-// A successful local DONE write cannot guarantee that the remote read it.
-// Drop the link with only the client in Active, before its queued DATA arrives.
+// 本端成功写出 DONE 并不能保证对端已经读到它。
+// 在只有客户端进入 Active、其待发 DATA 尚未到达服务端时断开链路。
 func TestResumeDoneLostAfterLocalCompletion(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
@@ -457,8 +456,8 @@ func TestResumeInterruptedReplay(t *testing.T) {
 	t.Logf("link2 RESUME.rx=104 RESUME_OK.rx=42 C->S delivered=[43] S->C delivered=[105]; link3 RESUME.rx=105 RESUME_OK.rx=43 C->S=%v (2) S->C=%v (0) result=Active", p.r.data(3, true), p.r.data(3, false))
 }
 
-// This is the real client's transport write. Keep it in progress while the test
-// controls whether the complete encrypted record has already reached the peer.
+// 这里执行客户端真实的传输层写操作。让写调用保持阻塞，
+// 由测试控制完整的加密记录是否已经到达对端。
 type uncertainWrite struct {
 	transport.Link
 	deliver         bool
@@ -562,7 +561,7 @@ func TestResumePendingSendDuringOffer(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	// The server has reserved 105. The client queues 46 without evicting 43.
+	// 服务端已预留序号 105 的消息用于补发。客户端将 46 入队时不能淘汰 43。
 	sendRange(t, ctx, p.local, 45, 1, 1)
 	close(release)
 	recvRange(t, ctx, p.remote, 42, 3, 1)

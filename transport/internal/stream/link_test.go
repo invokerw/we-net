@@ -157,7 +157,7 @@ func TestConcurrentCloseWakesReaderAndWriter(t *testing.T) {
 	done := make(chan error, 2)
 	go func() { _, err := link.ReadRecord(t.Context()); done <- err }()
 	go func() { done <- link.WriteRecord(t.Context(), []byte{1}) }()
-	// Exchange only the first byte of each prefix to park both I/O calls mid-record.
+	// 双方都只传输长度前缀的第一个字节，让读写操作都阻塞在记录传输途中。
 	peer.SetDeadline(time.Now().Add(3 * time.Second))
 	if _, err := peer.Write([]byte{0}); err != nil {
 		t.Fatal(err)

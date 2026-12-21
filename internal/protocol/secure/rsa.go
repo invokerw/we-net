@@ -6,7 +6,7 @@ import (
 	"crypto/sha256"
 )
 
-// RSAEncryptor encrypts with RSA-OAEP and SHA-256.
+// RSAEncryptor 使用 RSA-OAEP 和 SHA-256 加密。
 type RSAEncryptor struct {
 	key *rsa.PublicKey
 }
@@ -19,7 +19,7 @@ func (e *RSAEncryptor) Encrypt(plaintext, label []byte) ([]byte, error) {
 	return rsa.EncryptOAEP(sha256.New(), rand.Reader, e.key, plaintext, label)
 }
 
-// RSADecryptor decrypts with RSA-OAEP and SHA-256.
+// RSADecryptor 使用 RSA-OAEP 和 SHA-256 解密。
 type RSADecryptor struct {
 	key *rsa.PrivateKey
 }

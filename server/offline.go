@@ -13,8 +13,9 @@ func (r *sessionRegistry) removeOffline(e *entry) {
 	}
 }
 
-// Called with r.mu. READY reconciles before commit, so a pending candidate
-// cannot extend the original deadline even when the reaper is delayed.
+// reconcile 在持有 r.mu 时根据引擎状态更新离线索引，并回收截至 now 已过期的会话。
+// 收到 READY 后，提交绑定前会先检查会话是否过期。
+// 即使回收协程延迟运行，等待提交的候选连接也无法延长原有宽限期。
 func (r *sessionRegistry) reconcile(now time.Time) {
 	for engine := range r.changes.Take() {
 		id := engine.ID()
@@ -42,7 +43,7 @@ func (r *sessionRegistry) reconcile(now time.Time) {
 	}
 }
 
-// 动态定时器回收过期会话
+// reap 只为最早过期的离线会话设置定时器。状态变化时提前唤醒，重新计算截止时间。
 func (r *sessionRegistry) reap(ctx context.Context) {
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()

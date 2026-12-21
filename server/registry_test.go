@@ -10,7 +10,7 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// No reaper runs here. Advance the registry clock to test the exact expiry boundary.
+// 此处不启动回收协程，手动推进注册表时钟以测试会话恰好到期的情形。
 func TestOfflineSendsAndExpiry(t *testing.T) {
 	for _, phase := range []string{"detached", "resuming"} {
 		t.Run(phase, func(t *testing.T) {

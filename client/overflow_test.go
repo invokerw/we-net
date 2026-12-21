@@ -16,8 +16,8 @@ import (
 	"github.com/invokerw/we-net/transport/tcp"
 )
 
-// Hide the server's terminal CLOSE from the real client. The next RESUME
-// must discover that the overloaded session has already been retired.
+// 让真实客户端收不到服务端最终发出的 CLOSE。
+// 下次 RESUME 必须能发现该会话已因过载被移除。
 type lostOverflowClose struct{ transport.Link }
 
 func (l lostOverflowClose) ReadRecord(ctx context.Context) ([]byte, error) {

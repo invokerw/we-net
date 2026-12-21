@@ -153,7 +153,7 @@ func TestGatewayIdentityAcrossSessions(t *testing.T) {
 			if cause := observed.get(old).closeCause(ctx); !errors.Is(cause, session.EncryptionMismatch) || replacement.s.Stats().ResumeAttempts != 0 {
 				t.Fatal("changed gateway on resume", cause)
 			}
-			// Only an explicit new session can learn a different signing identity.
+			// 只有显式创建新会话，客户端才能接受新的签名身份。
 			fresh, err := c.Connect(ctx)
 			if mode == "strict" {
 				if !errors.Is(err, session.EncryptionMismatch) {
@@ -169,8 +169,8 @@ func TestGatewayIdentityAcrossSessions(t *testing.T) {
 	}
 }
 
-// Corrupt the first DATA tag after rotation. The first copy must never reach
-// the handler. The retry must use a new link and replay the same sequence.
+// 破坏密钥轮换后首个 DATA 帧的认证标签。该帧不能交给业务处理器。
+// 重试时必须更换链路，按原序号补发这条消息。
 type dataProbe struct {
 	transport.Link
 	records chan []byte
@@ -259,7 +259,7 @@ func TestWSSSessionRejectsPlainTCPResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	peer := receiveSession(t, ctx, svc.h)
-	// Simulate a candidate that possesses the token but skipped the client check.
+	// 模拟持有恢复令牌但跳过客户端校验的候选连接。
 	l, err := tcp.New().Dial(ctx, svc.endpoints["tcp"])
 	if err != nil {
 		t.Fatal(err)

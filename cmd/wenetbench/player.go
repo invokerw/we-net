@@ -63,7 +63,7 @@ type player struct {
 	c      *client.Client
 	s      *benchSession
 	driver *cutDriver
-	down   time.Time // owned by the ordered recovery handlers
+	down   time.Time // 仅由按序执行的断线和恢复回调读写
 	events chan recoveryEvent
 }
 
@@ -209,8 +209,8 @@ func (p *player) cycle(ctx context.Context, w workload, start time.Time, every t
 	defer t.Stop()
 	id := p.s.ID()
 	end := start.Add(w.Duration)
-	// Spread cuts over the first interval with reproducible jitter. Each player
-	// then uses the configured period. Short runs can intentionally have no cuts.
+	// 用可复现的随机偏移错开各玩家在首个周期内的断线时间，此后按配置的周期断线。
+	// 测试时间较短时，允许全程不断线。
 	jitter := time.Duration(mix(w.Seed^uint64(p.id)) % uint64(max(time.Nanosecond, every/4)))
 	for due := start.Add(every - every/4 + jitter); due.Before(end); due = due.Add(every) {
 		if err := sleepUntil(ctx, t, due); err != nil {
@@ -237,8 +237,8 @@ func (p *player) cycle(ctx context.Context, w workload, start time.Time, every t
 			return
 		}
 		r.active.add(ev.up.Sub(ev.down))
-		// Snapshot the send tail at Active, so messages enqueued while detached
-		// are included and new traffic cannot move the drain target.
+		// 收到重连通知时记录发送队列的尾序号，把离线期间入队的消息也纳入统计。
+		// 后续新消息不会改变本次等待确认的目标序号。
 		if seq := tail.Load(); seq > 0 {
 			if err := p.s.waitAcknowledged(ctx, seq); err != nil {
 				r.err = err
@@ -270,7 +270,7 @@ func (p *player) play(parent context.Context, c runConfig, w workload) (o outcom
 	o.w = w
 	defer func() { o.stats = p.c.Stats(); p.close() }()
 	setup, stopSetup := context.WithTimeout(parent, c.ConnectTimeout)
-	// Phase players within a rate interval to avoid synchronizing every socket.
+	// 在一个发送间隔内错开各玩家的启动时间，避免所有连接同时发送。
 	t := time.NewTimer(time.Hour)
 	defer t.Stop()
 	if w.Rate > 0 {

@@ -11,7 +11,7 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// Run alone without -race for heap samples. All sessions remain until expiry.
+// 采集堆内存样本时请单独运行此测试，并关闭 -race。所有会话都保留到过期。
 func TestDetachedStorm(t *testing.T) {
 	const connections = 96
 	const size = 8 << 10
@@ -56,7 +56,7 @@ func TestDetachedStorm(t *testing.T) {
 	for range connections {
 		b, _, app := s.openPeer(t)
 		links = append(links, b)
-		// Withhold ACKs so all attempted writes stay in replay history.
+		// 暂不发送 ACK，让所有已尝试写出的消息都保留在重放历史中。
 		if err := app.Session.(session.BatchSender).SendBatch(s.ctx, batch); err != nil {
 			t.Fatal(err)
 		}
@@ -85,7 +85,7 @@ func TestDetachedStorm(t *testing.T) {
 	t.Logf("sessions=%d retained=%d send_B=%d recv_B=%d heap_baseline_B=%d heap_sampled_peak_B=%d heap_after_gc_B=%d", connections, v.DetachedSessions, v.SendBufBytes, v.RecvBufBytes, baseline, peak, mem.HeapAlloc)
 }
 
-// Fail the first handshake after OPEN_OK, before the application can observe it.
+// 在收到 OPEN_OK 后、业务层感知会话前，让首次握手失败。
 func TestInterruptedOpenStorm(t *testing.T) {
 	const count = 32
 	s := startServer(t)
@@ -141,7 +141,7 @@ func TestFullSessionQueues(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Drain transport DATA without acknowledging any of it.
+	// 读完传输层收到的所有 DATA，但不发确认。
 	for seq := 1; seq <= s.limits.SendMessages; seq++ {
 		f, err := b.ReadActive(s.ctx, codec)
 		if err != nil || f.Message.Seq != uint64(seq) {
@@ -158,8 +158,7 @@ func TestFullSessionQueues(t *testing.T) {
 		}
 	}
 	until(t, func() bool { return app.Stats().Received == uint64(s.limits.ReceiveMessages) })
-	// Fill the independent pending ring while offline. Both history and the
-	// inbound queue must remain intact through this transition.
+	// 离线时填满独立的待发环形队列。此过程中，重放历史和接收队列都必须保持完整。
 	b.Close()
 	until(t, func() bool { return s.Stats().DetachedSessions == 1 })
 	for range s.limits.SendMessages {

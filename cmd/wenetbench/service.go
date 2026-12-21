@@ -52,7 +52,7 @@ type serviceSession struct {
 }
 
 func (h *service) OnOpen(ctx context.Context, s session.Session) {
-	app := &serviceSession{inbox: newInbox(16), done: make(chan struct{})} // one maximum echo batch
+	app := &serviceSession{inbox: newInbox(16), done: make(chan struct{})} // 容量按单批回显消息的上限设置
 	s.SetContext(app)
 	go func() {
 		defer close(app.done)
@@ -163,7 +163,7 @@ func (h *service) runSession(ctx context.Context, s *benchSession) {
 			break
 		}
 	}
-	// Join the cumulative ACK observers before publishing the receipt.
+	// 等待所有跟踪累计 ACK 的协程退出后再发送回执。
 	<-pushDone
 	echo.finish()
 	r.UploadThrough = r.Upload.prefix
@@ -173,7 +173,7 @@ func (h *service) runSession(ctx context.Context, s *benchSession) {
 	if err != nil {
 		return
 	}
-	// The client closes the session after consuming the receipt.
+	// 客户端处理完回执后会关闭会话。
 	if err := s.Send(play, append([]byte{resultMsg}, data...)); err == nil {
 		_, _ = s.read(play)
 	}
@@ -228,7 +228,7 @@ func serve(ctx context.Context, c serveConfig, ready func([]string), output io.W
 	if err != nil {
 		return err
 	}
-	// Publish the key only after all listeners have bound successfully.
+	// 所有监听器都绑定成功后再发布公钥。
 	var publishErr error
 	serviceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

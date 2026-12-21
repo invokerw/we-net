@@ -11,6 +11,7 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
+// rejectCandidate 只向对端报告协议定义的拒绝原因，本地 I/O 错误交给关闭流程处理。
 func (s *Server) rejectCandidate(ctx context.Context, b *protocol.Binding, err error) {
 	var reason session.Reason
 	if errors.Is(err, wire.ErrInvalidFrame) {
@@ -22,6 +23,8 @@ func (s *Server) rejectCandidate(ctx context.Context, b *protocol.Binding, err e
 	b.Reject(ctx, reason)
 }
 
+// handshake 完成链路协商和 OPEN 或 RESUME 握手。收到匹配的 READY 后提交绑定，
+// 由引擎接管链路并写出 READY_OK。提交前失败则撤销预留、释放名额并关闭链路。
 func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link *admittedLink, scheme string) {
 	committed, resuming := false, false
 	defer func() {

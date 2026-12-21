@@ -1,4 +1,4 @@
-// Package wire encodes and validates plaintext we-net protocol frames.
+// Package wire 负责编码和校验 we-net 的明文协议帧。
 package wire
 
 import (
@@ -21,6 +21,7 @@ const (
 	compressionThreshold = 512
 )
 
+// Compression 指定会话允许的 DATA 压缩算法，每条消息是否压缩由编码器决定。
 type Compression uint8
 
 const (
@@ -30,12 +31,13 @@ const (
 
 var ErrInvalidFrame = errors.New("wire: invalid frame")
 
-// DataCodec holds the parameters fixed for the lifetime of one logical session.
+// DataCodec 保存编解码参数，这些参数在整个逻辑会话期间保持不变。
 type DataCodec struct {
 	maxPlain    int
 	compression Compression
 }
 
+// NewDataCodec 校验双向共用的载荷上限和压缩算法。maxPlain 按压缩前的字节数计算。
 func NewDataCodec(maxPlain int, compression Compression) (*DataCodec, error) {
 	if maxPlain < 1 || maxPlain > MaxPlain {
 		return nil, errors.New("wire: maxPlain outside protocol range")
@@ -48,17 +50,17 @@ func NewDataCodec(maxPlain int, compression Compression) (*DataCodec, error) {
 
 func (c *DataCodec) MaxPlain() int { return c.maxPlain }
 
-// DataBody is the immutable wire representation retained for retransmission.
+// DataBody 保存编码后不可变的 DATA 帧体，供重传时复用。
 type DataBody struct {
 	flags byte
 	body  []byte
 }
 
-// StoredBytes is the capacity retained by the send buffer for this body.
+// StoredBytes 返回发送缓冲区为该帧体保留的容量，单位为字节。
 func (d DataBody) StoredBytes() int { return cap(d.body) }
 
-// EncodeBody takes ownership of a send-buffer message on success. The raw path
-// reuses its payload. The compressed path retains only the length and LZ4 block.
+// EncodeBody 成功后接管发送缓冲区中的消息。未压缩时复用原始载荷，
+// 压缩后只保留原始长度和 LZ4 数据块。
 func (c *DataCodec) EncodeBody(payload []byte) (DataBody, error) {
 	if len(payload) > c.maxPlain {
 		return DataBody{}, session.ErrTooLarge
@@ -76,7 +78,7 @@ func (c *DataCodec) EncodeBody(payload []byte) (DataBody, error) {
 	return data, nil
 }
 
-// AppendFrame emits the retained body with the current ACK for this attempt.
+// AppendFrame 将保留的帧体与本次发送时的 ACK 组装成帧，追加到 dst。
 func (d DataBody) AppendFrame(dst []byte, seq, ack uint64) ([]byte, error) {
 	if seq == 0 {
 		return dst, ErrInvalidFrame
@@ -86,14 +88,14 @@ func (d DataBody) AppendFrame(dst []byte, seq, ack uint64) ([]byte, error) {
 	return append(dst, d.body...), nil
 }
 
-// Received holds an ordered application payload after decoding a DATA frame.
+// Received 保存从 DATA 帧解码得到的消息序号和业务载荷。
 type Received struct {
 	Seq     uint64
 	Payload []byte
 }
 
-// Decode validates the entire decrypted DATA frame before returning its ACK.
-// The returned payload belongs to the caller and is independent of frame.
+// Decode 校验解密后的完整 DATA 帧，通过后才返回其中的 ACK。
+// 返回的载荷归调用方所有，与 frame 不共享存储空间。
 func (c *DataCodec) Decode(frame []byte) (Received, uint64, error) {
 	if len(frame) < headerSize || len(frame) > headerSize+MaxPlain || frame[0] != kindData {
 		return Received{}, 0, ErrInvalidFrame

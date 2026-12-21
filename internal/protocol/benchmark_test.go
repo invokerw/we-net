@@ -10,8 +10,8 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// Each op delivers and acknowledges exactly 16 messages over loopback TCP.
-// Keeping the message count fixed makes single and batch allocations comparable.
+// 每次操作都通过本机 TCP 回环连接交付并确认 16 条消息。
+// 固定消息数量，便于比较逐条发送和批量发送的内存分配情况。
 func BenchmarkOrderedSession(b *testing.B) {
 	for _, tc := range []struct {
 		name        string

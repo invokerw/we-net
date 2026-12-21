@@ -10,8 +10,8 @@ import (
 	"github.com/invokerw/we-net/transport"
 )
 
-// WithServerPublicKey enables strict mode. Every link must use encryption
-// and prove possession of the pinned Ed25519 signing key, including over WSS.
+// WithServerPublicKey 启用严格模式。每条链路都必须加密，服务端须通过签名证明
+// 其持有指定 Ed25519 公钥对应的私钥。WSS 连接也须满足这些要求。
 func WithServerPublicKey(key ed25519.PublicKey) Option {
 	return func(c *Client) error {
 		if len(key) != ed25519.PublicKeySize {
@@ -22,8 +22,8 @@ func WithServerPublicKey(key ed25519.PublicKey) Option {
 	}
 }
 
-// WithTrustedWSS requires the built-in WSS driver with TLS verification.
-// It does not change how the client handles protocol encryption.
+// WithTrustedWSS 要求使用内置 WSS 驱动并开启 TLS 证书验证。
+// 此选项不改变客户端对协议层加密的处理方式。
 func WithTrustedWSS() Option {
 	return func(c *Client) error {
 		c.trustedWSS = true
@@ -31,6 +31,8 @@ func WithTrustedWSS() Option {
 	}
 }
 
+// WithReconnect 设置拨号退避策略。Initial 必须为正，Maximum 不得小于 Initial。
+// 将 StableAfter 设为 0 可在每次断线时重置退避。
 func WithReconnect(p ReconnectPolicy) Option {
 	return func(c *Client) error {
 		if p.Initial <= 0 || p.Maximum < p.Initial || p.StableAfter <= 0 {
@@ -41,6 +43,7 @@ func WithReconnect(p ReconnectPolicy) Option {
 	}
 }
 
+// WithLimits 设置客户端每个会话的本地队列容量，不改变服务端的配置。
 func WithLimits(l Limits) Option {
 	return func(c *Client) error {
 		if err := l.Validate(); err != nil {
@@ -51,6 +54,7 @@ func WithLimits(l Limits) Option {
 	}
 }
 
+// WithTLSConfig 为内置 WSS 驱动复制一份 TLS 配置。自定义驱动仍使用自己的配置。
 func WithTLSConfig(cfg *tls.Config) Option {
 	return func(c *Client) error {
 		if cfg == nil {
@@ -61,6 +65,7 @@ func WithTLSConfig(cfg *tls.Config) Option {
 	}
 }
 
+// WithLogger 设置客户端及其会话引擎共用的日志记录器，默认使用 slog.Default()。
 func WithLogger(l *slog.Logger) Option {
 	return func(c *Client) error {
 		if l == nil {
@@ -71,8 +76,8 @@ func WithLogger(l *slog.Logger) Option {
 	}
 }
 
-// WithDriver installs an ordered transport driver, overriding the built-in for
-// its scheme. A custom WSS driver is responsible for its own TLS configuration.
+// WithDriver 注册有序传输驱动，覆盖同一协议的内置驱动。
+// 自定义 WSS 驱动需自行配置 TLS。
 func WithDriver(d transport.Driver) Option {
 	return func(c *Client) error {
 		if d == nil {

@@ -10,8 +10,8 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// The benchmark consumer controls its own pacing. An unbuffered client inbox
-// lets a paused consumer apply backpressure to the protocol receive queue.
+// 压测中的消费方自行控制处理速度。客户端用无缓冲通道接收消息，
+// 让消费方暂停时产生的背压传递到协议层接收队列。
 type inbox struct {
 	client.BuiltinHandler
 	messages chan []byte
@@ -27,15 +27,15 @@ type benchAPI interface {
 type benchSession struct {
 	benchAPI
 	*inbox
-	measured sync.Mutex // pairs each concurrent traffic producer's send with its queue count
+	measured sync.Mutex // 保证并发发送时，每次发送都能读到与之对应的累计入队数
 }
 
 func newBenchSession(s session.Session, q *inbox) *benchSession {
 	return &benchSession{benchAPI: s.(benchAPI), inbox: q}
 }
 
-// Only traffic producers send concurrently. Setup precedes them, and the
-// finish and receipt records follow their join.
+// 只有生成压测流量的协程会并发发送消息。先完成初始化再启动这些协程，
+// 等它们全部退出后再发送结束消息和回执。
 func (s *benchSession) sendMeasured(ctx context.Context, msgs [][]byte) (uint64, error) {
 	s.measured.Lock()
 	defer s.measured.Unlock()

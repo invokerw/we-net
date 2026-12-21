@@ -13,7 +13,7 @@ import (
 	"github.com/invokerw/we-net/server"
 )
 
-// The monitor has its own session so slow business consumers cannot stall it.
+// 监控端使用独立会话，避免业务消费过慢阻塞监控。
 func probe(ctx context.Context, s *benchSession) (v snapshot, err error) {
 	if err = s.Send(ctx, []byte{probeMsg}); err == nil {
 		err = receiveJSON(ctx, s, sampleMsg, &v)

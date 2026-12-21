@@ -11,8 +11,8 @@ import (
 	"sync"
 )
 
-// ParseEndpoint parses scheme://host:port[/path]. Ports are numeric and IPv6
-// literals use brackets. A zero port lets the listener choose an available port.
+// ParseEndpoint 解析格式为 scheme://host:port[/path] 的端点地址。
+// 端口必须为数字，IPv6 地址须用方括号括起。端口为 0 时，由监听器选择可用端口。
 func ParseEndpoint(endpoint string) (*url.URL, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme == "" || u.User != nil || u.Host == "" || u.ForceQuery || u.RawQuery != "" || strings.Contains(endpoint, "#") {
@@ -28,7 +28,7 @@ func ParseEndpoint(endpoint string) (*url.URL, error) {
 	return u, nil
 }
 
-// Registry resolves endpoints to registered drivers. Its zero value is ready for use.
+// Registry 根据端点地址查找已注册的驱动，零值可直接使用。
 type Registry struct {
 	mu      sync.RWMutex
 	drivers map[string]Driver
@@ -36,7 +36,7 @@ type Registry struct {
 
 var schemePattern = regexp.MustCompile(`^[a-z][a-z0-9+.\-]*$`)
 
-// Register adds a driver under its lowercase URL scheme.
+// Register 以驱动的小写 URL 协议名注册驱动。
 func (r *Registry) Register(driver Driver) error {
 	if driver == nil {
 		return errors.New("transport: nil driver")
@@ -57,7 +57,7 @@ func (r *Registry) Register(driver Driver) error {
 	return nil
 }
 
-// Lookup selects the driver for an endpoint.
+// Lookup 查找端点对应的驱动。
 func (r *Registry) Lookup(endpoint string) (Driver, error) {
 	u, err := ParseEndpoint(endpoint)
 	if err != nil {

@@ -8,8 +8,7 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// Apply the frame only while this binding owns the session. Recheck ownership
-// on wakeup if we have to wait for replay completion.
+// 只有当前绑定仍然有效时才能处理该帧。若需等待补发完成，唤醒后须再次检查绑定。
 func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 	e.mu.Lock()
 	if e.active != b || e.state == session.StateClosed {
@@ -17,8 +16,8 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 		return false
 	}
 	f := frame.Control
-	// A forward gap fences the whole frame, including its piggybacked ACK.
-	// A legacy Gap request also requires a fresh, two-sided resume.
+	// 收到跳号的 DATA 时丢弃整帧，包括捎带的 ACK。
+	// 收到旧版 Gap 请求时也要重新发起双向恢复。
 	seq := frame.Message.Seq
 	gap := f.Kind == wire.Data && seq > e.rx.received && seq-e.rx.received > 1
 	legacyGap := f.Kind == wire.ACK && f.Flags == wire.Gap && f.Ack >= e.tx.ack && f.Ack <= b.sent
@@ -28,7 +27,7 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 		b.stop()
 		return false
 	}
-	// Validate both boundaries before a piggybacked ACK can release storage.
+	// 先校验两个方向的补发边界，再按捎带的 ACK 释放存储空间。
 	badDone := f.Kind == wire.ResumeDone && (e.state != session.StateRecovering || b.peerDone ||
 		f.Epoch != b.epoch || f.Ack != b.replayEnd || e.rx.received != b.peerReplayEnd)
 	newData := f.Kind == wire.Data && e.state == session.StateRecovering && seq > b.peerReplayEnd
@@ -38,8 +37,8 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 		return false
 	}
 	if newData {
-		// An ordered peer can receive our DONE and send DATA before the local
-		// write returns. Wait for that write to commit or the binding to retire.
+		// 本端写调用返回前，对端就可能已收到 DONE 并发来 DATA。
+		// 等待本次写入提交或当前绑定失效。
 		changed := e.lifecycle.changed.watch()
 		e.mu.Unlock()
 		<-changed
@@ -49,8 +48,8 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 			return false
 		}
 	}
-	// A full queue still admits controls and duplicates. Only the next new
-	// DATA can overflow. Snapshot before discard and log outside the lock.
+	// 接收队列已满时仍可处理控制帧和重复消息，只有下一条新 DATA 才可能触发溢出。
+	// 清空队列前先保存快照，释放锁后再写日志。
 	if f.Kind == wire.Data && seq > e.rx.received && e.rx.queued == len(e.rx.ring) {
 		logger, state, rx := e.logger, e.state, e.rx.received
 		queued, capacity := e.rx.queued, len(e.rx.ring)

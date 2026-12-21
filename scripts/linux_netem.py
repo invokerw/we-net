@@ -81,7 +81,7 @@ def check_delivery(report, endpoint):
 
 
 def run_case(binary, output, profile, transport, parent_ns):
-    # Never change a qdisc before verifying that unshare created a fresh namespace.
+    # 确认 unshare 已新建网络命名空间后，才能修改队列规则（qdisc）。
     if os.readlink("/proc/self/ns/net") == parent_ns or [n for _, n in socket.if_nameindex()] != ["lo"]:
         raise RuntimeError("expected a new network namespace with only loopback")
     subprocess.run(["ip", "link", "set", "dev", "lo", "up"], check=True)
@@ -123,7 +123,7 @@ def main():
     if args.child:
         run_case(binary, output, *args.child)
         return
-    # A separate namespace per case also isolates the kernel counters between runs.
+    # 每个测试用例使用独立的网络命名空间，确保各次运行的内核计数器互不影响。
     prefix = ["unshare", "--net"]
     if os.geteuid() != 0:
         prefix += ["--user", "--map-root-user"]

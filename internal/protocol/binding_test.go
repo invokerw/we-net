@@ -145,7 +145,7 @@ func testBindings(t *testing.T, key ed25519.PrivateKey) {
 			if f, err := cb.ReadCandidate(ctx, wire.ReadyOK); !errors.Is(err, wire.ErrInvalidFrame) || f.Ack != 0 {
 				t.Fatal("active frame in handshake", err)
 			}
-			// CLOSE carries the terminal reason even on KCP, which has no FIN.
+			// 即使 KCP 没有 FIN，CLOSE 帧也能传递会话最终关闭的原因。
 			if err := sb.WriteControl(ctx, wire.Control{Kind: wire.Close, Reason: session.ProtocolError, Ack: 6}); err != nil {
 				t.Fatal(err)
 			}

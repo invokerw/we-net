@@ -63,7 +63,7 @@ func TestV7CandidateLengths(t *testing.T) {
 		if err != nil || len(b) != tc.size {
 			t.Fatalf("kind %x length %d, err %v", tc.candidate.Kind, len(b), err)
 		}
-		// Reject legacy credentials and the v5 OPEN and OPEN_OK fields.
+		// 拒绝旧版凭据以及 v5 的 OPEN 和 OPEN_OK 字段。
 		for _, suffix := range [][]byte{{0, 0}, {0, 1, 'x'}, {3, 0, 0, 32, 0}, {1, 0, 0, 32, 0, 0, 0, 0, 0}} {
 			if _, err := DecodeControl(append(b, suffix...)); !errors.Is(err, ErrInvalidFrame) {
 				t.Fatalf("kind %x accepted legacy suffix %x", tc.candidate.Kind, suffix)

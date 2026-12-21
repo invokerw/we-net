@@ -10,7 +10,7 @@ import (
 	"github.com/invokerw/we-net/server"
 )
 
-// Eight sub-buckets per power of two. Report the upper bound in microseconds.
+// 以 2 的相邻整数次幂为区间边界，每个区间分为 8 个子桶。按微秒报告子桶上界。
 type histogram map[int]uint64
 
 func (h histogram) add(d time.Duration) {

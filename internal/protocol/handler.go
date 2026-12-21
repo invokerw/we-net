@@ -8,7 +8,7 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// IsNilHandler also detects typed nils passed to an endpoint constructor.
+// IsNilHandler 也能识别传给端点构造函数的带类型的 nil 值。
 func IsNilHandler(h session.EventHandler) bool {
 	v := reflect.ValueOf(h)
 	switch v.Kind() {
@@ -20,12 +20,11 @@ func IsNilHandler(h session.EventHandler) bool {
 	return false
 }
 
-// Callback contexts and their children identify drains that could wait on
-// their own OnMessage return. The same context survives link replacement.
+// 通过回调上下文及其子上下文，判断排空队列时是否可能等待当前 OnMessage 自身返回。
+// 更换链路后继续使用同一个上下文。
 type handlerSessionKey struct{}
 
-// Run owns the application receive queue from the first binding
-// to the end of the logical session.
+// Run 从首次绑定链路起负责消费业务接收队列，直到逻辑会话结束。
 func (d *Dispatcher) Run(s session.Session, h session.EventHandler) {
 	e := d.engine
 	<-d.started
@@ -35,8 +34,8 @@ func (d *Dispatcher) Run(s session.Session, h session.EventHandler) {
 	close(d.handlerReady)
 	var cause error
 	for {
-		// The queue reports the protocol close reason. The lifetime context is
-		// separately cancelled on close to interrupt an in-progress OnMessage.
+		// 从接收队列获取协议层的关闭原因。关闭会话时另行取消会话上下文，
+		// 以便中断正在执行的 OnMessage。
 		msg, err := e.Recv(context.Background())
 		if err != nil {
 			if err != session.Normal {
@@ -58,8 +57,8 @@ func (d *Dispatcher) Run(s session.Session, h session.EventHandler) {
 			e.mu.Unlock()
 			break
 		}
-		// An admitted message can still be running when its link is replaced.
-		// Track successful processing for the lifetime of the logical session.
+		// 更换链路时，已入队的消息可能仍在处理。
+		// 因此要在整个逻辑会话内持续记录已成功处理到的序号。
 		e.rx.handled = msg.Seq
 		if b := e.active; e.state == session.StateRecovering && e.rx.handled == b.peerReplayEnd {
 			wake(b.writer)
@@ -72,7 +71,7 @@ func (d *Dispatcher) Run(s session.Session, h session.EventHandler) {
 	h.OnClose(s, cause)
 }
 
-// Discard releases events and data for a session closed before publication.
+// Discard 在会话交付给业务层前就已关闭时，释放该会话的事件和数据。
 func (d *Dispatcher) Discard() {
 	d.handler = session.BuiltinHandler{}
 	close(d.handlerReady)
