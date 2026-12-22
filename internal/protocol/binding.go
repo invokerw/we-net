@@ -18,10 +18,8 @@ type Binding struct {
 }
 
 // Offer 保存握手参数，在加密链路上需通过认证。协议版本由握手头固定。
-// 使用 WSS 时，会话还与外层 TLS 传输绑定。
 type Offer struct {
 	secure.Hello
-	WSS bool
 }
 
 // DataCodec 根据服务端 HELLO 中的配置创建双向共用的数据编解码器。
@@ -35,7 +33,7 @@ func (o Offer) DataCodec() (*wire.DataCodec, error) {
 
 // CheckResume 在客户端提交令牌前、服务端预留链路前检查恢复参数。
 func (o Offer) CheckResume(next Offer) error {
-	if o.Encrypted != next.Encrypted || o.WSS != next.WSS {
+	if o.Encrypted != next.Encrypted {
 		return session.EncryptionMismatch
 	}
 	if o.Hello != next.Hello {
@@ -58,7 +56,7 @@ func ClientBinding(ctx context.Context, link transport.Link, scheme string, poli
 		link.Close()
 		return nil, err
 	}
-	return &Binding{channel: channel, Hello: h, WSS: scheme == transport.SchemeWSS}, nil
+	return &Binding{channel: channel, Offer: Offer{Hello: h}}, nil
 }
 
 // ServerBinding 发送服务端握手参数。配置了密钥池时先完成换钥，再接收会话请求。
@@ -75,7 +73,7 @@ func ServerBinding(ctx context.Context, link transport.Link, scheme string, pool
 		link.Close()
 		return nil, err
 	}
-	return &Binding{channel: channel, Hello: h, WSS: scheme == transport.SchemeWSS}, nil
+	return &Binding{channel: channel, Offer: Offer{Hello: h}}, nil
 }
 
 func (b *Binding) Close() error { return b.channel.Close() }

@@ -227,7 +227,7 @@ func TestRekeyAndReplayAfterInvalidTag(t *testing.T) {
 	exchange(t, ctx, s, peer, 2)
 }
 
-func TestWSSSessionRejectsPlainTCPResume(t *testing.T) {
+func TestWSSSessionResumesOverPlainTCP(t *testing.T) {
 	cert := httptest.NewTLSServer(nil)
 	defer cert.Close()
 	roots := x509.NewCertPool()
@@ -249,33 +249,41 @@ func TestWSSSessionRejectsPlainTCPResume(t *testing.T) {
 	if _, err := strict.Connect(ctx); !errors.Is(err, session.EncryptionMismatch) {
 		t.Fatal("verified TLS bypassed strict mode", err)
 	}
-	c, err := New(svc.endpoints["wss"], BuiltinHandler{}, tlsOption)
+	// 分别执行 WSS 的 OPEN 和 TCP 的 RESUME，共用同一个逻辑会话，避免自动重拨原地址。
+	observed := &observations{events: make(chan string, 8)}
+	first, err := New(svc.endpoints["wss"], observed, tlsOption)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close(ctx)
-	s, err := c.Connect(ctx)
+	next, err := New(svc.endpoints["tcp"], observed)
 	if err != nil {
 		t.Fatal(err)
 	}
+	l := new(logicalSession)
+	if err := first.attempt(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	defer l.engine.Close(ctx)
+	s := l.engine.Session()
+	id := s.ID()
+	go l.events.Run(s, observed)
 	peer := receiveSession(t, ctx, svc.h)
-	// 模拟持有恢复令牌但跳过客户端校验的候选连接。
-	l, err := tcp.New().Dial(ctx, svc.endpoints["tcp"])
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	b, err := protocol.ClientBinding(ctx, l, "tcp", &secure.ClientPolicy{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = b.WriteControl(ctx, wire.Control{Kind: wire.Resume, SID: s.ID(), Token: c.current.token}); err != nil {
-		t.Fatal(err)
-	}
-	if f, err := b.ReadCandidate(ctx, wire.Reject); err != nil || f.Reason != session.EncryptionMismatch {
-		t.Fatal("cross-transport takeover", f.Reason, err)
-	}
+	waitEvent(t, ctx, observed.events, "OnOpen")
 	exchange(t, ctx, s, peer, 1)
+	exchange(t, ctx, peer, observed.get(s), 1)
+
+	l.engine.Detach()
+	waitEvent(t, ctx, observed.events, "OnDisconnect")
+	if err := next.attempt(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, ctx, observed.events, "OnReconnect")
+	waitEvent(t, ctx, observed.events, "OnResumeComplete")
+	if l.engine.Session() != s || s.ID() != id || peer.ID() != id || svc.h.calls.Load() != 1 {
+		t.Fatal("TCP resume replaced the original session")
+	}
+	exchange(t, ctx, s, peer, 2)
+	exchange(t, ctx, peer, observed.get(s), 2)
 }
 
 func TestChangedHelloBeforeResumeToken(t *testing.T) {
