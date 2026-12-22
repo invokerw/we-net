@@ -21,42 +21,39 @@ type outbound struct {
 func (e *Engine) nextWrite(b *activeBinding) (outbound, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for e.active == b {
-		if ctrl := b.nextControl(); ctrl.Kind != 0 {
-			ctrl.Ack = e.rx.received
-			b.carried(e.rx.received, time.Now())
-			return outbound{control: ctrl}, true
-		}
-		if b.sent == e.tx.last || (e.state == session.StateRecovering && b.sent >= b.replayEnd) {
-			return outbound{}, true
-		}
-		seq := b.sent + 1
-		item := e.tx.lookup(seq)
-		if item.preparing {
-			return outbound{}, true
-		}
-		if !item.prepared {
-			item.refs++
-			item.preparing = true
-			return outbound{item: item, prepare: true}, true
-		}
-		if !b.takeDataSlot() {
-			continue
-		}
-		now := time.Now()
-		item.refs++
-		retry := seq <= e.tx.tried
-		if !retry {
-			e.tx.startWrite(item)
-		}
-		b.sent = seq
-		if b.rtoStart.IsZero() {
-			b.resetRTO(now)
-		}
-		b.carried(e.rx.received, now)
-		return outbound{item: item, ack: e.rx.received, retry: retry}, true
+	if e.active != b {
+		return outbound{}, false
 	}
-	return outbound{}, false
+	if ctrl := b.nextControl(); ctrl.Kind != 0 {
+		ctrl.Ack = e.rx.received
+		b.carried(e.rx.received, time.Now())
+		return outbound{control: ctrl}, true
+	}
+	if b.sent == e.tx.last || (e.state == session.StateRecovering && b.sent >= b.replayEnd) {
+		return outbound{}, true
+	}
+	seq := b.sent + 1
+	item := e.tx.lookup(seq)
+	if item.preparing {
+		return outbound{}, true
+	}
+	if !item.prepared {
+		item.refs++
+		item.preparing = true
+		return outbound{item: item, prepare: true}, true
+	}
+	now := time.Now()
+	item.refs++
+	retry := seq <= e.tx.tried
+	if !retry {
+		e.tx.startWrite(item)
+	}
+	b.sent = seq
+	if b.rtoStart.IsZero() {
+		b.resetRTO(now)
+	}
+	b.carried(e.rx.received, now)
+	return outbound{item: item, ack: e.rx.received, retry: retry}, true
 }
 
 // carried 记录本次出站帧已携带的接收进度，取消对应的延迟 ACK。

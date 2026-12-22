@@ -112,35 +112,6 @@ func (b *activeBinding) readLoop() {
 	}
 }
 
-// 每次写 DATA 都要组装一帧并生成密文。记录大小上限和进程内共享的写入名额
-// 共同限制 I/O 阻塞时的内存占用。每个绑定另有独立的控制帧写入名额。
-var dataWriteSlots = make(chan struct{}, 64)
-
-// takeDataSlot 在持有会话锁时调用。控制帧可打断等待。
-// 首次写出前需要再次确认当前绑定仍然有效。
-func (b *activeBinding) takeDataSlot() bool {
-	select {
-	case dataWriteSlots <- struct{}{}:
-		return true
-	default:
-	}
-	e := b.engine
-	e.mu.Unlock()
-	select {
-	case dataWriteSlots <- struct{}{}:
-		e.mu.Lock()
-		if e.active == b && e.state != session.StateClosed {
-			return true
-		}
-		<-dataWriteSlots
-		return false
-	case <-b.writer:
-	case <-b.ctx.Done():
-	}
-	e.mu.Lock()
-	return false
-}
-
 // writeLoop 串行写出握手应答、控制帧和 DATA。实际 I/O 在会话锁外执行，
 // 写入结束后再检查绑定是否仍有效，避免旧链路的结果影响新链路。
 func (b *activeBinding) writeLoop() {
@@ -164,7 +135,6 @@ func (b *activeBinding) writeLoop() {
 			e.prepare(b, job)
 		case job.item != nil:
 			err := b.link.WriteData(b.ctx, job.item.body, job.item.seq, job.ack)
-			<-dataWriteSlots
 			e.finishWrite(b, job, err)
 			if err != nil {
 				e.disconnect(b, err)

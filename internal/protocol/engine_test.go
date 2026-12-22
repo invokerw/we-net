@@ -233,44 +233,64 @@ func TestContinuousWritesWithoutACK(t *testing.T) {
 	})
 }
 
-func TestPendingUntilWriteSlotAvailable(t *testing.T) {
+func TestBlockedWritesDoNotBlockOtherSessions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		// 在虚拟时钟环境内创建信号量，让 Wait 能检测到阻塞的写操作。
-		original := dataWriteSlots
-		dataWriteSlots = make(chan struct{}, 1)
-		defer func() { dataWriteSlots = original }()
+		// 让 64 条慢链路同时阻塞在 WriteData，覆盖原来的进程级并发上限。
+		for range 64 {
+			slow := testEngine(t, session.DefaultLimits(), wire.None)
+			defer slow.Detach()
+			link := newTap()
+			link.gate = make(chan struct{})
+			startTap(t, slow, link, 0)
+			if _, err := slow.TrySend(nil); err != nil {
+				t.Fatal(err)
+			}
+			link.want(t, wire.Data, 1, 0, 0)
+		}
+
+		e := testEngine(t, session.DefaultLimits(), wire.None)
+		defer e.Close(t.Context())
+		p := newTap()
+		startTap(t, e, p, 0)
+		if _, err := e.TrySend(nil); err != nil {
+			t.Fatal(err)
+		}
+		p.want(t, wire.Data, 1, 0, 0)
+		p.ack(1, 0)
+		if s := e.Stats(); s.Sent != 1 || s.Acked != 1 {
+			t.Fatal(s)
+		}
+	})
+}
+
+func TestControlBeforePendingDataAfterBlockedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
 		limits := session.DefaultLimits()
 		limits.SendMessages = 1
 		e := testEngine(t, limits, wire.None)
 		defer e.Close(t.Context())
 		p := newTap()
+		p.gate = make(chan struct{})
 		startTap(t, e, p, 0)
 		if _, err := e.TrySend([]byte{1}); err != nil {
 			t.Fatal(err)
 		}
 		p.want(t, wire.Data, 1, 0, 0)
-		dataWriteSlots <- struct{}{}
 		if _, err := e.TrySend([]byte{2}); err != nil {
 			t.Fatal(err)
 		}
-		p.quiet(t)
 		p.inject(wire.Control{Kind: wire.Ping, PingID: 7})
-		p.want(t, wire.ACK, 0, 0, 0)
-		p.want(t, wire.Pong, 0, 0, 0)
+		p.quiet(t)
 		if _, err := e.TrySend(nil); err != session.ErrWouldBlock {
 			t.Fatal(err)
 		}
-		e.Detach()
 		if cur := e.Cursors(); cur != (Cursors{TxLast: 2, TxTried: 1}) {
 			t.Fatal(cur)
 		}
-		<-dataWriteSlots
-		q := newTap()
-		resumeTap(t, e, q, 2, 0, 0)
-		q.want(t, wire.Data, 1, 0, 0)
-		q.want(t, wire.ResumeDone, 0, 0, 0)
-		q.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2, Ack: 1})
-		q.want(t, wire.Data, 2, 0, 0)
+		close(p.gate)
+		p.want(t, wire.ACK, 0, 0, 0)
+		p.want(t, wire.Pong, 0, 0, 0)
+		p.want(t, wire.Data, 2, 0, 0)
 	})
 }
 
