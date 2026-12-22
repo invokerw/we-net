@@ -89,7 +89,7 @@ func testBindings(t *testing.T, key ed25519.PrivateKey) {
 			}
 			writes := first.writes
 			if scheme == "kcp" {
-				if len(writes) == 0 || len(writes[0]) != 576 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 8, 4}) {
+				if len(writes) == 0 || len(writes[0]) != 576 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 9, 4}) {
 					t.Fatal("missing KCP START")
 				}
 				writes = writes[1:]
@@ -98,7 +98,7 @@ func testBindings(t *testing.T, key ed25519.PrivateKey) {
 				if len(first.hello) != 50 || len(writes) != 1 || !bytes.Equal(writes[0], frame) {
 					t.Fatal("expected only a plaintext OPEN")
 				}
-			} else if len(first.hello) != 568 || len(writes) != 2 || len(writes[0]) != 388 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 8, 2}) || len(writes[1]) != len(frame)+16 || bytes.Contains(writes[1], frame) {
+			} else if len(first.hello) != 568 || len(writes) != 2 || len(writes[0]) != 388 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 9, 2}) || len(writes[1]) != len(frame)+16 || bytes.Contains(writes[1], frame) {
 				t.Fatal("expected KEY_REQ followed by encrypted OPEN")
 			}
 			offer, err := sb.ReadCandidate(ctx, wire.Open, wire.Resume)
@@ -139,7 +139,7 @@ func testBindings(t *testing.T, key ed25519.PrivateKey) {
 			if f, err := sb.ReadActive(ctx, serverData); !errors.Is(err, wire.ErrInvalidFrame) || f.Control.Ack != 0 {
 				t.Fatal("candidate in active state", err)
 			}
-			if err := sb.WriteControl(ctx, wire.Control{Kind: wire.ACK, Ack: 10}); err != nil {
+			if err := sb.WriteControl(ctx, wire.Control{Kind: wire.Ping, PingID: 1, Ack: 10}); err != nil {
 				t.Fatal(err)
 			}
 			if f, err := cb.ReadCandidate(ctx, wire.ReadyOK); !errors.Is(err, wire.ErrInvalidFrame) || f.Ack != 0 {

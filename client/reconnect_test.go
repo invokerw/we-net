@@ -176,7 +176,11 @@ func TestRetryTiming(t *testing.T) {
 				// 持续读取控制帧，让探测和正常关闭流程都能继续。
 				for {
 					f, err := b.ReadActive(ctx, nil)
-					if err != nil || f.Control.Kind == wire.Close {
+					if err != nil {
+						return
+					}
+					if f.Control.Kind == wire.Close {
+						_ = b.WriteControl(ctx, wire.Control{Kind: wire.CloseOK})
 						return
 					}
 					if f.Control.Kind == wire.ResumeDone {
@@ -440,7 +444,9 @@ func TestInitialResumeGoneReopens(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				_, _ = b.ReadActive(ctx, nil)
+				if f, err := b.ReadActive(ctx, nil); err == nil && f.Control.Kind == wire.Close {
+					_ = b.WriteControl(ctx, wire.Control{Kind: wire.CloseOK})
+				}
 			}()
 			return local, nil
 		}}

@@ -75,26 +75,58 @@ func (e *Engine) Stop(reason session.Reason) {
 	e.terminate(reason)
 }
 
+// beginDrain 固定发送队列的末尾。写协程写完最后一条 DATA 后发出 CLOSE。
+func (e *Engine) beginDrain(reason session.Reason) {
+	e.drainReason = reason
+	e.tx.changed.wake()
+	if e.active != nil {
+		wake(e.active.writer)
+	} else if reason == session.Shutdown || e.tx.ack == e.tx.last {
+		e.terminate(reason)
+	}
+}
+
+// waitDrain 等待 CLOSE_OK 或会话终止。普通 ACK 只释放历史，不能完成关闭握手。
+func (e *Engine) waitDrain(ctx context.Context, last uint64, mayYield bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for e.state != session.StateClosed {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// 已尝试写出的消息可直接补发。首次写出可能依赖当前回调返回后才能交换 DONE。
+		if mayYield && last > e.tx.tried && (e.state == session.StateDetached || e.state == session.StateResuming ||
+			(e.state == session.StateRecovering && e.rx.handled < e.active.peerReplayEnd)) {
+			return session.ErrWouldBlock
+		}
+		changed := e.lifecycle.changed.watch()
+		e.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+		}
+		e.mu.Lock()
+	}
+	if e.tx.ack < last || e.reason == session.ProtocolError {
+		return e.reason
+	}
+	return nil
+}
+
 // Freeze 在停服时禁止新消息入队，返回最后一条已入队消息的序号，供 Drain 使用。
 // 若没有活动链路，或排空期间链路断开，会话立即结束，不再尝试恢复。
 func (e *Engine) Freeze() uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.drainReason = session.Shutdown
-	e.tx.changed.wake()
-	if e.active == nil {
-		e.terminate(session.Shutdown)
-	}
+	e.beginDrain(session.Shutdown)
 	return e.tx.last
 }
 
-// Drain 等待对端累计确认到 Freeze 返回的 last。last 为 0 时直接关闭会话。
-// ctx 只限制等待 ACK 的时间。即使等待失败，仍以 Shutdown 结束会话并等待链路退出。
+// Drain 等待对端通过 CLOSE_OK 确认到 Freeze 返回的 last。
+// ctx 只限制排空时间。即使等待失败，仍以 Shutdown 结束会话并等待链路退出。
 // 返回值来自 End，不能据此判断对端是否确认了全部消息。
 func (e *Engine) Drain(ctx context.Context, last uint64) error {
-	if last != 0 {
-		_ = e.WaitAck(ctx, last)
-	}
+	_ = e.waitDrain(ctx, last, false)
 	// 即使调用方等待排空的时间已用尽，也要给写协程留出发送 CLOSE 的时间。
 	// 立即关闭套接字会让对端收不到停服通知。
 	return e.End(context.Background(), session.Shutdown)

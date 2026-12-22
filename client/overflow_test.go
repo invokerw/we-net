@@ -59,7 +59,7 @@ func TestServerOverflowRevokesSession(t *testing.T) {
 			if err := s.Send(ctx, []byte("first-private-message")); err != nil {
 				t.Fatal(err)
 			}
-			awaitAck(t, ctx, s.(session.Diagnostics), 1)
+			// 有序链路保证第一条先入队，第二条触发过载。CLOSE 会携带第一条的确认。
 			if err := s.Send(ctx, []byte("next-private-message")); err != nil {
 				t.Fatal(err)
 			}

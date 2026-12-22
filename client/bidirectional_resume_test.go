@@ -99,14 +99,14 @@ func newResumePair(t *testing.T, ctx context.Context, filter func(context.Contex
 	// 超过默认接收容量，协议也没有流控信号来限制发送速度。
 	sendRange(t, ctx, local, 0, clientPrefix, 1)
 	recvRange(t, ctx, remote, 0, clientPrefix, 1)
-	awaitAck(t, ctx, local, clientPrefix)
 	for i := 0; i < serverPrefix; {
 		n := min(32, serverPrefix-i)
 		sendRange(t, ctx, remote, i, n, 2)
 		recvRange(t, ctx, local, i, n, 2)
 		i += n
 	}
-	awaitAck(t, ctx, remote, serverPrefix)
+	// 下行 DATA 已捎带上行确认。另一方向允许在重连的 READY 中首次确认。
+	awaitAck(t, ctx, local, clientPrefix)
 	return &resumePair{c, svc, r, local, remote, observed.events}
 }
 func (p *resumePair) assertReports(t *testing.T, link, clientRx, serverRx int) {
@@ -136,7 +136,7 @@ func (p *resumePair) assertData(t *testing.T, link int, up, down []uint64) {
 	}
 }
 
-// 两个方向各自发出的首个独立 ACK，其确认序号都必须超过 READY 中已报告的接收游标。
+// 两个方向都在 READY 交换时报告接收进度，后续只捎带确认。
 func (p *resumePair) assertReadyProgress(t *testing.T, link int, clientRx, serverRx uint64) {
 	t.Helper()
 	for _, dir := range []struct {
@@ -147,10 +147,8 @@ func (p *resumePair) assertReadyProgress(t *testing.T, link int, clientRx, serve
 		if got := p.r.observed(link, dir.up, dir.kind); len(got) != 1 || got[0].ack != dir.rx || got[0].flags != 0 {
 			t.Fatalf("link %d: expected %x with ack=%d, got %v", link, dir.kind, dir.rx, got)
 		}
-		for _, f := range p.r.observed(link, dir.up, wire.ACK) {
-			if f.ack <= dir.rx {
-				t.Fatalf("redundant initial ACK after %x: %+v", dir.kind, f)
-			}
+		if got := p.r.observed(link, dir.up, 0x11); len(got) != 0 {
+			t.Fatalf("link %d: unexpected standalone ACK after %x: %v", link, dir.kind, got)
 		}
 	}
 }
@@ -178,7 +176,7 @@ func TestBidirectionalResume(t *testing.T) {
 		{"new_during_ready", 3, 1, 5, false}, {"gap_at_server", 1, 0, 0, true}, {"gap_at_client", 0, 1, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
 			defer cancel()
 			atReady, release := make(chan struct{}), make(chan struct{})
 			p := newResumePair(t, ctx, func(linkCtx context.Context, f traceFrame, b []byte) bool {
@@ -288,7 +286,7 @@ func TestReceiveQueueFullEndsClientSession(t *testing.T) {
 	if err := r.Send(ctx, []byte{1}); err != nil {
 		t.Fatal(err)
 	}
-	awaitAck(t, ctx, r, 1)
+	waitTrace(t, ctx, "client queue full", func() bool { return obs.get(s).Stats().Received == 1 })
 	if err := r.Send(ctx, []byte{2}); err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +308,8 @@ func TestReceiveQueueFullEndsClientSession(t *testing.T) {
 func TestResumeCompleteWaitsForBothHandlers(t *testing.T) {
 	for _, interrupt := range []bool{false, true} {
 		t.Run(fmt.Sprintf("interrupt_%t", interrupt), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			// 双方的回调都被阻塞，等待定时心跳捎带 ACK。
+			ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
 			defer cancel()
 			p := newResumePair(t, ctx, func(_ context.Context, f traceFrame, _ []byte) bool {
 				return !missingOnFirst(f)
@@ -384,7 +383,7 @@ func TestResumeCompleteWaitsForBothHandlers(t *testing.T) {
 // 本端成功写出 DONE 并不能保证对端已经读到它。
 // 在只有客户端进入 Active、其待发 DATA 尚未到达服务端时断开链路。
 func TestResumeDoneLostAfterLocalCompletion(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
 	defer cancel()
 	p := newResumePair(t, ctx, func(linkCtx context.Context, f traceFrame, _ []byte) bool {
 		if f.link == 2 && f.up && f.kind == wire.ResumeDone {
@@ -396,7 +395,7 @@ func TestResumeDoneLostAfterLocalCompletion(t *testing.T) {
 	sendRange(t, ctx, p.remote, serverPrefix, 1, 2)
 	p.waitMissing(t, ctx, 0, 1)
 	p.r.cut(1)
-	awaitAck(t, ctx, p.remote, serverPrefix+1)
+	waitTrace(t, ctx, "client received replay", func() bool { return p.local.Stats().Received == serverPrefix+1 })
 	const deferred = 4
 	sendRange(t, ctx, p.local, clientPrefix, deferred, 1)
 	sendRange(t, ctx, p.remote, serverPrefix+1, deferred, 2)
@@ -538,7 +537,7 @@ func TestResumeInterruptedWrite(t *testing.T) {
 }
 
 func TestResumePendingSendDuringOffer(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
 	defer cancel()
 	offer, release := make(chan struct{}), make(chan struct{})
 	p := newResumePair(t, ctx, func(linkCtx context.Context, f traceFrame, _ []byte) bool {

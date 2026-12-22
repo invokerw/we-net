@@ -19,21 +19,19 @@ const (
 	Reject     Kind = 0x07
 	Close      Kind = 0x0f
 	Data       Kind = kindData
-	ACK        Kind = 0x11
 	Ping       Kind = 0x12
 	Pong       Kind = 0x13
 	ResumeDone Kind = 0x14
+	CloseOK    Kind = 0x15
 )
-const (
-	Gap            byte = 2
-	maxControlBody      = 4096
-)
+
+const maxControlBody = 4096
 
 // Control 按主机字节序保存一个控制帧的字段。
 // 序列化时只写入 Kind 所指定的帧类型需要的字段。
 type Control struct {
 	Kind           Kind
-	Flags          byte           // 控制帧通常为 0，ACK 还可携带旧版 Gap 标志
+	Flags          byte           // 控制帧的标志位必须为 0
 	Ack            uint64         // 累计确认序号，报告发帧方已连续接收入队的进度
 	Epoch          uint64         // 服务端分配的绑定代次，首次为 1，每次预留恢复绑定时递增
 	ReplayEnd      uint64         // 恢复时 READY 和 READY_OK 携带的补发截止序号，取预留时的 txTried
@@ -46,12 +44,6 @@ type Control struct {
 
 // valid 校验单帧内的字段约束。与当前会话状态、历史和绑定相关的检查由协议引擎完成。
 func (f Control) valid() bool {
-	switch f.Kind {
-	case ACK:
-		return f.Flags == 0 || f.Flags == Gap
-	case Ready, ReadyOK:
-		return f.Flags == 0 && (f.Epoch > 1 || (f.Epoch == 1 && f.ReplayEnd == 0))
-	}
 	if f.Flags != 0 {
 		return false
 	}
@@ -64,13 +56,15 @@ func (f Control) valid() bool {
 		return f.TxAck <= f.TxTried
 	case ResumeOK:
 		return f.Epoch > 1 && f.TxAck <= f.TxTried
+	case Ready, ReadyOK:
+		return f.Epoch > 1 || (f.Epoch == 1 && f.ReplayEnd == 0)
 	case ResumeDone:
 		return f.Epoch > 1
 	case Reject:
 		return f.Ack == 0 && f.Reason.Valid() && f.Reason != session.ReceiveQueueFull
 	case Close:
 		return f.Reason.Valid()
-	case Ping, Pong:
+	case Ping, Pong, CloseOK:
 		return true
 	default:
 		return false
@@ -168,7 +162,7 @@ func DecodeControl(frame []byte) (Control, error) {
 			return Control{}, ErrInvalidFrame
 		}
 		f.Reason = session.Reason(be.Uint16(b))
-	case Open, ACK:
+	case Open, CloseOK:
 		if len(b) != 0 {
 			return Control{}, ErrInvalidFrame
 		}

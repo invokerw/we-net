@@ -20,7 +20,8 @@ func controls() []Control {
 		{Kind: Ready, Epoch: 1}, {Kind: ReadyOK, Epoch: 1},
 		{Kind: Ready, Ack: 8, Epoch: 2, ReplayEnd: 10}, {Kind: ReadyOK, Ack: 7, Epoch: 2, ReplayEnd: 9},
 		{Kind: ResumeDone, Ack: 10, Epoch: 2}, {Kind: Reject, Reason: session.Busy}, {Kind: Close, Ack: 9, Reason: session.Normal},
-		{Kind: ACK, Ack: 9}, {Kind: ACK, Ack: 8, Flags: Gap}, {Kind: Close, Ack: 8, Reason: session.ReceiveQueueFull}, {Kind: Ping, Ack: 9, PingID: 55}, {Kind: Pong, Ack: 9, PingID: 55},
+		{Kind: CloseOK, Ack: 9}, {Kind: CloseOK},
+		{Kind: Close, Ack: 8, Reason: session.ReceiveQueueFull}, {Kind: Ping, Ack: 9, PingID: 55}, {Kind: Pong, Ack: 9, PingID: 55},
 	}
 }
 
@@ -102,19 +103,26 @@ func TestReplayControlLayout(t *testing.T) {
 	}
 }
 
-func TestRejectLegacyPauseFlags(t *testing.T) {
-	for _, c := range []Control{
-		{Kind: ACK}, {Kind: Ready, Epoch: 1}, {Kind: ReadyOK, Epoch: 1},
-		{Kind: Ready, Epoch: 2, Ack: 7, ReplayEnd: 12}, {Kind: ReadyOK, Epoch: 2, Ack: 7, ReplayEnd: 12},
-	} {
+func TestRejectStandaloneACK(t *testing.T) {
+	for _, flags := range []byte{0, 0x02} {
+		c := Control{Kind: 0x11, Flags: flags, Ack: 9}
+		if _, err := c.AppendFrame(nil); !errors.Is(err, ErrInvalidFrame) {
+			t.Fatalf("encoded retired frame with flags %x", flags)
+		}
+		frame := appendHeader(nil, 0x11, flags, 0, 9)
+		if got, err := DecodeControl(frame); !errors.Is(err, ErrInvalidFrame) || got != (Control{}) {
+			t.Fatalf("decoded retired frame with flags %x: %+v, %v", flags, got, err)
+		}
+	}
+}
+
+func TestControlFlagsMustBeZero(t *testing.T) {
+	for _, c := range controls() {
 		plain, err := c.AppendFrame(nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, flags := range []byte{compressed, Gap, 0x04, 0x04 | Gap, 0x80} {
-			if c.Kind == ACK && flags == Gap {
-				continue
-			}
+		for _, flags := range []byte{compressed, 0x02, 0x04, 0x06, 0x80} {
 			c.Flags, plain[1] = flags, flags
 			if _, err := c.AppendFrame(nil); !errors.Is(err, ErrInvalidFrame) {
 				t.Fatalf("encoded %x with flags %x", c.Kind, flags)

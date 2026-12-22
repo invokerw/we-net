@@ -49,17 +49,7 @@ func (s applicationSession) SendBatch(ctx context.Context, payloads [][]byte) er
 	return err
 }
 
-// Stats 在读取确认进度的同时订阅下一次变化，避免漏掉并发到达的 ACK。
-func (s applicationSession) Stats() session.Stats {
-	e := s.engine
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	stats := e.statsLocked()
-	if e.state != session.StateClosed {
-		stats.AckChanged = e.tx.ackChanged.watch()
-	}
-	return stats
-}
+func (s applicationSession) Stats() session.Stats { return s.engine.Stats() }
 
 // Close 在锁内停止接收新消息并固定排空目标。若排空依赖当前回调返回，
 // 则把等待交给后台协程，让回调可以先结束。
@@ -70,8 +60,7 @@ func (s applicationSession) Close(ctx context.Context) error {
 	e.mu.Lock()
 	first := e.drainReason == 0
 	if first {
-		e.drainReason = session.Normal
-		e.tx.changed.wake()
+		e.beginDrain(session.Normal)
 	}
 	last := e.tx.last
 	// 回调可能改用 context.Background()。还有消息待处理或补发尚未完成时，
@@ -88,16 +77,12 @@ func (s applicationSession) Close(ctx context.Context) error {
 	return err
 }
 
-// drain 等待目标序号获确认。除 ErrWouldBlock 外，即使等待失败也要关闭会话，
-// 并优先向调用方返回等待 ACK 时的错误。
+// drain 等待写协程排空并完成 CLOSE 握手。除 ErrWouldBlock 外，等待失败也要结束会话。
 func (s applicationSession) drain(ctx context.Context, last uint64, mayYield bool) error {
 	e := s.engine
-	var err error
-	if last > 0 {
-		err = e.waitAck(ctx, last, mayYield)
-		if err == session.ErrWouldBlock {
-			return err
-		}
+	err := e.waitDrain(ctx, last, mayYield)
+	if err == session.ErrWouldBlock {
+		return err
 	}
 	closeErr := e.End(ctx, session.Normal)
 	if err != nil {

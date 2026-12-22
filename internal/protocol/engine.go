@@ -90,14 +90,10 @@ func (e *Engine) State() session.State {
 	return e.state
 }
 
-// Stats 返回供端点汇总的会话快照。需要订阅 ACK 变化时应使用业务句柄的 Stats。
+// Stats 返回当前逻辑会话的统计快照。
 func (e *Engine) Stats() session.Stats {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.statsLocked()
-}
-
-func (e *Engine) statsLocked() session.Stats {
 	s := e.stats
 	s.State, s.CloseReason, s.Enqueued = e.state, e.reason, e.tx.last
 	s.Acked, s.Received = e.tx.ack, e.rx.received
@@ -133,8 +129,9 @@ func (e *Engine) Detach() {
 func (e *Engine) unbind(b *activeBinding, cause error) {
 	if e.active == b {
 		e.active = nil
-		if e.drainReason == session.Shutdown {
-			e.terminate(session.Shutdown)
+		// 全部消息已确认时无需为关闭而重连。停服期间即使有未确认消息也不恢复。
+		if e.drainReason == session.Shutdown || (e.drainReason == session.Normal && e.tx.ack == e.tx.last) {
+			e.terminate(e.drainReason)
 		} else if e.state != session.StateClosed {
 			e.detach(cause)
 		}
@@ -169,11 +166,9 @@ func (e *Engine) finish(reason session.Reason, deliverReceived bool) {
 	}
 	e.tx.changed.wake()
 	e.rx.changed.wake()
-	e.tx.ackChanged.wake()
 	if b := e.active; b != nil {
-		b.closeBy = time.Now().Add(closeGrace)
+		b.unbindAt = time.Now().Add(closeGrace)
 		wake(b.writer)
-		wake(b.timer)
 	}
 }
 

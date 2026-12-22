@@ -78,19 +78,21 @@ func (h *serviceHandler) record(s session.Session, name string) {
 }
 
 type observedSession struct {
-	session.Session
+	protocol.Handle
 	messages chan []byte
 	closed   chan error
 }
 
-func (s *observedSession) Stats() session.Stats { return s.Session.(session.Diagnostics).Stats() }
-func (s *observedSession) SendBatch(ctx context.Context, msgs [][]byte) error {
-	return s.Session.(session.BatchSender).SendBatch(ctx, msgs)
-}
-
+// 被动等待 DATA、恢复帧或心跳捎带的确认。
 func awaitAck(t *testing.T, ctx context.Context, s session.Diagnostics, count uint64) {
 	t.Helper()
-	waitTrace(t, ctx, "cumulative ACK", func() bool { return s.Stats().Acked >= count })
+	waitTrace(t, ctx, "cumulative ACK", func() bool {
+		stats := s.Stats()
+		if stats.State == session.StateClosed && stats.Acked < count {
+			t.Fatalf("closed before ACK %d: %+v", count, stats)
+		}
+		return stats.Acked >= count
+	})
 }
 
 type observations struct {
@@ -105,7 +107,7 @@ func (o *observations) get(s session.Session) *observedSession {
 	if v, ok := o.sessions.Load(s); ok {
 		return v.(*observedSession)
 	}
-	v, _ := o.sessions.LoadOrStore(s, &observedSession{s, make(chan []byte), make(chan error, 1)})
+	v, _ := o.sessions.LoadOrStore(s, &observedSession{s.(protocol.Handle), make(chan []byte), make(chan error, 1)})
 	return v.(*observedSession)
 }
 
@@ -329,7 +331,9 @@ func exchange(t *testing.T, ctx context.Context, from session.Session, to *obser
 	if err != nil || !bytes.Equal(msg, p) {
 		t.Fatalf("recv %d: %+v %v", seq, msg, err)
 	}
-	awaitAck(t, ctx, from.(session.Diagnostics), seq)
+	if got := to.Stats().Received; got != seq {
+		t.Fatalf("received %d, want %d", got, seq)
+	}
 }
 
 func TestApplicationMessageEvents(t *testing.T) {
@@ -387,7 +391,22 @@ func TestReplayCallbackClientClose(t *testing.T) {
 func testReplayCallbackClientClose(t *testing.T, detached bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	svc := startService(t, tcp.New())
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// CLOSE 紧随 DATA，交付最后一条消息时回调上下文可能已经取消。
+	// 用测试本身的截止时间观察交付，不因正常关闭丢弃已收到的载荷。
+	svc := startServiceWithOptions(t, key, func(h *serviceHandler) {
+		h.onMessage = func(_ context.Context, s session.Session, payload []byte) error {
+			select {
+			case h.get(s).messages <- payload:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}, nil, tcp.New())
 	d := &dialDriver{Driver: tcp.New()}
 	// 让第二次拨号等到 Close 返回，确保覆盖首次 RESUME 前的这段时间，
 	// 不受客户端重试退避时长的影响。
@@ -579,7 +598,6 @@ func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver, en
 			if msg, err := peer.receive(ctx); err != nil || !bytes.Equal(msg, payload) {
 				t.Fatal("payload after recovery", err)
 			}
-			awaitAck(t, ctx, s.(session.Diagnostics), 3)
 			c.mu.Lock()
 			enabled := c.current.offer.Compression == byte(wire.LZ4)
 			c.mu.Unlock()
@@ -592,6 +610,9 @@ func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver, en
 			}
 			if err := s.Close(ctx); err != nil {
 				t.Fatal(err)
+			}
+			if local, remote := observed.get(s).Stats(), peer.Stats(); local.Acked != 3 || remote.Acked != 2 {
+				t.Fatal("missing final ACK in CLOSE or CLOSE_OK", local, remote)
 			}
 			if err = peer.closeCause(ctx); err != nil {
 				t.Fatal("peer close", err)
@@ -1139,6 +1160,129 @@ func TestCloseDeliversQueuedMessages(t *testing.T) {
 	}
 }
 
+// 在明文 KCP 连接上暂缓客户端的 CLOSE，直到读到服务端的 CLOSE，确保双向握手交叉。
+type crossedCloseLink struct {
+	transport.Link
+	local, remote chan struct{}
+}
+
+func (l *crossedCloseLink) ReadRecord(ctx context.Context) ([]byte, error) {
+	p, err := l.Link.ReadRecord(ctx)
+	if err == nil && len(p) != 0 && wire.Kind(p[0]) == wire.Close {
+		close(l.remote)
+	}
+	return p, err
+}
+
+func (l *crossedCloseLink) WriteRecord(ctx context.Context, p []byte) error {
+	if len(p) != 0 && wire.Kind(p[0]) == wire.Close {
+		close(l.local)
+		select {
+		case <-l.remote:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return l.Link.WriteRecord(ctx, p)
+}
+
+func TestKCPSimultaneousClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	svc := startServiceWithOptions(t, nil, nil, nil, kcp.New())
+	local, remote := make(chan struct{}), make(chan struct{})
+	d := &dialDriver{Driver: kcp.New(), wrap: func(_ int, l transport.Link) transport.Link {
+		return &crossedCloseLink{l, local, remote}
+	}}
+	c, _, observed := newPeer(t, svc, d)
+	s, err := c.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := receiveSession(t, ctx, svc.h)
+	exchange(t, ctx, s, peer, 1)
+	exchange(t, ctx, peer, observed.get(s), 1)
+	done := make(chan error, 2)
+	go func() { done <- s.Close(ctx) }()
+	select {
+	case <-local:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	go func() { done <- peer.Close(ctx) }()
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.Stats().DialAttempts != 1 || observed.get(s).Stats().Acked != 1 || peer.Stats().Acked != 1 {
+		t.Fatal(c.Stats(), observed.get(s).Stats(), peer.Stats())
+	}
+}
+
+func TestLostCloseHandshake(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		drop wire.Kind
+		want error
+	}{{"CLOSE", wire.Close, nil}, {"CLOSE_OK", wire.CloseOK, session.SessionGone}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			_, key, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc := startKeyedService(t, key, tcp.New())
+			lost := make(chan struct{})
+			r := startRelay(t, svc.endpoints["tcp"], key, func(_ context.Context, f traceFrame, _ []byte) bool {
+				if f.link == 1 && f.kind == tc.drop {
+					close(lost)
+					return false
+				}
+				return true
+			})
+			c, err := New(r.endpoint, BuiltinHandler{}, WithServerPublicKey(svc.pub))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close(ctx)
+			s, err := c.Connect(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			peer := receiveSession(t, ctx, svc.h)
+			exchange(t, ctx, s, peer, 1)
+			done := make(chan error, 1)
+			go func() { done <- s.Close(ctx) }()
+			select {
+			case <-lost:
+				r.cut(1)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			// 丢 CLOSE 可以恢复后再关。丢 CLOSE_OK 时对端已销毁会话，不能假报交付。
+			if err := <-done; !errors.Is(err, tc.want) {
+				t.Fatalf("Close returned %v, want %v", err, tc.want)
+			}
+			if err := peer.closeCause(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if len(r.data(2, true)) != 0 || peer.Stats().Received != 1 || c.Stats().ResumeAttempts != 1 {
+				t.Fatal(r.data(2, true), peer.Stats(), c.Stats())
+			}
+			st := s.(session.Diagnostics).Stats()
+			if tc.drop == wire.Close {
+				if len(r.observed(2, true, wire.Close)) != 1 || len(r.observed(2, false, wire.CloseOK)) != 1 || st.Acked != 1 {
+					t.Fatal("missing closing handshake on resumed link", st)
+				}
+			} else if st.Acked != 0 {
+				t.Fatal("lost CLOSE_OK advanced ACK", st)
+			}
+		})
+	}
+}
+
 func TestServerControlsBothDirections(t *testing.T) {
 	for _, compressed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("compression=%t", compressed), func(t *testing.T) {
@@ -1186,13 +1330,26 @@ func TestServerControlsBothDirections(t *testing.T) {
 				if err != nil || !bytes.Equal(got, payload) {
 					t.Fatalf("OnMessage length %d, error %v", len(got), err)
 				}
-				awaitAck(t, ctx, from, 1)
-				if st := from.Stats(); st.Enqueued != 1 || st.Acked != 1 {
-					t.Fatal(st)
-				}
 				frames := relay.observed(1, from == local, wire.Data)
 				if len(frames) != 1 || (frames[0].flags == 1) != compressed {
 					t.Fatalf("unexpected DATA flags, compression=%t, frames=%+v", compressed, frames)
+				}
+			}
+			if err := local.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range []*observedSession{local, remote} {
+				if st := s.Stats(); st.Enqueued != 1 || st.Acked != 1 {
+					t.Fatal(st)
+				}
+			}
+			for _, up := range []bool{true, false} {
+				kind := wire.CloseOK
+				if up {
+					kind = wire.Close
+				}
+				if frames := relay.observed(1, up, kind); len(frames) != 1 || frames[0].ack != 1 {
+					t.Fatalf("unexpected closing frames %x: %+v", kind, frames)
 				}
 			}
 		})

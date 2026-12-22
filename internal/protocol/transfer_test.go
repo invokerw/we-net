@@ -96,24 +96,20 @@ func (b *faultBinding) ReadActive(ctx context.Context, c *wire.DataCodec) (Activ
 		b.next = ActiveFrame{}
 		return f, nil
 	}
-	for {
-		f, err := b.Binding.ReadActive(ctx, c)
-		if err != nil {
-			return ActiveFrame{}, err
-		}
-		if f.Control.Kind == wire.ACK && f.Control.Ack > 0 && !b.lostACK {
-			b.lostACK = true
-			continue
-		}
-		if f.Control.Kind != wire.Data {
-			return f, nil
-		}
-		if f.Message.Seq == 1 && !b.duplicated {
-			b.next = f
-			b.duplicated = true
-		}
-		return f, nil
+	f, err := b.Binding.ReadActive(ctx, c)
+	if err != nil {
+		return ActiveFrame{}, err
 	}
+	// 只抹去首次捎带的确认，仍交付同帧的 DATA 或心跳。
+	if f.Control.Ack > 0 && !b.lostACK {
+		b.lostACK = true
+		f.Control.Ack = 0
+	}
+	if f.Control.Kind == wire.Data && f.Message.Seq == 1 && !b.duplicated {
+		b.next = f
+		b.duplicated = true
+	}
+	return f, nil
 }
 
 func TestEncryptedBidirectionalFaults(t *testing.T) {
@@ -175,11 +171,19 @@ func TestEncryptedBidirectionalFaults(t *testing.T) {
 			t.Fatal(err, a.Cursors(), b.Cursors())
 		}
 	}
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
 	for _, s := range []*Engine{a, b} {
-		if err := s.WaitAck(ctx, count); err != nil {
-			t.Fatal(err)
+		stats := s.Stats()
+		for stats.Acked < count && stats.State != session.StateClosed {
+			select {
+			case <-poll.C:
+				stats = s.Stats()
+			case <-ctx.Done():
+				t.Fatal(ctx.Err(), stats)
+			}
 		}
-		if stats := s.Stats(); stats.Received != count || stats.Acked != count || stats.Inflight != 0 || stats.RecvBufBytes != 0 || stats.Retransmits != 0 || stats.Duplicates == 0 {
+		if stats.State != session.StateActive || stats.Received != count || stats.Acked != count || stats.Inflight != 0 || stats.RecvBufBytes != 0 || stats.Retransmits != 0 || stats.Duplicates == 0 {
 			t.Fatal(stats)
 		}
 	}
@@ -240,25 +244,16 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 		}
 		// 对端可能在 DATA 写协程更新统计之前就收到记录。
 		// 等观察到后续控制帧写出后，再解除绑定。
-		if err := peer.WriteControl(ctx, wire.Control{Kind: wire.Ping, PingID: 7}); err != nil {
+		if err := peer.WriteControl(ctx, wire.Control{Kind: wire.Ping, PingID: 7, Ack: uint64(round)}); err != nil {
 			t.Fatal(err)
 		}
-		for range 2 {
-			if _, err := peer.ReadActive(ctx, e.codec); err != nil {
-				t.Fatal(err)
-			}
+		if reply, err := peer.ReadActive(ctx, e.codec); err != nil || reply.Control.Kind != wire.Pong || reply.Control.PingID != 7 {
+			t.Fatal(reply.Control, err)
 		}
 		if round == 0 {
 			e.Detach()
 			peer.Close()
-		} else {
-			if err := peer.WriteControl(ctx, wire.Control{Kind: wire.ACK, Ack: 1}); err != nil {
-				t.Fatal(err)
-			}
 		}
-	}
-	if err := e.WaitAck(ctx, 1); err != nil {
-		t.Fatal(err)
 	}
 	if s := e.Stats(); s.Retransmits != 1 || s.Acked != 1 {
 		t.Fatal(s)

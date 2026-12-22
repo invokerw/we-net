@@ -69,7 +69,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		}
 	}
 	// 先取消 Accept。KCP 监听器与已接入的会话共用 UDP 套接字，
-	// 在这些会话完成最后的 ACK 和 CLOSE 交换之前，套接字必须保持可写。
+	// 在这些会话完成 CLOSE 和 CLOSE_OK 交换之前，套接字必须保持可写。
 	for _, ln := range earlyClose {
 		ln.Close()
 	}

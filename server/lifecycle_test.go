@@ -438,7 +438,7 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 				}
 				limitCtx, cancel := context.WithTimeout(s.ctx, time.Second)
 				defer cancel()
-				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 8, 1}) {
+				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 9, 1}) {
 					t.Fatal("missing SERVER_HELLO", err)
 				}
 				// 暂不发送 KEY_REQ，验证原握手截止时间仍然生效。
@@ -458,11 +458,17 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 		var logs bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 		s := startServer(t, WithLogger(logger))
-		_, ok, _ := s.openPeer(t)
+		peer, ok, _ := s.openPeer(t)
 		req := resumeRequest(ok)
 		copy(req.Token[:], "private-token")
 		s.reject(t, req, session.AuthDenied)
-		if err := s.Shutdown(s.ctx); err != nil {
+		done := make(chan error, 1)
+		go func() { done <- s.Shutdown(s.ctx) }()
+		if f, err := peer.ReadActive(s.ctx, nil); err != nil || f.Control.Kind != wire.Close || f.Control.Reason != session.Shutdown {
+			t.Fatal(f, err)
+		}
+		s.send(t, peer, wire.Control{Kind: wire.CloseOK})
+		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
 		if strings.Contains(logs.String(), "private") || !strings.Contains(logs.String(), session.AuthDenied.Error()) {
@@ -471,15 +477,15 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 	})
 }
 
-func TestSendDuringACKBurst(t *testing.T) {
+func TestSendDuringPongBurst(t *testing.T) {
 	s := startServer(t)
 	peer, _, app := s.openPeer(t)
 	payload := []byte("queued")
 	if err := app.TrySend(payload); err != nil {
 		t.Fatal(err)
 	}
-	for range 1024 {
-		s.send(t, peer, wire.Control{Kind: wire.ACK})
+	for i := range 1024 {
+		s.send(t, peer, wire.Control{Kind: wire.Pong, PingID: uint64(i + 1)})
 	}
 
 	codec, _ := wire.NewDataCodec(s.limits.MaxPlain, wire.None)
@@ -488,7 +494,7 @@ func TestSendDuringACKBurst(t *testing.T) {
 		t.Fatal(err)
 	}
 	if f.Control.Kind != wire.Data || !bytes.Equal(f.Message.Payload, payload) {
-		t.Fatalf("unexpected frame after ACK burst: %+v", f)
+		t.Fatalf("unexpected frame after PONG burst: %+v", f)
 	}
 }
 
@@ -551,7 +557,7 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 				}
 			}
 			if tc.acked {
-				s.send(t, old, wire.Control{Kind: wire.ACK, Ack: peerRx})
+				s.send(t, old, wire.Control{Kind: wire.Ping, PingID: 1, Ack: peerRx})
 				until(t, func() bool { return app.Stats().Acked == 1 })
 			}
 			old.Close()
@@ -625,7 +631,7 @@ func TestShutdownDeadlineRejectsSendersAndRevokes(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 消息在首次写出前就已离开待发队列，无需等待 ACK。
-	// 暂不发送该 ACK，让停服流程继续等待队列排空。
+	// 暂不回复 CLOSE_OK，让停服流程继续等待关闭握手。
 	codec, _ := wire.NewDataCodec(l.MaxPlain, wire.None)
 	if f, err := raw.ReadActive(s.ctx, codec); err != nil || f.Message.Seq != 1 {
 		t.Fatal(f, err)
@@ -645,7 +651,7 @@ func TestShutdownDeadlineRejectsSendersAndRevokes(t *testing.T) {
 	go func() { second <- s.Shutdown(s.ctx) }()
 	select {
 	case <-first:
-		t.Fatal("ignored outstanding ACK")
+		t.Fatal("shutdown returned before CLOSE_OK")
 	default:
 	}
 	cancel()

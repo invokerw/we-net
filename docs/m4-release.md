@@ -56,6 +56,8 @@ python3 scripts/m4_baseline.py /tmp/wenetbench /tmp/wenet-m4-results
 
 当前 `wenetbench run` 用 `-endpoint` 指定单个地址。`resume` 会关闭玩家的物理链路，等待客户端在原地址恢复同一会话，并记录首次失联至再次 Active 和当时客户端发送积压得到 ACK 的时间。`mixed` 同时开启上行、推送、断链和部分玩家慢消费。新报告的 `config.endpoint` 是字符串，服务端快照的 `endpoints` 仍列出所有监听地址。上面的历史报告保留原格式。
 
+当前压测工具在有未确认消息时每 5 ms 读取一次 `Stats().Acked`。报告中的 `enqueue_to_ack` 和 `detach_to_backlog_ack` 计到首次观察到确认为止，包含等待下一次采样和协程调度的时间。采样不发送网络帧。
+
 `-rate 0` 可以观察空载长连。`-batch 16` 按固定速率把 16 条消息集中入队。`compress` 默认发送 2 KiB 可压缩载荷，对照测试时分别运行 `wenetbench serve -compression none` 和 `wenetbench serve -compression lz4`，两次 `run` 使用相同的 `-seed`、`-payload` 和 `-pattern`。
 
 ## 验证

@@ -10,7 +10,7 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// 每次操作都通过本机 TCP 回环连接交付并确认 16 条消息。
+// 每次操作通过本机 TCP 回环连接交付 16 条消息，用一条反向空 DATA 捎带确认。
 // 固定消息数量，便于比较逐条发送和批量发送的内存分配情况。
 func BenchmarkOrderedSession(b *testing.B) {
 	for _, tc := range []struct {
@@ -81,8 +81,14 @@ func BenchmarkOrderedSession(b *testing.B) {
 				if dst[count-1].Seq != last {
 					b.Fatalf("last received %d, want %d", dst[count-1].Seq, last)
 				}
-				if err := sender.WaitAck(ctx, last); err != nil {
+				if _, err := receiver.Send(ctx, nil); err != nil {
 					b.Fatal(err)
+				}
+				if _, err := sender.Recv(ctx); err != nil {
+					b.Fatal(err)
+				}
+				if ack := sender.Stats().Acked; ack != last {
+					b.Fatalf("last acknowledged %d, want %d", ack, last)
 				}
 			}
 			transfer()

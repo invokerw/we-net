@@ -28,7 +28,7 @@ type sendBuffer struct {
 	pending, replay         []*sendEntry // 待发区间 (tried, last] 和重放区间 (floor, tried]
 	last, tried, ack, floor uint64       // 始终满足 ack ≤ floor ≤ tried ≤ last
 	bytes                   uint64       // 包括正在退出的写协程仍持有的载荷
-	changed, ackChanged     notification // 分别唤醒等待入队和等待对端确认的调用方
+	changed                 notification // 唤醒等待入队的发送方
 }
 
 func newSendBuffer(l session.Limits) sendBuffer {
@@ -91,14 +91,13 @@ func (tx *sendBuffer) discardThrough(end uint64) {
 	}
 }
 
-// acknowledge 只接受前进的累计确认，释放已确认的历史并唤醒等待者。
+// acknowledge 只接受前进的累计确认，释放已确认的历史。
 func (tx *sendBuffer) acknowledge(ack uint64) {
 	if ack <= tx.ack {
 		return
 	}
 	tx.ack = ack
 	tx.discardThrough(ack)
-	tx.ackChanged.wake()
 }
 
 // appendBatch 先检查整批容量，再复制载荷并连续编号。返回 false 时队列保持不变。
@@ -116,7 +115,7 @@ func (tx *sendBuffer) appendBatch(msgs [][]byte) bool {
 	return true
 }
 
-// Send 将消息复制到待发队列，成功时返回消息序号，可供 WaitAck 使用。
+// Send 将消息复制到待发队列，成功时返回消息序号。
 func (e *Engine) Send(ctx context.Context, payload []byte) (uint64, error) {
 	return e.enqueue(ctx, [][]byte{payload}, true)
 }
@@ -184,47 +183,4 @@ func (e *Engine) enqueue(ctx context.Context, msgs [][]byte, wait bool) (uint64,
 		wake(e.active.writer)
 	}
 	return e.tx.last - uint64(len(msgs)) + 1, nil
-}
-
-// WaitAck 等待对端确认已连续接收到序号 seq，断线重连后继续等待。
-// seq 必须是本端已分配的非零序号。确认只表示消息已入队，业务回调可能尚未完成。
-func (e *Engine) WaitAck(ctx context.Context, seq uint64) error {
-	return e.waitAck(ctx, seq, false)
-}
-
-// waitAck 在 mayYield 为 true 时同时关注链路变化。若继续等待可能阻塞补发，
-// 则返回 session.ErrWouldBlock，让 Close 改由后台协程等待。
-func (e *Engine) waitAck(ctx context.Context, seq uint64, mayYield bool) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if seq == 0 || seq > e.tx.last {
-		return errInvalidSeq
-	}
-	for seq > e.tx.ack {
-		if e.state == session.StateClosed {
-			return e.reason
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		// Close 等待 ACK 时若断线，尚未首次写出的消息可能要等 RESUME_DONE 交换完成后才能发送。
-		// 已尝试写出的消息可独立于业务回调进行补发，因此可以继续等待它们的 ACK。
-		var changed <-chan struct{}
-		if mayYield && seq > e.tx.tried {
-			if e.state == session.StateDetached || e.state == session.StateResuming ||
-				(e.state == session.StateRecovering && e.rx.handled < e.active.peerReplayEnd) {
-				return session.ErrWouldBlock
-			}
-			changed = e.lifecycle.changed.watch()
-		}
-		ch := e.tx.ackChanged.watch()
-		e.mu.Unlock()
-		select {
-		case <-ch:
-		case <-changed:
-		case <-ctx.Done():
-		}
-		e.mu.Lock()
-	}
-	return nil
 }

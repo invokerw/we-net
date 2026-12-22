@@ -39,6 +39,9 @@ func sleepUntil(ctx context.Context, timer *time.Timer, due time.Time) error {
 	return ctx.Err()
 }
 
+// 只在压测有待确认消息时采样。ACK 延迟包含从确认到下一次采样的时间。
+const ackPollInterval = 5 * time.Millisecond
+
 type ackBatch struct {
 	first uint64
 	count int
@@ -56,20 +59,67 @@ type sender struct {
 
 func newSender(ctx context.Context, s *benchSession) *sender {
 	f := &sender{session: s, jobs: make(chan ackBatch, 64), done: make(chan struct{}), latency: make(histogram)}
-	go func() {
-		defer close(f.done)
-		for batch := range f.jobs {
-			for i := range batch.count {
-				if s.waitAcknowledged(ctx, batch.first+uint64(i)) != nil {
-					return
-				}
-				f.latency.add(time.Since(batch.at))
-				f.totals.Acked++
-			}
-		}
-	}()
+	go f.observe(ctx)
 	return f
 }
+
+// 等待累计确认期间继续接收发送时间，避免单向推送在心跳到达前被统计通道阻塞。
+// 只保留未确认批次的序号和时间，确认可能落在一批消息中间。
+func (f *sender) observe(ctx context.Context) {
+	defer close(f.done)
+	jobs := f.jobs
+	var pending []ackBatch
+	var timer *time.Timer
+	var poll <-chan time.Time
+	for jobs != nil || len(pending) != 0 {
+		select {
+		case <-ctx.Done():
+			// 结束前再读一次，计入上次采样后到达的确认。
+		case batch, ok := <-jobs:
+			if !ok {
+				jobs = nil
+			} else {
+				pending = append(pending, batch)
+				if len(pending) > 1 {
+					continue // 新批次不推迟已安排的采样
+				}
+			}
+		case <-poll:
+		}
+		if len(pending) == 0 {
+			return
+		}
+		stats := f.session.Stats()
+		now := time.Now()
+		remaining := pending
+		for len(remaining) > 0 && remaining[0].first <= stats.Acked {
+			b := &remaining[0]
+			f.latency.add(now.Sub(b.at))
+			f.totals.Acked++
+			b.first++
+			b.count--
+			if b.count == 0 {
+				remaining = remaining[1:]
+			}
+		}
+		if len(remaining) == 0 {
+			pending = pending[:0]
+			continue
+		}
+		if stats.State == session.StateClosed || ctx.Err() != nil {
+			return
+		}
+		pending = remaining
+		if timer == nil {
+			timer = time.NewTimer(ackPollInterval)
+			defer timer.Stop()
+			poll = timer.C
+		} else {
+			timer.Reset(ackPollInterval)
+		}
+	}
+}
+
 func (f *sender) send(ctx context.Context, msgs [][]byte) error {
 	last, err := f.session.sendMeasured(ctx, msgs)
 	if err != nil {

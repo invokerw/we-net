@@ -207,10 +207,11 @@ func TestInvalidDataDoesNotExposeACK(t *testing.T) {
 		"trailing bytes":  append(bytes.Clone(zipped), 0), "second block": append(bytes.Clone(zipped), zipped[headerSize+2:]...),
 	}
 	for name, patch := range map[string]func([]byte){
-		"control frame": func(f []byte) { f[0] = 0x11 }, "reserved flag": func(f []byte) { f[1] |= 0x80 },
-		"zero sequence": func(f []byte) { clear(f[2:10]) },
-		"short output":  func(f []byte) { binary.BigEndian.PutUint16(f[headerSize:headerSize+2], 513) },
-		"long output":   func(f []byte) { binary.BigEndian.PutUint16(f[headerSize:headerSize+2], 511) },
+		"control frame": func(f []byte) { f[0] = byte(Ping) }, "reserved flag": func(f []byte) { f[1] |= 0x80 },
+		"invalid compression flag": func(f []byte) { f[1] = 0x02 },
+		"zero sequence":            func(f []byte) { clear(f[2:10]) },
+		"short output":             func(f []byte) { binary.BigEndian.PutUint16(f[headerSize:headerSize+2], 513) },
+		"long output":              func(f []byte) { binary.BigEndian.PutUint16(f[headerSize:headerSize+2], 511) },
 	} {
 		f := bytes.Clone(zipped)
 		patch(f)

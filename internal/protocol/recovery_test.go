@@ -142,13 +142,11 @@ func TestReplayCallbackSends(t *testing.T) {
 		if f := p.want(t, wire.ResumeDone, 0, 1, 0); f.Epoch != 2 {
 			t.Fatal(f)
 		}
-		p.ack(1, 0)
 		p.inject(wire.Control{Kind: wire.Ping, PingID: 7, Ack: 1})
-		p.want(t, wire.ACK, 0, 1, 0)
 		p.want(t, wire.Pong, 0, 1, 0)
 		p.quiet(t)
-		if e.State() != session.StateRecovering || e.Cursors().TxLast != 4 || !slices.Equal(h.events, []string{"open", "disconnect", "reconnect"}) {
-			t.Fatal(h.events, e.Stats())
+		if s := e.Stats(); s.State != session.StateRecovering || s.Acked != 1 || s.Enqueued != 4 || !slices.Equal(h.events, []string{"open", "disconnect", "reconnect"}) {
+			t.Fatal(h.events, s)
 		}
 		p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2, Ack: 1})
 		for seq := uint64(2); seq <= 5; seq++ {
@@ -270,7 +268,7 @@ func TestReplayQueueAcrossFailedReadyAndPartialAck(t *testing.T) {
 		p := newTap()
 		resumeTap(t, e, p, 3, 0, 0)
 		p.want(t, wire.Data, 1, 0, 0)
-		p.ack(1, 0)
+		p.pong(1)
 		p.want(t, wire.Data, 2, 0, 0)
 		p.want(t, wire.ResumeDone, 0, 0, 0)
 		e.Detach()
@@ -278,12 +276,12 @@ func TestReplayQueueAcrossFailedReadyAndPartialAck(t *testing.T) {
 		resumeTap(t, e, p, 4, 1, 0)
 		p.want(t, wire.Data, 2, 0, 0)
 		p.want(t, wire.ResumeDone, 0, 0, 0)
-		p.ack(2, 0)
+		p.pong(2)
 		p.quiet(t)
 		p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 4, Ack: 2})
 		for seq := uint64(3); seq <= 5; seq++ {
 			p.want(t, wire.Data, seq, 0, 0)
-			p.ack(seq, 0)
+			p.pong(seq)
 		}
 		if e.Stats().SendBufBytes != 0 || e.Stats().Acked != 5 {
 			t.Fatal("ACK did not release payloads", e.Stats().SendBufBytes, e.Stats())
@@ -354,7 +352,7 @@ func TestReplayCallbackCloseInterruptedByDisconnect(t *testing.T) {
 			t.Fatal(err)
 		}
 		old.want(t, wire.Data, 1, 0, 0)
-		old.ack(1, 0)
+		old.pong(1)
 		old.data(1, nil)
 		if c := e.Cursors(); c.TxLast != 2 || c.TxTried != 1 || len(closed) != 0 {
 			t.Fatal("expected a synchronous drain on the original link", c)
@@ -370,12 +368,7 @@ func TestReplayCallbackCloseInterruptedByDisconnect(t *testing.T) {
 		p.quiet(t)
 		p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2, Ack: 1})
 		p.want(t, wire.Data, 2, 1, 0)
-		p.quiet(t)
-		p.ack(2, 0)
-		if f := p.want(t, wire.Close, 0, 1, 0); f.Reason != session.Normal {
-			t.Fatal(f)
-		}
-		p.Close()
+		p.replyToClose(t, session.Normal, 1, 2)
 		synctest.Wait()
 		if st := e.Stats(); st.Acked != 2 || st.State != session.StateClosed || st.SendBufBytes != 0 {
 			t.Fatal(st)
@@ -403,11 +396,8 @@ func TestReplayCallbackCloseWaitsForAttemptedData(t *testing.T) {
 		resumeTap(t, e, p, 2, 0, 1)
 		p.want(t, wire.Data, 1, 0, 0)
 		p.data(1, nil)
-		p.quiet(t)
-		// 补发消息的 ACK 无需等待此回调返回。
-		p.ack(1, 0)
-		p.want(t, wire.Close, 0, 1, 0)
-		p.Close()
+		// 补发消息的 CLOSE_OK 无需等待此回调返回。
+		p.replyToClose(t, session.Normal, 1, 1)
 		if err := <-closed; err != nil {
 			t.Fatal(err)
 		}
@@ -449,10 +439,7 @@ func TestReplayCallbackCloseWithDeferredReply(t *testing.T) {
 				}
 				p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2})
 				p.want(t, wire.Data, 1, 1, 0)
-				p.quiet(t)
-				p.ack(1, 0)
-				p.want(t, wire.Close, 0, 1, 0)
-				p.Close()
+				p.replyToClose(t, session.Normal, 1, 1)
 			})
 		})
 	}
@@ -519,10 +506,7 @@ func TestReplayExternalCloseDrainsDeferredReply(t *testing.T) {
 		close(release)
 		p.want(t, wire.ResumeDone, 0, 1, 0)
 		p.want(t, wire.Data, 1, 1, 0)
-		p.quiet(t)
-		p.ack(1, 0)
-		p.want(t, wire.Close, 0, 1, 0)
-		p.Close()
+		p.replyToClose(t, session.Normal, 1, 1)
 		if err := <-closed; err != nil {
 			t.Fatal(err)
 		}
@@ -546,15 +530,7 @@ func TestResumeTimeoutDespiteHeartbeats(t *testing.T) {
 		resumeTap(t, e, p, 2, 0, 0)
 		p.want(t, wire.ResumeDone, 0, 0, 0)
 		// 对端仍有响应，但始终不发送 DONE。
-		for range 3 {
-			time.Sleep(resumeTimeout / 4)
-			p.inject(wire.Control{Kind: wire.Ping})
-			p.want(t, wire.ACK, 0, 0, 0)
-			p.want(t, wire.Pong, 0, 0, 0)
-			p.ack(0, 0)
-		}
-		time.Sleep(resumeTimeout/4 - time.Nanosecond)
-		p.quiet(t)
+		p.keepAlive(t, resumeTimeout-time.Nanosecond, 0)
 		time.Sleep(time.Nanosecond)
 		if f := p.want(t, wire.Close, 0, 0, 0); f.Reason != session.SessionGone {
 			t.Fatal(f)
@@ -592,21 +568,19 @@ func TestResumeTimeoutWhileHandlingReplay(t *testing.T) {
 		e.Detach()
 		p := newTap()
 		resumeTap(t, e, p, 2, 0, 1)
-		// 恢复时限过半时收到消息，会重新安排常规定时任务，
-		// 但不能给尚未返回的回调再增加 10 秒。
-		time.Sleep(resumeTimeout / 2)
+		// 恢复时限过半时收到消息并回复探测，不能给尚未返回的回调再增加 10 秒。
+		p.keepAlive(t, resumeTimeout/2, 0)
 		p.data(1, nil)
 		p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2})
-		waiting := make(chan error, 1)
-		go func() { waiting <- e.WaitAck(t.Context(), 1) }()
-		time.Sleep(ackDelay)
-		p.want(t, wire.ACK, 0, 1, 0)
-		time.Sleep(resumeTimeout/2 - ackDelay)
+		p.inject(wire.Control{Kind: wire.Ping})
+		p.want(t, wire.Pong, 0, 1, 0)
+		p.keepAlive(t, resumeTimeout/2-time.Nanosecond, 1)
+		time.Sleep(time.Nanosecond)
 		if f := p.want(t, wire.Close, 0, 1, 0); f.Reason != session.SessionGone {
 			t.Fatal(f)
 		}
-		if len(waiting) != 1 || <-waiting != session.SessionGone || h.closed != session.SessionGone {
-			t.Fatal("timeout did not release both the callback and ACK waiter", h.closed, e.Stats())
+		if final := e.Session().Stats(); final.Acked != 0 || final.CloseReason != session.SessionGone || h.closed != session.SessionGone {
+			t.Fatal("unexpected recovery timeout", h.closed, final)
 		}
 	})
 }
@@ -735,7 +709,7 @@ func TestDuplexReplyAfterResumeWithoutACK(t *testing.T) {
 		if e.rx.handled != 3 || e.Stats().Inflight != 4 {
 			t.Fatal(e.Stats())
 		}
-		p.ack(4, 0)
+		p.pong(4)
 		if st := e.Stats(); st.State != session.StateActive || st.SendBufBytes != 0 || st.Retransmits != 0 {
 			t.Fatal(st)
 		}

@@ -240,7 +240,7 @@ func (p *player) cycle(ctx context.Context, w workload, start time.Time, every t
 		// 收到重连通知时记录发送队列的尾序号，把离线期间入队的消息也纳入统计。
 		// 后续新消息不会改变本次等待确认的目标序号。
 		if seq := tail.Load(); seq > 0 {
-			if err := p.s.waitAcknowledged(ctx, seq); err != nil {
+			if err := p.s.waitAcknowledged(ctx, t, seq); err != nil {
 				r.err = err
 				return
 			}

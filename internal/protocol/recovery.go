@@ -45,6 +45,10 @@ func (e *Engine) Reserve(peer wire.Control) (Cursors, error) {
 	if b := e.active; b != nil {
 		e.unbind(b, net.ErrClosed)
 		go b.stop()
+		if e.state == session.StateClosed {
+			// 解绑可能使已经排空的会话完成关闭，不再预留新绑定。
+			return Cursors{}, session.SessionGone
+		}
 	}
 	// 双方都完成 DONE 交换之前，新消息不能首次写出。
 	// 候选连接失败、收到部分 ACK 或补发中断时，tried 都保持不变。

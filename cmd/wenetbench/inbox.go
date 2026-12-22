@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/invokerw/we-net/client"
 	"github.com/invokerw/we-net/session"
@@ -51,7 +52,7 @@ func (s *benchSession) sendMeasured(ctx context.Context, msgs [][]byte) (uint64,
 	return s.Stats().Enqueued, nil
 }
 
-func (s *benchSession) waitAcknowledged(ctx context.Context, count uint64) error {
+func (s *benchSession) waitAcknowledged(ctx context.Context, timer *time.Timer, count uint64) error {
 	for {
 		stats := s.Stats()
 		if stats.Acked >= count {
@@ -60,8 +61,9 @@ func (s *benchSession) waitAcknowledged(ctx context.Context, count uint64) error
 		if stats.State == session.StateClosed {
 			return stats.CloseReason
 		}
+		timer.Reset(ackPollInterval)
 		select {
-		case <-stats.AckChanged:
+		case <-timer.C:
 		case <-ctx.Done():
 			return ctx.Err()
 		}

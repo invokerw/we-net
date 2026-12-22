@@ -16,7 +16,7 @@ type outbound struct {
 	prepare, retry bool         // 是否仅准备帧体、是否重发已尝试写出的消息
 }
 
-// nextWrite 优先选择控制帧，补发期间只允许写到 replayEnd。
+// nextWrite 优先选择控制帧，补发期间只允许写到 replayEnd。所有出站帧都捎带当前接收进度。
 // 返回空任务且绑定有效时，写协程等待唤醒。绑定已失效时，写协程直接退出。
 func (e *Engine) nextWrite(b *activeBinding) (outbound, bool) {
 	e.mu.Lock()
@@ -26,10 +26,9 @@ func (e *Engine) nextWrite(b *activeBinding) (outbound, bool) {
 	}
 	if ctrl := b.nextControl(); ctrl.Kind != 0 {
 		ctrl.Ack = e.rx.received
-		b.carried(e.rx.received, time.Now())
 		return outbound{control: ctrl}, true
 	}
-	if b.sent == e.tx.last || (e.state == session.StateRecovering && b.sent >= b.replayEnd) {
+	if b.closeSent || b.sent == e.tx.last || (e.state == session.StateRecovering && b.sent >= b.replayEnd) {
 		return outbound{}, true
 	}
 	seq := b.sent + 1
@@ -42,24 +41,13 @@ func (e *Engine) nextWrite(b *activeBinding) (outbound, bool) {
 		item.preparing = true
 		return outbound{item: item, prepare: true}, true
 	}
-	now := time.Now()
 	item.refs++
 	retry := seq <= e.tx.tried
 	if !retry {
 		e.tx.startWrite(item)
 	}
 	b.sent = seq
-	if b.rtoStart.IsZero() {
-		b.resetRTO(now)
-	}
-	b.carried(e.rx.received, now)
 	return outbound{item: item, ack: e.rx.received, retry: retry}, true
-}
-
-// carried 记录本次出站帧已携带的接收进度，取消对应的延迟 ACK。
-func (b *activeBinding) carried(rx uint64, now time.Time) {
-	b.advertised, b.lastOut = rx, now
-	b.ackBy = time.Time{}
 }
 
 // nextControl 选取下一帧控制消息。发送 RESUME_DONE 前，本端须已写完补发区间，
@@ -67,27 +55,36 @@ func (b *activeBinding) carried(rx uint64, now time.Time) {
 func (b *activeBinding) nextControl() wire.Control {
 	e := b.engine
 	switch {
+	case b.peerClose != 0 && (b.closeSent || e.state == session.StateClosed):
+		return wire.Control{Kind: wire.CloseOK}
+	case b.closeSent:
+		return wire.Control{}
 	case e.state == session.StateClosed:
+		b.closeSent = true
 		return wire.Control{Kind: wire.Close, Reason: e.reason}
-	case b.ackNow:
-		b.ackNow = false
-		return wire.Control{Kind: wire.ACK}
 	case e.state == session.StateRecovering && !b.localDone && b.sent == b.replayEnd && e.rx.handled == b.peerReplayEnd:
 		b.writingDone = true
 		return wire.Control{Kind: wire.ResumeDone, Epoch: b.epoch}
-	case b.pongPending:
-		b.pongPending = false
-		wake(b.pongTaken)
-		return wire.Control{Kind: wire.Pong, PingID: b.pongID}
-	case b.pingPending:
+	}
+	select {
+	case id := <-b.pong:
+		return wire.Control{Kind: wire.Pong, PingID: id}
+	default:
+	}
+	// 只有串行写协程能在最后一次 WriteData 返回后选取 CLOSE。
+	// 标记必须先于 I/O 提交，对端的 CLOSE_OK 可能比 WriteControl 返回得更早。
+	if e.drainReason != 0 && b.sent == e.tx.last {
+		b.closeSent = true
+		b.unbindAt = time.Now().Add(idleTimeout)
+		return wire.Control{Kind: wire.Close, Reason: e.drainReason}
+	}
+	if b.pingPending {
 		b.pingPending = false
 		b.pingID++
 		b.pingAt = time.Now()
-		wake(b.timer)
 		return wire.Control{Kind: wire.Ping, PingID: b.pingID}
-	default:
-		return wire.Control{}
 	}
+	return wire.Control{}
 }
 
 // prepare 在锁外编码，重新加锁后只为当前绑定仍需发送的消息保存帧体。

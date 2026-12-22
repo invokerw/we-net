@@ -64,6 +64,59 @@ func (s *recordedSends) Stats() session.Stats {
 	return session.Stats{Enqueued: n, Acked: n}
 }
 
+type sampledSession struct {
+	benchAPI
+	acked, reads atomic.Uint64
+}
+
+func (s *sampledSession) Stats() session.Stats {
+	s.reads.Add(1)
+	return session.Stats{State: session.StateActive, Acked: s.acked.Load()}
+}
+
+func TestACKPolling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := &sampledSession{}
+		f := newSender(ctx, newBenchSession(s, nil))
+		// 同一会话的其他流量占用了序号 1 和 5。第一轮采样只确认首批的前两条。
+		f.jobs <- ackBatch{first: 2, count: 3, at: time.Now()}
+		synctest.Wait()
+		time.Sleep(ackPollInterval / 2)
+		f.jobs <- ackBatch{first: 6, count: 2, at: time.Now()}
+		s.acked.Store(3)
+		synctest.Wait()
+		time.Sleep(ackPollInterval / 2)
+		synctest.Wait()
+		if f.totals.Acked != 2 {
+			t.Fatal("partial ACK", f.totals)
+		}
+		s.acked.Store(7)
+		time.Sleep(ackPollInterval)
+		synctest.Wait()
+		if f.totals.Acked != 5 {
+			t.Fatal("cumulative ACK", f.totals)
+		}
+		reads := s.reads.Load()
+		time.Sleep(3 * ackPollInterval)
+		synctest.Wait()
+		if s.reads.Load() != reads {
+			t.Fatal("continued polling with no outstanding messages")
+		}
+		// 下一轮采样前结束，仍应计入最后一次确认。
+		f.jobs <- ackBatch{first: 8, count: 1, at: time.Now()}
+		synctest.Wait()
+		s.acked.Store(8)
+		cancel()
+		synctest.Wait()
+		f.finish()
+		if f.totals.Acked != 6 || f.latency.quantiles().Samples != 6 {
+			t.Fatal(f.totals, f.latency)
+		}
+	})
+}
+
 func TestUploadBurst(t *testing.T) {
 	for _, batch := range []int{1, 16} {
 		t.Run(strconv.Itoa(batch), func(t *testing.T) {
@@ -124,6 +177,9 @@ func TestBenchmark(t *testing.T) {
 			mode, endpoint := scenario, eps[0]
 			duration, rate := "320ms", 25
 			switch scenario {
+			case "push":
+				// 一个心跳周期内连续单向推送，超过统计通道的 64 批容量。
+				duration, rate = "1s", 80
 			case "resume-ws":
 				mode, endpoint = "resume", eps[1]
 			case "resume-kcp":
@@ -134,7 +190,8 @@ func TestBenchmark(t *testing.T) {
 			case "timeout", "overflow":
 				mode = "slow"
 			}
-			args := []string{"run", "-endpoint", endpoint, "-scenario", mode, "-rate", strconv.Itoa(rate), "-ramp", "15ms", "-duration", duration, "-clients", "4", "-drain", "3s", "-slow-pause", "180ms"}
+			// 压测只观察累计 ACK，最后的单向消息可能需要等一个完整的 5 秒心跳周期。
+			args := []string{"run", "-endpoint", endpoint, "-scenario", mode, "-rate", strconv.Itoa(rate), "-ramp", "15ms", "-duration", duration, "-clients", "4", "-drain", "7s", "-slow-pause", "180ms"}
 			if scenario == "overflow" {
 				args = append(args, "-recv-slots", "2", "-slow-pause", "2s")
 			}

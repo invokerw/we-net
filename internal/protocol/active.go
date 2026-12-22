@@ -13,40 +13,37 @@ import (
 // 以下可变的协议字段均由 Engine.mu 保护。每次激活都使用新的绑定指针，
 // 即使旧链路的操作在关闭后才完成，也不会影响新绑定。
 type activeBinding struct {
-	engine                   *Engine
-	link                     ActiveLink
-	ctx                      context.Context // 仅控制本次绑定的读写和定时器
-	cancel                   context.CancelFunc
-	stopOnce                 sync.Once     // 读写和超时可同时触发断链，底层链路只关闭一次
-	writer, timer, pongTaken chan struct{} // 分别通知写协程、定时器及等待应答槽位的读协程
+	engine   *Engine
+	link     ActiveLink
+	ctx      context.Context // 仅控制本次绑定的读写和定时器
+	cancel   context.CancelFunc
+	stopOnce sync.Once     // 读写和超时可同时触发断链，底层链路只关闭一次
+	writer   chan struct{} // 通知写协程检查待发帧
+	pong     chan uint64   // 交给写协程回显的 PING 编号
 
-	first                              wire.Control  // 服务端在其他帧之前写出的 READY_OK，客户端留空
-	firstDeadline                      time.Time     // 沿用候选链路的握手截止时间
-	advertised                         uint64        // 最近交给写协程通告的本端接收序号
-	ackNow                             bool          // 下一轮写入时立即发送独立 ACK
-	ackBy                              time.Time     // 延迟 ACK 的截止时间，其他帧捎带确认后清零
-	sent, replayEnd                    uint64        // 本次绑定的发送进度（初值为对端接收游标）、本端补发截止序号
-	epoch, peerReplayEnd               uint64        // 绑定代次、对端承诺的补发截止序号
-	writingDone, localDone, peerDone   bool          // RESUME_DONE 正在写出、本端已写出、已收到对端通知
-	pongPending, pingPending           bool          // 是否需要回复对端探测、是否需要主动探测
-	pongID, pingID                     uint64        // 待回送的对端探测编号、本端最近一次探测编号
-	pingAt                             time.Time     // 最近一次尚未收到匹配 PONG 的探测起始时间
-	srtt                               time.Duration // 当前链路的平滑往返时间
-	lastIn, lastOut, rtoStart, closeBy time.Time     // 最近收发时间、ACK 超时计时起点、关闭截止时间
-	timeouts                           int           // 累计确认未推进期间连续超时的次数
+	first                            wire.Control // 服务端在其他帧之前写出的 READY_OK，客户端留空
+	firstDeadline                    time.Time    // 沿用候选链路的握手截止时间
+	sent, replayEnd                  uint64       // 本次绑定的发送进度（初值为对端接收游标）、本端补发截止序号
+	epoch, peerReplayEnd             uint64       // 绑定代次、对端承诺的补发截止序号
+	writingDone, localDone, peerDone bool         // RESUME_DONE 正在写出、本端已写出、已收到对端通知
+
+	closeSent   bool           // 写协程已选取 CLOSE，之后只能回复对端的 CLOSE
+	peerClose   session.Reason // 收到的 CLOSE 原因，非零时需要回复 CLOSE_OK
+	pingPending bool           // 定时心跳待发送
+	pingID      uint64         // 本端最近一次探测编号
+	pingAt      time.Time      // 最近一次尚未收到匹配 PONG 的探测起始时间
+	srtt        time.Duration  // 当前链路的平滑往返时间
+	unbindAt    time.Time      // 有效入站帧延长失联期限，关闭后改为 CLOSE 交换期限
 }
 
 // newActiveBinding 将下一条待发送消息的序号设为 peerRx+1，并从当前时刻开始计算链路空闲时间。
 func newActiveBinding(e *Engine, link ActiveLink, peerRx, replayEnd uint64) *activeBinding {
 	ctx, cancel := context.WithCancel(context.Background())
-	now := time.Now()
 	return &activeBinding{
 		engine: e, link: link, ctx: ctx, cancel: cancel,
-		writer: make(chan struct{}, 1), timer: make(chan struct{}, 1),
-		pongTaken:  make(chan struct{}, 1),
-		advertised: e.rx.received,
-		sent:       peerRx, replayEnd: replayEnd,
-		lastIn: now, lastOut: now,
+		writer: make(chan struct{}, 1), pong: make(chan uint64, 1),
+		sent: peerRx, replayEnd: replayEnd,
+		unbindAt: time.Now().Add(idleTimeout),
 	}
 }
 
@@ -101,14 +98,6 @@ func (b *activeBinding) readLoop() {
 		if !e.acceptFrame(b, f) {
 			return
 		}
-		if f.Control.Kind == wire.Ping {
-			// 只有一个应答槽位，写协程取走应答后才能继续读取探测请求。
-			select {
-			case <-b.pongTaken:
-			case <-b.ctx.Done():
-				return
-			}
-		}
 	}
 }
 
@@ -146,10 +135,8 @@ func (b *activeBinding) writeLoop() {
 				e.disconnect(b, err)
 				return
 			}
-			if job.control.Kind == wire.Close {
-				// 部分有序链路会在本地缓存待写记录。为让最后一条记录发出，
-				// 等到对端返回 EOF 或原定关闭期限到达后再退出。
-				<-b.ctx.Done()
+			if job.control.Kind == wire.CloseOK {
+				// KCP 可能仍在缓存应答。读协程和定时器继续等待对端应答、EOF 或关闭期限。
 				return
 			}
 			if job.control.Kind == wire.ResumeDone {

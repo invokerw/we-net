@@ -68,11 +68,12 @@ type Session interface {
 	Send(ctx context.Context, payload []byte) error
 	// TrySend 在需要等待队列空位时立即返回 ErrWouldBlock。
 	TrySend(payload []byte) error
-	// Close 停止接收新的发送请求，等待对端确认所有已排队的消息都已进入其接收队列。
+	// Close 停止接收新的发送请求，写完已排队的消息后发送 CLOSE，
+	// 等待对端通过 CLOSE_OK 确认消息已进入其接收队列。业务回调可能尚未完成。
 	// 排空期间若 ctx 到期，Close 会结束会话并返回 ctx.Err()。
 	// 如果首次写出可能需要等待回调返回，使用回调上下文或其子上下文调用 Close 时，
 	// Close 会返回 ErrWouldBlock，并在后台沿用传入的 ctx 继续排空。
-	// 即使在等待 ACK 期间才断线，也适用此规则。若仍有入站消息待处理或补发尚未完成，
+	// 即使在排空期间才断线，也适用此规则。若仍有入站消息待处理或补发尚未完成，
 	// 使用无截止时间的 ctx 也会受到同样的保护。取消 ctx 会中止排空。
 	// 请在 OnMessage 内处理 ErrWouldBlock 并返回 nil，让补发继续。
 	Close(ctx context.Context) error

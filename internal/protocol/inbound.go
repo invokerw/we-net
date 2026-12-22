@@ -11,17 +11,29 @@ import (
 // 只有当前绑定仍然有效时才能处理该帧。若需等待补发完成，唤醒后须再次检查绑定。
 func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 	e.mu.Lock()
-	if e.active != b || e.state == session.StateClosed {
+	if e.active != b {
 		e.mu.Unlock()
 		return false
 	}
 	f := frame.Control
-	// 收到跳号的 DATA 时丢弃整帧，包括捎带的 ACK。
-	// 收到旧版 Gap 请求时也要重新发起双向恢复。
+	if e.state == session.StateClosed {
+		e.mu.Unlock()
+		// 强制关闭时队列已释放，迟到的应答只结束物理链路。
+		if f.Kind == wire.CloseOK {
+			e.disconnect(b, session.Normal)
+		}
+		return false
+	}
+	// 在同一条有序链路上，CLOSE_OK 必须覆盖 CLOSE 之前的全部 DATA。
+	if (f.Kind == wire.CloseOK && (!b.closeSent || f.Ack != e.tx.last)) ||
+		(b.peerClose != 0 && f.Kind != wire.CloseOK) {
+		e.terminate(session.ProtocolError)
+		e.mu.Unlock()
+		return false
+	}
+	// DATA 跳号时丢弃整帧及其捎带的 ACK，断开当前链路，保留收发进度供 RESUME 使用。
 	seq := frame.Message.Seq
-	gap := f.Kind == wire.Data && seq > e.rx.received && seq-e.rx.received > 1
-	legacyGap := f.Kind == wire.ACK && f.Flags == wire.Gap && f.Ack >= e.tx.ack && f.Ack <= b.sent
-	if gap || legacyGap {
+	if f.Kind == wire.Data && seq > e.rx.received && seq-e.rx.received > 1 {
 		e.unbind(b, session.CursorMismatch)
 		e.mu.Unlock()
 		b.stop()
@@ -61,11 +73,10 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 		return false
 	}
 	now := time.Now()
-	b.lastIn = now
-	if f.Ack > e.tx.ack {
-		e.tx.acknowledge(f.Ack)
-		b.resetRTO(now)
+	if !b.closeSent {
+		b.unbindAt = now.Add(idleTimeout)
 	}
+	e.tx.acknowledge(f.Ack)
 	switch f.Kind {
 	case wire.ResumeDone:
 		b.peerDone = true
@@ -73,19 +84,21 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 	case wire.Data:
 		if seq <= e.rx.received {
 			e.stats.Duplicates++
-			b.advertise()
-			break
-		}
-		e.rx.append(frame.Message)
-		if e.rx.received-b.advertised >= ackEvery {
-			b.advertise()
-		} else if b.ackBy.IsZero() {
-			b.ackBy = now.Add(ackDelay)
-			wake(b.timer)
+		} else {
+			e.rx.append(frame.Message)
 		}
 	case wire.Ping:
-		b.pongID, b.pongPending = f.PingID, true
-		b.advertise()
+		if !b.closeSent {
+			// 槽位满时在锁外等待，避免阻塞写协程。CLOSE 发出后不再发送心跳。
+			e.mu.Unlock()
+			select {
+			case b.pong <- f.PingID:
+				wake(b.writer)
+				return true
+			case <-b.ctx.Done():
+				return false
+			}
+		}
 	case wire.Pong:
 		if f.PingID == b.pingID && !b.pingAt.IsZero() {
 			sample := now.Sub(b.pingAt)
@@ -95,20 +108,26 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 				b.srtt += (sample - b.srtt) / 8
 			}
 			b.pingAt = time.Time{}
-			wake(b.timer)
 		}
 	case wire.Close:
-		e.finish(f.Reason, f.Reason == session.Normal)
-		e.unbind(b, f.Reason)
-		e.mu.Unlock()
-		b.stop()
-		return false
+		b.peerClose = f.Reason
+		// 双方都在排空时，先写完自己的 DATA 和 CLOSE，再回复 CLOSE_OK。
+		// 若首发仍依赖对端的 RESUME_DONE，收到 CLOSE 后已无法继续。
+		if e.drainReason != 0 && (f.Reason == session.Normal || f.Reason == session.Shutdown) &&
+			(e.state == session.StateActive || e.tx.last == b.replayEnd) {
+			wake(b.writer)
+		} else {
+			e.finish(f.Reason, f.Reason == session.Normal)
+		}
+	case wire.CloseOK:
+		e.finish(e.drainReason, b.peerClose == session.Normal)
+		if b.peerClose == 0 {
+			e.unbind(b, e.reason)
+			e.mu.Unlock()
+			b.stop()
+			return false
+		}
 	}
 	e.mu.Unlock()
 	return true
-}
-
-func (b *activeBinding) advertise() {
-	b.ackNow = true
-	wake(b.writer)
 }
