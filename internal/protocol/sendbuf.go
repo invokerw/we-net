@@ -5,20 +5,15 @@ import (
 	"errors"
 	"math"
 
-	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 )
 
 var errInvalidSeq = errors.New("protocol: invalid sequence number")
 
-// sendEntry 从首次入队到最后一次补发共用同一份载荷，首次编码成功后改用帧体。
+// sendEntry 入队后保持只读。首发和补发都从同一份原始载荷编码。
 type sendEntry struct {
-	seq                 uint64        // 消息编号后序号不再改变
-	payload             []byte        // 入队时复制的原始载荷，帧体就绪后清空
-	body                wire.DataBody // 可跨链路复用的帧体，不含每次发送时的 ACK
-	prepared, preparing bool          // 帧体是否就绪、是否有写协程正在锁外编码
-	stored              int           // 当前计入发送缓冲区的字节数
-	refs                int           // 环形队列的槽位和每个使用该条目的写协程各持有一个引用
+	seq     uint64
+	payload []byte
 }
 
 // sendBuffer 按首次写出进度划分两个互不重叠的环形队列，由 Engine.mu 保护。
@@ -27,7 +22,7 @@ type sendEntry struct {
 type sendBuffer struct {
 	pending, replay         []*sendEntry // 待发区间 (tried, last] 和重放区间 (floor, tried]
 	last, tried, ack, floor uint64       // 始终满足 ack ≤ floor ≤ tried ≤ last
-	bytes                   uint64       // 包括正在退出的写协程仍持有的载荷
+	bytes                   uint64       // 待发和重放队列中的原始载荷字节数
 	changed                 notification // 唤醒等待入队的发送方
 }
 
@@ -63,22 +58,7 @@ func (tx *sendBuffer) startWrite(item *sendEntry) {
 }
 
 func (tx *sendBuffer) discard() {
-	for _, ring := range [][]*sendEntry{tx.pending, tx.replay} {
-		for _, item := range ring {
-			if item != nil {
-				tx.releaseEntry(item)
-			}
-		}
-	}
-	tx.pending, tx.replay = nil, nil
-}
-
-// releaseEntry 仅在最后一个引用释放时扣减字节数，确保写协程仍持有的载荷计入内存占用。
-func (tx *sendBuffer) releaseEntry(item *sendEntry) {
-	item.refs--
-	if item.refs == 0 {
-		tx.bytes -= uint64(item.stored)
-	}
+	tx.pending, tx.replay, tx.bytes = nil, nil, 0
 }
 
 // discardThrough 移除序号不大于 end 的历史条目。确认和容量淘汰共用此操作。
@@ -86,7 +66,7 @@ func (tx *sendBuffer) discardThrough(end uint64) {
 	for tx.floor < end {
 		tx.floor++
 		slot := (tx.floor - 1) % uint64(len(tx.replay))
-		tx.releaseEntry(tx.replay[slot])
+		tx.bytes -= uint64(len(tx.replay[slot].payload))
 		tx.replay[slot] = nil
 	}
 }
@@ -109,7 +89,7 @@ func (tx *sendBuffer) appendBatch(msgs [][]byte) bool {
 		owned := make([]byte, len(m))
 		copy(owned, m)
 		tx.last++
-		tx.pending[(tx.last-1)%uint64(len(tx.pending))] = &sendEntry{seq: tx.last, payload: owned, stored: len(m), refs: 1}
+		tx.pending[(tx.last-1)%uint64(len(tx.pending))] = &sendEntry{seq: tx.last, payload: owned}
 		tx.bytes += uint64(len(m))
 	}
 	return true

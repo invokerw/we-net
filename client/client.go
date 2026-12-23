@@ -42,7 +42,7 @@ type Stats struct {
 	ResumeFailures  uint64        `json:"resume_failures"`  // 已发起 RESUME 但未成功提交绑定的次数
 	Retransmits     uint64        `json:"retransmits"`      // 累计成功补发的上行 DATA 帧数
 	Duplicates      uint64        `json:"duplicates"`       // 累计丢弃的重复下行 DATA 帧数
-	SendBufBytes    uint64        `json:"send_buf_bytes"`   // 当前会话的发送缓冲区占用，单位为字节
+	SendBufBytes    uint64        `json:"send_buf_bytes"`   // 当前会话待发和重放队列中的原始载荷字节数
 	RecvBufBytes    uint64        `json:"recv_buf_bytes"`   // 当前会话的接收缓冲区占用，单位为字节
 	RTT             time.Duration `json:"rtt"`              // 当前链路的平滑往返时间，无样本时为 0
 }

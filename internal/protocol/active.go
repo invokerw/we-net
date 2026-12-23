@@ -101,58 +101,32 @@ func (b *activeBinding) readLoop() {
 	}
 }
 
-// writeLoop 串行写出握手应答、控制帧和 DATA。实际 I/O 在会话锁外执行，
-// 写入结束后再检查绑定是否仍有效，避免旧链路的结果影响新链路。
+// writeLoop 串行写出握手应答、控制帧和 DATA。实际 I/O 在会话锁外执行。
 func (b *activeBinding) writeLoop() {
-	e := b.engine
-	if b.first.Kind != 0 {
-		ctx, cancel := context.WithDeadline(b.ctx, b.firstDeadline)
-		err := b.link.WriteControl(ctx, b.first)
-		cancel()
-		if err != nil {
-			e.disconnect(b, err)
+	for {
+		f, ok := b.nextWrite()
+		if !ok {
+			return
+		}
+		if err := b.writeFrame(f); err != nil {
+			b.engine.disconnect(b, err)
+			return
+		}
+		if !b.finishWrite(f) {
 			return
 		}
 	}
-	for {
-		job, active := e.nextWrite(b)
-		if !active {
-			return
-		}
-		switch {
-		case job.prepare:
-			e.prepare(b, job)
-		case job.item != nil:
-			err := b.link.WriteData(b.ctx, job.item.body, job.item.seq, job.ack)
-			e.finishWrite(b, job, err)
-			if err != nil {
-				e.disconnect(b, err)
-				return
-			}
-		case job.control.Kind != 0:
-			err := b.link.WriteControl(b.ctx, job.control)
-			if err != nil {
-				e.disconnect(b, err)
-				return
-			}
-			if job.control.Kind == wire.CloseOK {
-				// KCP 可能仍在缓存应答。读协程和定时器继续等待对端应答、EOF 或关闭期限。
-				return
-			}
-			if job.control.Kind == wire.ResumeDone {
-				e.mu.Lock()
-				if e.active == b {
-					b.writingDone, b.localDone = false, true
-					e.completeResume(b)
-				}
-				e.mu.Unlock()
-			}
-		default:
-			select {
-			case <-b.writer:
-			case <-b.ctx.Done():
-				return
-			}
-		}
+}
+
+func (b *activeBinding) writeFrame(f outbound) error {
+	switch f.control.Kind {
+	case wire.ReadyOK:
+		ctx, cancel := context.WithDeadline(b.ctx, b.firstDeadline)
+		defer cancel()
+		return b.link.WriteControl(ctx, f.control)
+	case wire.Data:
+		return b.link.WriteData(b.ctx, f.body, f.seq, f.control.Ack)
+	default:
+		return b.link.WriteControl(b.ctx, f.control)
 	}
 }

@@ -656,64 +656,69 @@ func TestServerSelectedSendCompression(t *testing.T) {
 	}
 }
 
-func TestSendStorageLifetimes(t *testing.T) {
+func TestSendBufBytesWithCompressedReplay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		l := session.DefaultLimits()
-		l.SendMessages = 2
-		a := testEngine(t, l, wire.LZ4)
-		defer a.Close(t.Context())
-		b := testEngine(t, l, wire.None)
-		defer b.Close(t.Context())
-		payload := bytes.Repeat([]byte{'a'}, 2048)
-		if _, err := a.TrySend(payload); err != nil {
+		e := testEngine(t, session.DefaultLimits(), wire.LZ4)
+		defer e.Close(t.Context())
+		go e.Subscribe(nil).Run(e.Session(), session.BuiltinHandler{})
+		want := bytes.Repeat([]byte{'a'}, 2048)
+		payload := bytes.Clone(want)
+		if _, err := e.TrySend(payload); err != nil {
 			t.Fatal(err)
 		}
-		payload[0] = 'z'
-		if _, err := b.TrySend(payload[:1]); err != nil {
+		clear(payload)
+		if s := e.Stats(); s.SendBufBytes != uint64(len(want)) {
+			t.Fatal("pending payload", s)
+		}
+
+		// 首发和换链补发都使用入队时的原文，各自捎带当时的 ACK。
+		checkWrite := func(p *tapLink, ack uint64) {
+			t.Helper()
+			f := p.want(t, wire.Data, 1, ack, 0)
+			frame, err := f.body.AppendFrame(nil, f.seq, f.Ack)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg, gotAck, err := e.codec.Decode(frame)
+			if err != nil || frame[1] != 1 || gotAck != ack || !bytes.Equal(msg.Payload, want) {
+				t.Fatal("compressed DATA", gotAck, err)
+			}
+			if s := e.Stats(); s.SendBufBytes != uint64(len(want)) || !bytes.Equal(e.tx.lookup(1).payload, want) {
+				t.Fatal("replay payload", s)
+			}
+		}
+		first := newTap()
+		startTap(t, e, first, 0)
+		checkWrite(first, 0)
+		first.data(1, nil)
+		e.Detach()
+
+		next := newTap()
+		next.gate = make(chan struct{})
+		resumeTap(t, e, next, 2, 0, 1)
+		checkWrite(next, 1)
+		if _, err := e.TrySend([]byte{1}); err != nil {
 			t.Fatal(err)
 		}
-		p := newTap()
-		p.gate = make(chan struct{}, 1)
-		startTap(t, a, p, 0)
-		sent := p.want(t, wire.Data, 1, 0, 0)
-		encoded, err := sent.body.AppendFrame(nil, 1, 0)
-		if err != nil {
-			t.Fatal(err)
+		if s := e.Stats(); s.SendBufBytes != uint64(len(want)+1) {
+			t.Fatal("pending and replay payloads", s)
 		}
-		m, _, err := a.codec.Decode(encoded)
-		if err != nil || m.Payload[0] != 'a' || encoded[1] != 1 {
-			t.Fatal("payload ownership or compression", err)
-		}
-		stored := sent.body.StoredBytes()
-		if stored <= 0 || stored >= len(payload) || a.Stats().SendBufBytes != uint64(stored) {
-			t.Fatal(stored, a.Stats())
-		}
-		p.gate <- struct{}{}
-		p.quiet(t)
-		a.Detach()
-		p = newTap()
-		p.gate = make(chan struct{}, 1)
-		startTap(t, a, p, 0)
-		retry := p.want(t, wire.Data, 1, 0, 0)
-		if _, err = a.Send(t.Context(), payload[:1]); err != nil {
-			t.Fatal(err)
-		}
-		if retry.body.StoredBytes() != stored {
-			t.Fatal("retry body size changed")
-		}
-		p.pong(1) // 释放环形队列的槽位，此时重试中的写协程仍持有载荷
-		if s := a.Stats(); s.Inflight != 0 || s.SendBufBytes != uint64(stored+1) {
+		// 补发的 WriteData 仍被阻塞，ACK 已经移除了历史，队列中只剩待发消息。
+		next.pong(1)
+		if s := e.Stats(); s.Inflight != 0 || s.SendBufBytes != 1 || s.Retransmits != 0 {
 			t.Fatal(s)
 		}
-		p.gate <- struct{}{}
-		p.want(t, wire.Data, 2, 0, 0)
-		if s := a.Stats(); s.SendBufBytes != 1 {
+		close(next.gate)
+		next.want(t, wire.ResumeDone, 0, 1, 0)
+		next.quiet(t)
+		next.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2, Ack: 1})
+		next.want(t, wire.Data, 2, 1, 0)
+		if s := e.Stats(); s.SendBufBytes != 1 || s.Retransmits != 1 {
 			t.Fatal(s)
 		}
-		p.gate <- struct{}{}
-		p.pong(2)
-		if b.Stats().SendBufBytes != 1 || a.Stats().SendBufBytes != 0 {
-			t.Fatal(b.Stats(), a.Stats())
+		next.pong(2)
+		if s := e.Stats(); s.SendBufBytes != 0 {
+			t.Fatal(s)
 		}
 	})
 }
@@ -791,7 +796,7 @@ func TestBatchTransactionsAndCloseWaiters(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		// 让被阻塞的写协程返回，写出最后一帧 CLOSE_OK 并释放引用。
+		// 让被阻塞的写协程返回，写出最后一帧 CLOSE_OK。
 		close(p.gate)
 		p.want(t, wire.CloseOK, 0, 0, 0)
 		if s := e.Session().Stats(); s.CloseReason != session.Shutdown || s.Acked != 2 || s.SendBufBytes != 0 || s.RecvBufBytes != 0 {
@@ -962,18 +967,21 @@ func TestCloseInterruptsBlockedWrite(t *testing.T) {
 		p := newTap()
 		p.gate = make(chan struct{})
 		startTap(t, e, p, 0)
-		if _, err := e.Send(t.Context(), make([]byte, 8)); err != nil {
+		if _, err := e.SendBatch(t.Context(), messages(2, 8)); err != nil {
 			t.Fatal(err)
 		}
 		p.want(t, wire.Data, 1, 0, 0)
+		if s := e.Stats(); s.SendBufBytes != 16 || s.Inflight != 1 {
+			t.Fatal("expected one pending and one replay entry", s)
+		}
 		closed := make(chan error, 1)
 		go func() { closed <- e.Close(t.Context()) }()
 		synctest.Wait()
-		if s := e.Stats(); s.CloseReason != session.Normal || s.Acked != 0 {
+		if s := e.Stats(); s.CloseReason != session.Normal || s.Acked != 0 || len(closed) != 0 {
 			t.Fatal(s)
 		}
-		if e.Stats().SendBufBytes != 8 {
-			t.Fatal("blocked writer storage not counted")
+		if s := e.Stats(); s.SendBufBytes != 0 {
+			t.Fatal("discarded queues still counted during blocked write", s)
 		}
 		time.Sleep(closeGrace)
 		synctest.Wait()
@@ -983,8 +991,8 @@ func TestCloseInterruptsBlockedWrite(t *testing.T) {
 		if err := <-closed; err != nil {
 			t.Fatal(err)
 		}
-		if e.Stats().SendBufBytes != 0 {
-			t.Fatal("close returned before releasing writer storage")
+		if s := e.Stats(); s.SendBufBytes != 0 || s.Sent != 0 {
+			t.Fatal("late write changed closed session stats", s)
 		}
 	})
 }
@@ -1005,8 +1013,9 @@ func TestRollingReplayStorage(t *testing.T) {
 			payload[0] = 0
 			f := p.want(t, wire.Data, seq, 0, 0)
 			p.pong(seq)
-			if e.Stats().SendBufBytes != 0 || f.body.StoredBytes() != 4 {
-				t.Fatal(seq, e.Stats())
+			frame, err := f.body.AppendFrame(nil, seq, 0)
+			if err != nil || !bytes.Equal(frame[18:], bytes.Repeat([]byte{byte(seq)}, 4)) || e.Stats().SendBufBytes != 0 {
+				t.Fatal(seq, e.Stats(), err)
 			}
 		}
 		if first, err := e.SendBatch(t.Context(), messages(5, 2)); first != 8 || err != nil {

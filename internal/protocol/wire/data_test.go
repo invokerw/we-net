@@ -68,9 +68,17 @@ func TestDesignVectors(t *testing.T) {
 		if err != nil || !bytes.Equal(decoded.Payload, tt.payload) {
 			t.Fatalf("round trip failed for seq %d: %v", tt.seq, err)
 		}
+		body, err = c.EncodeBody(msg.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
 		retry, err := body.AppendFrame(nil, tt.seq, 99)
-		if err != nil || !bytes.Equal(retry[headerSize:], encoded[headerSize:]) || binary.BigEndian.Uint64(retry[10:18]) != 99 {
-			t.Fatal("retransmission changed the retained body or lost its new ACK")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resent, retryAck, err := c.Decode(retry)
+		if err != nil || resent.Seq != tt.seq || retryAck != 99 || !bytes.Equal(resent.Payload, tt.payload) {
+			t.Fatal("re-encoded DATA changed the message or lost its new ACK", err)
 		}
 	}
 }

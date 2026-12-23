@@ -94,7 +94,7 @@ srv, err := server.New(listen, handler, server.WithLimits(limits))
 - DATA 和心跳都捎带累计 ACK。双方每 5 秒发一次 PING，收到后回复 PONG。纯单向发送时，确认可能要等到下一次心跳。关闭握手独立于心跳。连续 30 秒没有有效入站帧才判定心跳超时，ACK 停滞不会触发断链。详见[补发与探测](docs/design.md#63-补发与探测)。
 - 待发槽位在首次写出前释放，写协程无需等待 ACK 才能继续发送。`ReplayMessages` 为零时跟随 `SendMessages`，正值可单独设置。历史仅保存最近尝试写出的未确认消息，容量用尽时淘汰最早的消息。离线排队不会覆盖历史。收到跳号 DATA 时断开物理链路并尝试恢复。若任一端缺少所需历史，双方都不补发，客户端以 `CursorMismatch` 结束旧会话。
 - 接收队列刚满仍可处理控制帧和重复消息。若下一条按序到达的新消息仍无法入队，本端记录一次告警并以 `session.ReceiveQueueFull` 结束会话。游戏需要重新登录并同步状态。设置 `ReceiveMessages` 时要考虑业务短暂停顿和补发时的突发流量。
-- `session.Diagnostics` 提供单个会话的只读统计。[会话接口](session/session.go) · [诊断字段](session/stats.go)
+- `session.Diagnostics` 提供单个会话的只读统计。`SendBufBytes` 只统计待发和重放队列中的原始载荷字节数。启用压缩时，首发和补发都从原文编码，压缩率不影响这个值。消息一旦被确认或淘汰，就从统计中扣除。[会话接口](session/session.go) · [诊断字段](session/stats.go)
 
 ### 断线后何时恢复玩家操作
 

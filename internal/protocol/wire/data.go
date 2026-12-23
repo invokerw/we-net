@@ -50,17 +50,13 @@ func NewDataCodec(maxPlain int, compression Compression) (*DataCodec, error) {
 
 func (c *DataCodec) MaxPlain() int { return c.maxPlain }
 
-// DataBody 保存编码后不可变的 DATA 帧体，供重传时复用。
+// DataBody 是本次写入的 DATA 帧体，组帧时再填入序号和 ACK。
 type DataBody struct {
 	flags byte
 	body  []byte
 }
 
-// StoredBytes 返回发送缓冲区为该帧体保留的容量，单位为字节。
-func (d DataBody) StoredBytes() int { return cap(d.body) }
-
-// EncodeBody 成功后接管发送缓冲区中的消息。未压缩时复用原始载荷，
-// 压缩后只保留原始长度和 LZ4 数据块。
+// EncodeBody 只读访问原始载荷。未压缩时直接引用载荷，组帧前调用方须保持其内容不变。
 func (c *DataCodec) EncodeBody(payload []byte) (DataBody, error) {
 	if len(payload) > c.maxPlain {
 		return DataBody{}, session.ErrTooLarge
@@ -78,7 +74,7 @@ func (c *DataCodec) EncodeBody(payload []byte) (DataBody, error) {
 	return data, nil
 }
 
-// AppendFrame 将保留的帧体与本次发送时的 ACK 组装成帧，追加到 dst。
+// AppendFrame 将帧头和帧体追加到 dst。
 func (d DataBody) AppendFrame(dst []byte, seq, ack uint64) ([]byte, error) {
 	if seq == 0 {
 		return dst, ErrInvalidFrame

@@ -93,7 +93,7 @@ func (b *Binding) Reject(ctx context.Context, reason session.Reason) {
 	}
 }
 
-// WriteData 复用已编码的帧体，按本次写入的序号和确认进度组帧，再交给当前链路。
+// WriteData 按本次写入的序号和确认进度组帧，再交给当前链路。
 func (b *Binding) WriteData(ctx context.Context, body wire.DataBody, seq, ack uint64) error {
 	p, err := body.AppendFrame(nil, seq, ack)
 	if err != nil {
