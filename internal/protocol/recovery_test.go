@@ -283,8 +283,8 @@ func TestReplayQueueAcrossFailedReadyAndPartialAck(t *testing.T) {
 			p.want(t, wire.Data, seq, 0, 0)
 			p.pong(seq)
 		}
-		if e.Stats().SendBufBytes != 0 || e.Stats().Acked != 5 {
-			t.Fatal("ACK did not release payloads", e.Stats().SendBufBytes, e.Stats())
+		if s := e.Stats(); s.SendBufBytes != 5 || s.Acked != 5 || s.Inflight != 0 {
+			t.Fatal(s)
 		}
 	})
 }
@@ -868,11 +868,12 @@ func TestDuplexReplyAfterResumeWithoutACK(t *testing.T) {
 			p.data(seq, nil)
 			p.want(t, wire.Data, seq+1, seq, 0)
 		}
-		if e.rx.handled != 3 || e.Stats().Inflight != 4 {
-			t.Fatal(e.Stats())
+		before := e.Stats()
+		if e.rx.handled != 3 || before.Inflight != 4 {
+			t.Fatal(before)
 		}
 		p.pong(4)
-		if st := e.Stats(); st.State != session.StateActive || st.SendBufBytes != 0 || st.Retransmits != 0 {
+		if st := e.Stats(); st.State != session.StateActive || st.Acked != 4 || st.SendBufBytes != before.SendBufBytes || st.Retransmits != 0 {
 			t.Fatal(st)
 		}
 	})
@@ -953,7 +954,7 @@ func TestReplaySurvivesHistoryOverwriteAfterCommit(t *testing.T) {
 		p.want(t, wire.Data, 3, 0, 0)
 		p.want(t, wire.Data, 4, 0, 0)
 		p.pong(4)
-		if s := e.Stats(); s.SendBufBytes != 0 || s.Retransmits != 2 || s.State != session.StateActive {
+		if s := e.Stats(); s.SendBufBytes != 2 || s.Acked != 4 || s.Retransmits != 2 || s.State != session.StateActive {
 			t.Fatal(s)
 		}
 	})

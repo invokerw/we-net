@@ -112,13 +112,9 @@ func (e *Engine) Stats() session.Stats {
 	return s
 }
 
-// acknowledge 在会话锁内提交已校验的累计确认。即使对应 DATA 已被覆盖，
-// 仍要推进握手、统计和排空使用的确认进度。
+// acknowledge 在会话锁内推进累计确认，发送历史只随入队滚动。
 func (e *Engine) acknowledge(ack uint64) {
-	if ack > e.ack {
-		e.ack = ack
-		e.tx.releaseThrough(ack)
-	}
+	e.ack = max(e.ack, ack)
 }
 
 // Activate 假定收发两个方向均已就绪，跳过 READY 交换，直接绑定链路。

@@ -56,7 +56,7 @@ func TestDetachedStorm(t *testing.T) {
 	for range connections {
 		b, _, app := s.openPeer(t)
 		links = append(links, b)
-		// 暂不发送 ACK，让所有已尝试写出的消息都保留在重放历史中。
+		// 整批消息都在默认历史容量内，断线后仍保留所有载荷。
 		if err := app.Session.(session.BatchSender).SendBatch(s.ctx, batch); err != nil {
 			t.Fatal(err)
 		}

@@ -6,7 +6,7 @@ import "errors"
 type Limits struct {
 	SendMessages    int // 等待首次写出的消息数上限，也限制单批条数
 	ReceiveMessages int // 接收队列槽位数，每个槽位容纳一条消息
-	ReplayMessages  int // 最多保留最近入队的多少条 DATA，满时覆盖最早的条目，0 跟随 SendMessages
+	ReplayMessages  int // 保留最近入队的 DATA 条数，含已确认的消息，0 跟随 SendMessages
 }
 
 // DefaultLimits 返回默认配置，待发和接收上限各为 64 条，历史深度跟随待发上限。

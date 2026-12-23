@@ -255,11 +255,11 @@ func TestContinuousWritesWithoutACK(t *testing.T) {
 		p.pong(68)
 		p.pong(68)
 		p.quiet(t)
-		if s := e.Stats(); s.SendBufBytes != 2 || s.Inflight != 2 {
+		if s := e.Stats(); s.SendBufBytes != 4 || s.Inflight != 2 {
 			t.Fatal(s)
 		}
 		p.pong(70)
-		if s := e.Stats(); s.Acked != 70 || s.SendBufBytes != 0 {
+		if s := e.Stats(); s.Acked != 70 || s.Inflight != 0 || s.SendBufBytes != 4 {
 			t.Fatal(s)
 		}
 	})
@@ -532,7 +532,7 @@ func TestOneWayWritesDoNotPostponeProbe(t *testing.T) {
 		time.Sleep(probeInterval)
 		p.replyToPing(t, 0, 4)
 		p.quiet(t)
-		if s := e.Stats(); s.State != session.StateActive || s.Acked != 4 || s.SendBufBytes != 0 || s.Retransmits != 0 {
+		if s := e.Stats(); s.State != session.StateActive || s.Acked != 4 || s.SendBufBytes != 4 || s.Retransmits != 0 {
 			t.Fatal(s)
 		}
 	})
@@ -726,12 +726,13 @@ func TestSendBufBytesWithCompressedReplay(t *testing.T) {
 		if _, err := e.TrySend([]byte{1}); err != nil {
 			t.Fatal(err)
 		}
-		if s := e.Stats(); s.SendBufBytes != uint64(len(want)+1) {
+		wantBytes := uint64(len(want) + 1)
+		if s := e.Stats(); s.SendBufBytes != wantBytes {
 			t.Fatal("pending and replay payloads", s)
 		}
-		// 补发的 WriteData 仍被阻塞，ACK 已经移除了历史，队列中只剩待发消息。
+		// 补发的 WriteData 仍被阻塞，ACK 只更新确认进度，两条原文都保留在历史中。
 		next.pong(1)
-		if s := e.Stats(); s.Inflight != 0 || s.SendBufBytes != 1 || s.Retransmits != 0 {
+		if s := e.Stats(); s.Inflight != 0 || s.SendBufBytes != wantBytes || s.Retransmits != 0 {
 			t.Fatal(s)
 		}
 		close(next.gate)
@@ -739,11 +740,11 @@ func TestSendBufBytesWithCompressedReplay(t *testing.T) {
 		next.quiet(t)
 		next.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2, Ack: 1})
 		next.want(t, wire.Data, 2, 1, 0)
-		if s := e.Stats(); s.SendBufBytes != 1 || s.Retransmits != 1 {
+		if s := e.Stats(); s.SendBufBytes != wantBytes || s.Retransmits != 1 {
 			t.Fatal(s)
 		}
 		next.pong(2)
-		if s := e.Stats(); s.SendBufBytes != 0 {
+		if s := e.Stats(); s.Acked != 2 || s.SendBufBytes != wantBytes {
 			t.Fatal(s)
 		}
 	})
@@ -1040,8 +1041,20 @@ func TestRollingReplayStorage(t *testing.T) {
 			f := p.want(t, wire.Data, seq, 0, 0)
 			p.pong(seq)
 			frame, err := f.body.AppendFrame(nil, seq, 0)
-			if err != nil || !bytes.Equal(frame[18:], bytes.Repeat([]byte{byte(seq)}, 4)) || e.Stats().SendBufBytes != 0 {
+			if err != nil || !bytes.Equal(frame[18:], bytes.Repeat([]byte{byte(seq)}, 4)) {
 				t.Fatal(seq, e.Stats(), err)
+			}
+			if s := e.Stats(); s.Acked != seq || s.SendBufBytes != 4*min(seq, uint64(l.ReplayMessages)) {
+				t.Fatal(seq, s)
+			}
+		}
+		// 逐条确认并绕环后，历史仍保留最近入队的 5、6、7。
+		if e.tx.floor != 4 || e.tx.lookup(4) != nil {
+			t.Fatal(e.tx.floor)
+		}
+		for seq := uint64(5); seq <= 7; seq++ {
+			if item := e.tx.lookup(seq); item == nil || !bytes.Equal(item.payload, bytes.Repeat([]byte{byte(seq)}, 4)) {
+				t.Fatal(seq, item)
 			}
 		}
 		if first, err := e.SendBatch(t.Context(), messages(5, 2)); first != 8 || err != nil {
@@ -1075,7 +1088,7 @@ func TestRollingReplayStorage(t *testing.T) {
 		p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2, Ack: 12})
 		p.want(t, wire.Data, 13, 0, 0)
 		p.pong(13)
-		if s := e.Stats(); s.Retransmits != 2 || s.SendBufBytes != 0 || s.Acked != 13 {
+		if s := e.Stats(); s.Retransmits != 2 || s.SendBufBytes != 5 || s.Acked != 13 {
 			t.Fatal(s)
 		}
 	})
@@ -1109,7 +1122,7 @@ func TestAckProgressAcrossHistoryOverwrite(t *testing.T) {
 		if err != nil || cur.TxAck != 1 || e.Cursors() != cur {
 			t.Fatal(cur, err)
 		}
-		// 只有提交绑定才采纳新的对端游标，并释放仍在历史中的第 3 条。
+		// 提交绑定才采纳新的对端游标。第 3 条仍在历史中，只补发第 4 条。
 		p = newTap()
 		peer := wire.Control{Kind: wire.ReadyOK, Epoch: 2, Ack: 3}
 		if err := e.Commit(p, peer, e.Ready(wire.Ready, 2), time.Time{}); err != nil {
@@ -1117,8 +1130,20 @@ func TestAckProgressAcrossHistoryOverwrite(t *testing.T) {
 		}
 		p.want(t, wire.Data, 4, 0, 0)
 		p.want(t, wire.ResumeDone, 0, 0, 0)
-		if s := e.Stats(); s.Acked != 3 || s.Inflight != 1 || s.SendBufBytes != 1 || e.Cursors().TxAck != 3 {
+		if s := e.Stats(); s.Acked != 3 || s.Inflight != 1 || s.SendBufBytes != 2 || e.Cursors().TxAck != 3 || e.tx.lookup(3) == nil {
 			t.Fatal(s, e.Cursors())
+		}
+		// 即使历史完整，换链时对端的接收游标也不能低于已确认的序号。
+		if _, err := e.Reserve(wire.Control{Ack: 2}); err != session.CursorMismatch || e.State() != session.StateRecovering {
+			t.Fatal(err, e.State())
+		}
+		p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2, Ack: 4})
+		if s := e.Stats(); s.State != session.StateActive || s.Acked != 4 || s.SendBufBytes != 2 {
+			t.Fatal(s)
+		}
+		e.Detach()
+		if err := e.Activate(newTap(), 3); err != session.CursorMismatch {
+			t.Fatal(err)
 		}
 	})
 }
@@ -1183,7 +1208,7 @@ func TestBlockedBatchLeavesHistoryUnchangedOnDetach(t *testing.T) {
 			second.want(t, wire.Data, seq, 0, 0)
 		}
 		second.pong(64)
-		if s := e.Stats(); s.State != session.StateActive || s.Acked != 64 || s.Retransmits != 32 || s.SendBufBytes != 0 {
+		if s := e.Stats(); s.State != session.StateActive || s.Acked != 64 || s.Retransmits != 32 || s.SendBufBytes != 64 {
 			t.Fatal(s)
 		}
 	})
@@ -1575,7 +1600,7 @@ func TestEnqueueOverwritesHistoryWhileWriteBlocked(t *testing.T) {
 				t.Fatal(s)
 			}
 			p.pong(4)
-			if s := e.Stats(); s.SendBufBytes != 0 {
+			if s := e.Stats(); s.Acked != 4 || s.SendBufBytes != 7 {
 				t.Fatal(s)
 			}
 		})

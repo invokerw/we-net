@@ -86,7 +86,7 @@ func (e *Engine) beginDrain(reason session.Reason) {
 	}
 }
 
-// waitDrain 等待 CLOSE_OK 或会话终止。普通 ACK 只释放历史，不能完成关闭握手。
+// waitDrain 等待 CLOSE_OK 或会话终止。普通 ACK 只能推进确认进度，不能完成关闭握手。
 func (e *Engine) waitDrain(ctx context.Context, last uint64, mayYield bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()

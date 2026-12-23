@@ -111,7 +111,7 @@ we-net/
 │   ├── outbound.go         # DATA 排队、帧写出与进度报告
 │   ├── lifecycle.go        # 状态变化、快照与停服
 │   ├── recovery.go         # 游标、预留与绑定提交
-│   ├── sendbuf.go          # DATA 入队、滚动历史与累计确认
+│   ├── sendbuf.go          # DATA 入队与滚动历史
 │   ├── recvbuf.go          # 接收队列与处理进度
 │   ├── wire/
 │   └── secure/
@@ -310,13 +310,13 @@ OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。READY 和 READY_OK 分别携带�
 | `txAck` | 已从活动帧或成功握手获知的对端累计接收序号。 |
 | `rx` | 本端已连续接收入会话队列的最大对端序号，初值为 0。 |
 
-每个方向满足 `0 ≤ txAck ≤ txTried ≤ txLast`。`Engine` 保存 `tried` 和 `ack`，供握手、排空和统计共用。`sendBuffer` 只管理历史区间 `(floor, last]` 及其原始载荷。历史深度为 `H` 时，`floor = max(txAck, txLast − H)`，可以超过 `txTried`。
+每个方向满足 `0 ≤ txAck ≤ txTried ≤ txLast`。`Engine` 保存 `tried` 和 `ack`，供握手、排空和统计共用。`sendBuffer` 只管理历史区间 `(floor, last]` 及其原始载荷。会话关闭前，历史深度为 `H` 时，`floor = max(0, txLast − H)`，可以低于 `txAck`，也可以超过 `txTried`。
 
 例如历史深度为 2、已尝试写到 10、对端确认到 8。入队 11、12 会覆盖 9、10，此时 `floor = 10`，`ack = 8`。随后收到 ACK 9，`ack` 前进到 9，历史仍保留 11、12。再追加 13 会覆盖尚未写出的 11，原链路的写队列仍可正常发出 11。
 
 ### 6.1 发送
 
-`Send`、`TrySend` 和 `SendBatch` 在会话锁内检查整批容量、复制载荷、连续编号并追加到 `sendBuffer` 的环形历史。`txLast − txTried` 不能超过 `SendMessages`。批量提交失败时，序号、历史和写队列都保持不变。累计 ACK 前进时释放仍在历史中的已确认条目，覆盖历史不会推进 ACK。
+`Send`、`TrySend` 和 `SendBatch` 在会话锁内检查整批容量、复制载荷、连续编号并追加到 `sendBuffer` 的环形历史。`txLast − txTried` 不能超过 `SendMessages`。批量提交失败时，序号、历史和写队列都保持不变。历史满时，新消息覆盖最早的条目。累计 ACK 不改变历史，覆盖历史也不推进 ACK。
 
 每次绑定创建独立的 `writeCh`，控制帧和 DATA 由同一个写协程按 FIFO 顺序发出。`Active` 下，入队同时将 DATA 的引用投递到 `writeCh`。离线、恢复握手及补发期间，新消息只追加到历史。旧链路解绑后丢弃它的写队列，换链只依赖历史和游标。
 
@@ -348,7 +348,7 @@ bindingActive → bindingCloseQueued → bindingCloseSent
 
 首发和补发都在锁外编码。写协程随后在锁内复核绑定、读取当前 `rx` 并更新本链路的 ACK 上限。首发在调用 `WriteData` 之前推进 `txTried`、释放名额并唤醒等待者。网络 I/O 在锁外执行。即使写入报错，对端也可能已经收到这条 DATA，是否补发由下次握手时对端报告的 `rx` 决定。
 
-`SendBufBytes` 统计发送历史和当前链路待写 DATA 的 `len(payload)`，按序号去重。被历史覆盖、仍在当前链路排队的条目计到实际开始写出或解绑。仅由在途写调用持有的载荷、临时帧体和密文不计入。会话关闭时归零。
+`SendBufBytes` 统计发送历史和当前链路待写 DATA 的 `len(payload)`，按序号去重。历史中的已确认消息仍计入统计。被历史覆盖、仍在当前链路排队的条目计到实际开始写出或解绑。仅由在途写调用持有的载荷、临时帧体和密文不计入。会话关闭时归零。
 
 ### 6.2 接收与过载
 
@@ -447,7 +447,7 @@ sequenceDiagram
 
 1. 客户端发送 RESUME，头部 `ack = C.rx` 表示最后连续接收的下行序号。服务端验证令牌、保护方式、固定参数和水位。服务端检查自己的历史覆盖完整下行区间 `(C.rx, S.txLast]`。通过后隔离旧链路、固定补发截止序号，响应 RESUME_OK。响应头部的 `ack = S.rx` 表示最后连续接收的上行序号。两端仍核对 `本地.txAck ≤ 对端.rx ≤ 本地.txTried` 及 `对端.txAck ≤ 本地.rx ≤ 对端.txTried`，防止确认回退或超前。
 2. 客户端检查自己的历史覆盖完整上行区间 `(S.rx, C.txLast]`。任一端缺一包就发 `REJECT(CursorMismatch)`。服务端可在 RESUME 后拒绝，客户端可在 RESUME_OK 后用 REJECT 结束候选。两端都通过才交换 READY / READY_OK，在此之前候选不承载业务 DATA。预留只固定游标，握手期间新入队的 DATA 仍可覆盖历史。
-3. 两端预留时各自固定 `replayEnd = txTried`，通过 READY 和 READY_OK 交换。对端的截止序号必须等于它在 RESUME 或 RESUME_OK 中报告的 `txTried`。服务端收到匹配的 READY 后提交，先写 READY_OK。客户端收到匹配的 READY_OK 后提交。提交前再次检查 `floor ≤ 对端.rx ≤ txTried`，历史不足则拒绝本次提交。提交时才按对端的 `rx` 释放历史。各自进入 `Recovering`，向已发布的会话报告 `OnReconnect`，补发 `(对端.rx, 本端.replayEnd]`。`Retransmits` 只统计成功补发的 DATA。
+3. 两端预留时各自固定 `replayEnd = txTried`，通过 READY 和 READY_OK 交换。对端的截止序号必须等于它在 RESUME 或 RESUME_OK 中报告的 `txTried`。服务端收到匹配的 READY 后提交，先写 READY_OK。客户端收到匹配的 READY_OK 后提交。提交前再次检查 `max(txAck, floor) ≤ 对端.rx ≤ txTried`，游标回退、超前或历史不足时拒绝提交。提交时才按对端的 `rx` 更新 `txAck`。各自进入 `Recovering`，向已发布的会话报告 `OnReconnect`，补发 `(对端.rx, 本端.replayEnd]`。`Retransmits` 只统计成功补发的 DATA。
 4. 业务协程按序记录 `OnMessage` 成功返回的最后序号 `handled`。它跨链路保留，可能落后于已经确认入队的 `rx`。`handled == 对端.replayEnd` 时，`timerLoop` 在本端补发 DATA 之后排入一次 RESUME_DONE。即使双方补发区间均为空，也要等待此前已入队的回调处理完并交换确认。补发期间 PING、PONG 和关闭握手仍可捎带累计确认。
 5. 每端等自己的 RESUME_DONE 写成功，并收到对端同一代次的 RESUME_DONE 后，按第 6.1 节检查待首发区间。只有区间完整才进入 `Active`，通知 `OnResumeComplete`，按序发送新消息。确认须覆盖本端截止序号，且对端的补发 DATA 已收齐。错误代次、重复确认、提前确认或提前发送新 DATA 都会导致 `ProtocolError`。校验失败的帧不推进 ACK。
 6. 同一时刻只允许一个候选绑定，其他尝试返回 `Busy`。每次预留的 `epoch` 单调递增。旧链路的迟到帧、写完成和定时器事件不能修改新绑定。若补发途中再次断线，本端放弃未完成的确认，保留原补发截止序号。下次按最新 `rx` 和现存缓存重新校验，已入队的消息无需重复投递。上轮等待发送的新消息仍在原截止序号之后。
@@ -656,7 +656,7 @@ func (c *Client) Stats() Stats
 - 每条活动链路各有一个读循环、写循环和定时循环。`timerLoop` 负责绑定状态迁移和控制帧调度，`writeLoop` 独占链路写入。会话水位、缓冲和绑定由 `Engine.mu` 保护。
 - 网络 I/O、压缩、解密和业务代码都在锁外运行。
 - 读协程解压后、写协程编码后，都在提交进度前核对链路归属。旧链路迟到的写入结果不会更新当前会话的统计。
-- 载荷入队后只读。旧链路和新链路的写协程可以同时读取同一份原文。即使 ACK 早于写调用返回，移除历史条目也不影响正在进行的写入。
+- 载荷入队后只读。旧链路和新链路的写协程可以同时读取同一份原文。新消息覆盖历史条目时，正在进行的写入仍持有原文。
 - 解绑时隔离旧代次、记录离线起点，随后取消 I/O 并回收旧循环。宽限期结束时关闭会话并撤销令牌。
 - 应用调用 `Close(ctx)` 后，写者按序发送剩余 DATA 和 `CLOSE(Normal)`，由 `CLOSE_OK` 确认最终接收进度。`Shutdown` 按第 8.2 节保留活动写者直到排空或到期。会话终止会取消业务 ctx、唤醒等待者并释放发送历史。
 - 所有 goroutine 都有 ctx 或 done 通道出口；测试用 `goleak` 检查。
@@ -706,7 +706,7 @@ wenetbench run -endpoint tcp://127.0.0.1:7000 \
 | --- | --- |
 | wire | 固定向量覆盖第 5.1 节的 `hi` 和 512 个 `a`，以及空载荷、65,501 B 上限、LZ4 块截断与多余字节。用服务端指定的双向上限验证发送、接收和恢复后的边界。fuzz 覆盖非法标志、长度和解压超限。 |
 | secure | 签名、RSA 换钥与 AES-GCM 向量、双端加解密、记录计数器、认证失败、令牌恒时比较。 |
-| sendbuf/ack | 验证无 ACK 连续写出、滚动淘汰、双向 DATA 捎带确认、定时心跳和未来 ACK。区分 ACK 停滞和链路失联。跳号 DATA 的捎带 ACK 也被丢弃。写入阻塞时收到 ACK 或清空队列，立即更新原始载荷字节数。 |
+| sendbuf/ack | 验证无 ACK 连续写出、滚动淘汰、双向 DATA 捎带确认、定时心跳和未来 ACK。区分 ACK 停滞和链路失联。跳号 DATA 的捎带 ACK 也被丢弃。写入阻塞时收到 ACK，历史和原始载荷字节数保持不变，会话关闭后字节数归零。 |
 | recvbuf/过载 | 验证满队列时控制帧、重复 DATA 和跳号处理。按序新 DATA 无法入队时只告警并关闭一次。覆盖补发期间过载和 CLOSE 丢失。 |
 | 缓冲与批量 API | 首发和换链补发均保留原文，按当次 ACK 重新组帧，启用加密时重新加密。取消和超容时批量提交不留半批或序号空洞。持有并修改已交付的 `OnMessage` 载荷，后续交付、池复用和关闭后互不影响。 |
 | resume | 在 DATA 交付和确认、RESUME_OK、READY、READY_OK、RESUME_DONE 前后断线，验证参数沿用、补发截止序号、身份一致、并发接管和旧链路围栏。覆盖宽限期到期与 READY 竞争、服务重启。 |

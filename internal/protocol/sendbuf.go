@@ -16,7 +16,7 @@ type sendEntry struct {
 	payload []byte
 }
 
-// sendBuffer 只保存最近入队且尚未确认的 DATA，由 Engine.mu 保护。
+// sendBuffer 按入队顺序保留最近的 DATA，满时覆盖最早的条目，由 Engine.mu 保护。
 // ring 覆盖 (floor, last]。入队就可能淘汰尚未写出的消息，因此 floor 可超过 tried。
 type sendBuffer struct {
 	ring        []*sendEntry
@@ -59,16 +59,6 @@ func (tx *sendBuffer) append(payload []byte) (item, evicted *sendEntry) {
 
 func (tx *sendBuffer) discard() {
 	tx.ring, tx.floor, tx.bytes = nil, tx.last, 0
-}
-
-// releaseThrough 释放历史中序号不超过 seq 的条目，已覆盖的部分无需处理。
-func (tx *sendBuffer) releaseThrough(seq uint64) {
-	for tx.floor < seq {
-		tx.floor++
-		slot := tx.slot(tx.floor)
-		tx.bytes -= uint64(len(tx.ring[slot].payload))
-		tx.ring[slot] = nil
-	}
 }
 
 // Send 复制消息并分配序号，在线时同时交给当前链路。

@@ -21,6 +21,11 @@ func (e *Engine) Cursors() Cursors {
 	return Cursors{e.tx.last, e.tried, e.ack, e.rx.received}
 }
 
+// 对端接收游标不能回退或超前，发送历史还须覆盖游标之后的全部消息。
+func (e *Engine) validPeerRx(rx uint64) bool {
+	return max(e.ack, e.tx.floor) <= rx && rx <= e.tried
+}
+
 // Reserve 先用同一份快照校验双向游标，再隔离旧链路。
 // 即使 READY_OK 丢失，对端也可能已提交绑定。因此，候选连接失败或补发中断时，
 // 仍须保留已承诺的截止序号。握手期间若新消息覆盖历史，Commit 会再次拒绝缺口。
@@ -38,7 +43,7 @@ func (e *Engine) Reserve(peer wire.Control) (Cursors, error) {
 	}
 	// 补发中断时，即使只有前几条消息进入本端接收队列，
 	// 对端仍须保证能补发到上次提交的截止序号。
-	if peer.Ack < e.tx.floor || peer.Ack > e.tried ||
+	if !e.validPeerRx(peer.Ack) ||
 		peer.TxAck > e.rx.received || peer.TxTried < max(e.rx.received, e.committedPeerTried) {
 		return Cursors{}, session.CursorMismatch
 	}
@@ -99,7 +104,7 @@ func (e *Engine) Commit(link ActiveLink, peer, local wire.Control, deadline time
 		return errors.New("protocol: nil active link")
 	}
 	peerRx := peer.Ack
-	if peerRx > e.tried || peerRx < e.tx.floor {
+	if !e.validPeerRx(peerRx) {
 		return session.CursorMismatch
 	}
 	switch e.state {

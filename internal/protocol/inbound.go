@@ -48,7 +48,7 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 		b.stop()
 		return false
 	}
-	// 先校验两个方向的补发边界，再按捎带的 ACK 释放存储空间。
+	// 先校验两个方向的补发边界，再提交捎带的 ACK。
 	badDone := f.Kind == wire.ResumeDone && (e.state != session.StateRecovering || b.peerDone ||
 		f.Epoch != b.epoch || f.Ack != e.tried || e.rx.received != e.committedPeerTried)
 	newData := f.Kind == wire.Data && e.state == session.StateRecovering && seq > e.committedPeerTried

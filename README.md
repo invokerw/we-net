@@ -55,7 +55,7 @@ c, err := client.New("tcp://127.0.0.1:7111", client.BuiltinHandler{})
 limits := server.DefaultLimits()
 limits.MaxPlain = 16 << 10 // 双向单条消息最多 16 KiB
 limits.GracePeriod = 30 * time.Second
-limits.ReplayMessages = 32 // 保留最近入队的 32 条下行 DATA，确认后提前释放
+limits.ReplayMessages = 32 // 保留最近入队的 32 条下行 DATA，含已确认的消息
 srv, err := server.New(listen, handler, server.WithLimits(limits))
 ```
 
@@ -92,7 +92,7 @@ srv, err := server.New(listen, handler, server.WithLimits(limits))
 - 临时网络故障、`Busy` 和 `Incompatible` 会触发退避重试。收到明确的 `Shutdown` 时停止重试。首次建连通过 `Connect` 返回原因，已交付的会话通过 `OnClose` 通知业务。会话结束后可在原客户端上再次 `Connect`，调用过 `Client.Close` 的客户端则已永久关闭。
 - `Send(ctx, payload)` 成功表示本地已入队。`Close(ctx)` 写完最后一条 DATA 后发送 `CLOSE`，通过对端的 `CLOSE_OK` 确认消息已入队。若等待超时，返回 `ctx.Err()` 并结束会话。技能是否命中等业务结果由游戏另发消息返回。
 - DATA 和心跳都捎带累计 ACK。双方每 5 秒安排一次 PING，收到后回复同编号的 PONG。控制帧和 DATA 共用当前链路的 FIFO 写队列。纯单向发送时，确认可能要等到下一次心跳。关闭握手独立于心跳。连续 30 秒没有有效入站帧才判定心跳超时，ACK 停滞不会触发断链。详见[补发与探测](docs/design.md#63-补发与探测)。
-- `SendMessages` 限制等待首次写出的消息数。开始写出就释放名额，无需等待 ACK。`ReplayMessages` 决定发送历史保留最近多少条 DATA，零值跟随 `SendMessages`。
+- `SendMessages` 限制等待首次写出的消息数。开始写出就释放名额，无需等待 ACK。`ReplayMessages` 决定发送历史保留最近多少条 DATA，零值跟随 `SendMessages`。已确认的消息保留到被新消息覆盖或会话关闭。
 - **每次入队都可能覆盖旧历史**，包括离线和恢复期间。当前链路已排队的消息仍会按序写出。断线后只能从历史恢复，缺少任何必需的消息都会导致 `CursorMismatch`。例如历史深度为 2 时，入队 11、12 会淘汰 9、10。此时若对端只收到 8，就无法继续原会话。
 - 接收队列刚满仍可处理控制帧和重复消息。若下一条按序到达的新消息仍无法入队，本端记录一次告警并以 `session.ReceiveQueueFull` 结束会话。游戏需要重新登录并同步状态。设置 `ReceiveMessages` 时要考虑业务短暂停顿和补发时的突发流量。
 - `session.Diagnostics` 提供单个会话的只读统计。`SendBufBytes` 统计发送历史和当前链路待写 DATA 的原始载荷字节数，同一条只计一次。如果历史已覆盖某条待写消息，统计会保留其字节数，直到消息开始写出或链路解绑。首发和补发都从原文编码，压缩率不影响这个值。[会话接口](session/session.go) · [诊断字段](session/stats.go)
