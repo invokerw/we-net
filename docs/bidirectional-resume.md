@@ -1,6 +1,24 @@
 # 双向会话恢复验收
 
-## we-net/7 独立历史与有限恢复
+## 当前实现的滚动历史与 FIFO 写队列
+
+- [发送测试](../internal/protocol/engine_test.go)让 DATA 1 阻塞，继续提交 2、3、4。历史深度为 2 时只保留 3、4，原链路仍可发送 2。此时换链若需要 2，校验必须返回 `CursorMismatch`。另验证控制帧按入队顺序写出，满载时仍有独立的心跳和 DATA 名额。CLOSE 仅排队时收到的 CLOSE_OK 即使确认了全部 DATA，也按协议错误处理。
+- [双端回环](../client/bidirectional_resume_test.go)在 READY 交换期间继续发送。若历史仍覆盖缺口，先补发再首发。若服务端所需历史已被覆盖，提交绑定失败，双方不发送本轮 DATA。
+- [恢复测试](../internal/protocol/recovery_test.go)验证 `SendMessages = 1` 时仍可连续补发 12 条 DATA。提交绑定后，已经交给 `writeCh` 的补发条目即使被历史覆盖，仍可完成本轮补发。若待首发条目被覆盖，则在双向 DONE 后以 `CursorMismatch` 关闭，不能跳号，也不触发恢复完成事件。
+- [缓冲统计](../server/memory_test.go)按默认容量在离线后再入队 64 条 8 KiB 消息。新消息覆盖旧历史，发送与接收各保留 512 KiB。
+
+## 绑定状态机与控制帧
+
+- [写队列测试](../internal/protocol/engine_test.go)在服务端提交绑定前后各入队一条 DATA，验证 READY_OK 始终先写出。另让 DATA 写入阻塞并耗尽 PONG 名额，验证排空请求能立即放行读协程，已经排队的 PONG 仍先于 CLOSE 写出。
+- [双向完成测试](../internal/protocol/recovery_test.go)让对端在 DONE 后紧接着发来新 DATA 或 CLOSE。读协程等 `timerLoop` 提交恢复，首条新 DATA 只接收一次，`OnResumeComplete` 先于 `OnClose` 交付。本端 DONE 仍在队列中时，提前到达的新 DATA 会触发 `ProtocolError`。
+
+## 发送确认和补发期间的关闭
+
+- [确认进度](../internal/protocol/engine_test.go)验证历史已覆盖 1、2 时收到 ACK 1，握手和统计仍报告确认到 1。旧 ACK 和预留候选均不改变确认进度，提交绑定才采纳新的对端游标。
+- [关闭时序](../internal/protocol/recovery_test.go)覆盖回调直接关闭、先回复再关闭、排空期间断线，以及 DONE 已排队时双方同时关闭。最后一种情况下只依次写出一次 DONE、CLOSE、CLOSE_OK。
+- 同一组测试还让 DONE 写调用延迟返回，分别在写入期间和 CLOSE 发出后提交对端 DONE 与新 DATA。接收进度必须正确推进，发送保持关闭，不再安排心跳或第二个 CLOSE。若本端跳过 DONE 直接关闭，单独收到对端 DONE 也不能接收超出补发区间的新 DATA。
+
+## we-net/7 独立历史与有限恢复（历史记录）
 
 2026-12-17 在本机启用竞态检测，随机排列测试顺序，以下用例组连续运行 5 轮通过。详见 [v7 恢复边界](handshake-v7.md#恢复边界)。
 

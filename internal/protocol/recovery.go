@@ -18,12 +18,12 @@ type Cursors struct{ TxLast, TxTried, TxAck, Rx uint64 }
 func (e *Engine) Cursors() Cursors {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return Cursors{e.tx.last, e.tx.tried, e.tx.ack, e.rx.received}
+	return Cursors{e.tx.last, e.tried, e.ack, e.rx.received}
 }
 
 // Reserve 先用同一份快照校验双向游标，再隔离旧链路。
 // 即使 READY_OK 丢失，对端也可能已提交绑定。因此，候选连接失败或补发中断时，
-// 仍须保留已承诺补发的消息和截止序号。
+// 仍须保留已承诺的截止序号。握手期间若新消息覆盖历史，Commit 会再次拒绝缺口。
 func (e *Engine) Reserve(peer wire.Control) (Cursors, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -38,7 +38,7 @@ func (e *Engine) Reserve(peer wire.Control) (Cursors, error) {
 	}
 	// 补发中断时，即使只有前几条消息进入本端接收队列，
 	// 对端仍须保证能补发到上次提交的截止序号。
-	if peer.Ack < e.tx.floor || peer.Ack > e.tx.tried ||
+	if peer.Ack < e.tx.floor || peer.Ack > e.tried ||
 		peer.TxAck > e.rx.received || peer.TxTried < max(e.rx.received, e.committedPeerTried) {
 		return Cursors{}, session.CursorMismatch
 	}
@@ -55,13 +55,13 @@ func (e *Engine) Reserve(peer wire.Control) (Cursors, error) {
 	e.reservedRx, e.reservedPeerEnd = peer.Ack, peer.TxTried
 	e.replayPending = true
 	e.transition(session.StateResuming, nil)
-	return Cursors{e.tx.last, e.tx.tried, e.tx.ack, e.rx.received}, nil
+	return Cursors{e.tx.last, e.tried, e.ack, e.rx.received}, nil
 }
 
 // detach 保留双方的收发进度，并唤醒在旧链路上等待发送空位的调用方。
 func (e *Engine) detach(cause error) {
 	e.transition(session.StateDetached, cause)
-	e.tx.changed.wake()
+	e.sendChanged.wake()
 }
 
 // Abandon 释放尚未提交的候选绑定，不确认任何数据。
@@ -79,7 +79,7 @@ func (e *Engine) Ready(kind wire.Kind, epoch uint64) wire.Control {
 	defer e.mu.Unlock()
 	f := wire.Control{Kind: kind, Epoch: epoch, Ack: e.rx.received}
 	if e.state == session.StateResuming {
-		f.ReplayEnd = e.tx.tried
+		f.ReplayEnd = e.tried
 	}
 	return f
 }
@@ -99,7 +99,7 @@ func (e *Engine) Commit(link ActiveLink, peer, local wire.Control, deadline time
 		return errors.New("protocol: nil active link")
 	}
 	peerRx := peer.Ack
-	if peerRx > e.tx.tried || peerRx < e.tx.floor {
+	if peerRx > e.tried || peerRx < e.tx.floor {
 		return session.CursorMismatch
 	}
 	switch e.state {
@@ -115,34 +115,23 @@ func (e *Engine) Commit(link ActiveLink, peer, local wire.Control, deadline time
 			return session.CursorMismatch
 		}
 	}
-	e.tx.acknowledge(peerRx)
-	b := newActiveBinding(e, link, peerRx, e.tx.tried)
-	b.epoch = peer.Epoch
-	if local.Kind == wire.ReadyOK {
-		b.first, b.firstDeadline = local, deadline
-	}
+	e.acknowledge(peerRx)
+	b := newActiveBinding(e, link, peerRx, peer.Epoch)
 	e.active = b
+	e.running++
+	// timerLoop 在首次获取会话锁前排好握手首帧。此后才允许 DATA 入队。
+	started := make(chan struct{})
+	go b.run(local, deadline, started)
+	<-started
 	if e.state == session.StateResuming {
-		// 放弃的预留不能提高下一个候选连接必须满足的序号下限。
+		// 提交时一次性把补发区间交给当前链路，后续入队覆盖历史也不影响本轮写出。
 		e.committedPeerTried = peer.ReplayEnd
-		b.peerReplayEnd = peer.ReplayEnd
 		e.transition(session.StateRecovering, nil)
-		// 唤醒因待发队列已满而阻塞的调用方，包括尚未返回的业务回调。
-		e.tx.changed.wake()
+		b.queueRange(peerRx, e.tried)
+		e.sendChanged.wake()
 	} else {
 		e.transition(session.StateActive, nil)
+		b.queueRange(peerRx, e.tx.last)
 	}
-	e.running++
-	go b.run()
 	return nil
-}
-
-// completeResume 在同一绑定上成功写出并收到 RESUME_DONE 后，才恢复新消息的发送。
-// 读写协程各自在持有 e.mu 时调用，后完成的一方负责切换状态并唤醒写协程。
-func (e *Engine) completeResume(b *activeBinding) {
-	if e.state == session.StateRecovering && b.localDone && b.peerDone {
-		e.replayPending = false
-		e.transition(session.StateActive, nil)
-		wake(b.writer)
-	}
 }

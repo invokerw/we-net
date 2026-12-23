@@ -158,7 +158,7 @@ func TestFullSessionQueues(t *testing.T) {
 		}
 	}
 	until(t, func() bool { return app.Stats().Received == uint64(s.limits.ReceiveMessages) })
-	// 离线时填满独立的待发环形队列。此过程中，重放历史和接收队列都必须保持完整。
+	// 离线新消息覆盖整段旧历史，接收队列保持完整。
 	b.Close()
 	until(t, func() bool { return s.Stats().DetachedSessions == 1 })
 	for range s.limits.SendMessages {
@@ -171,7 +171,7 @@ func TestFullSessionQueues(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 	v := s.Stats()
-	if v.SendBufBytes != 1024<<10 || v.RecvBufBytes != 512<<10 {
+	if v.SendBufBytes != 512<<10 || v.RecvBufBytes != 512<<10 {
 		t.Fatal(v)
 	}
 	runtime.ReadMemStats(&mem)

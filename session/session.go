@@ -46,7 +46,7 @@ func (BuiltinHandler) OnReconnect(Session)                              {}
 func (BuiltinHandler) OnResumeComplete(Session)                         {}
 
 var (
-	// ErrTooLarge 表示单条载荷超限，或整批消息超过待发队列总容量。
+	// ErrTooLarge 表示单条载荷超限，或整批消息条数超过 SendMessages。
 	ErrTooLarge = errors.New("session: message or batch exceeds capacity")
 	// ErrWouldBlock 表示发送无法立即入队，或关闭流程需让回调先返回。
 	ErrWouldBlock = errors.New("session: operation would block")
@@ -62,7 +62,8 @@ type Session interface {
 	// SetContext 替换会话保存的业务值。并发读取或替换该值是安全的，
 	// 值内部数据的并发访问由应用自行同步。
 	SetContext(value any)
-	// Send 将一条载荷复制到本地待发队列。只有等待首次写出的消息才占用槽位。
+	// Send 复制载荷并分配序号，在线时同时交给当前链路。等待首次写出的消息占用发送名额。
+	// 每次入队都可能覆盖最早的历史。断线后若历史无法补齐缺口，恢复会因 CursorMismatch 失败。
 	// 队列满时，Send 等待空位或 ctx 结束。等待期间若断线，返回 ErrWouldBlock。
 	// 离线或恢复期间，无法立即入队时也返回 ErrWouldBlock。
 	Send(ctx context.Context, payload []byte) error

@@ -18,40 +18,35 @@ type activeBinding struct {
 	ctx      context.Context // 仅控制本次绑定的读写和定时器
 	cancel   context.CancelFunc
 	stopOnce sync.Once     // 读写和超时可同时触发断链，底层链路只关闭一次
-	writer   chan struct{} // 通知写协程检查待发帧
-	pong     chan uint64   // 交给写协程回显的 PING 编号
+	writeCh  chan outbound // 单写者，绑定失效时整条队列随之废弃
 
-	first                            wire.Control // 服务端在其他帧之前写出的 READY_OK，客户端留空
-	firstDeadline                    time.Time    // 沿用候选链路的握手截止时间
-	sent, replayEnd                  uint64       // 本次绑定的发送进度（初值为对端接收游标）、本端补发截止序号
-	epoch, peerReplayEnd             uint64       // 绑定代次、对端承诺的补发截止序号
-	writingDone, localDone, peerDone bool         // RESUME_DONE 正在写出、本端已写出、已收到对端通知
+	epoch, sent    uint64 // 当前代次、当前链路已尝试发送的最大序号
+	queueOnlyBytes uint64 // 已被历史覆盖、仍等待本链路写出的载荷字节数
+	state          bindingState
+	peerDone       bool
+	peerClose      session.Reason
 
-	closeSent   bool           // 写协程已选取 CLOSE，之后只能回复对端的 CLOSE
-	peerClose   session.Reason // 收到的 CLOSE 原因，非零时需要回复 CLOSE_OK
-	pingPending bool           // 定时心跳待发送
-	pingID      uint64         // 本端最近一次探测编号
-	pingAt      time.Time      // 最近一次尚未收到匹配 PONG 的探测起始时间
-	srtt        time.Duration  // 当前链路的平滑往返时间
-	unbindAt    time.Time      // 有效入站帧延长失联期限，关闭后改为 CLOSE 交换期限
+	events     chan bindingEvent // 回调、关闭请求和写进度唤醒 timerLoop
+	pings      chan uint64       // 暂停接收 PING 时仍要处理其他事件
+	writeReady chan bool         // 只有写协程会等待队首控制帧的处理结果
+	probe      heartbeat
+	unbindAt   time.Time // 失联或关闭期限
 }
 
-// newActiveBinding 将下一条待发送消息的序号设为 peerRx+1，并从当前时刻开始计算链路空闲时间。
-func newActiveBinding(e *Engine, link ActiveLink, peerRx, replayEnd uint64) *activeBinding {
+func newActiveBinding(e *Engine, link ActiveLink, peerRx, epoch uint64) *activeBinding {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &activeBinding{
-		engine: e, link: link, ctx: ctx, cancel: cancel,
-		writer: make(chan struct{}, 1), pong: make(chan uint64, 1),
-		sent: peerRx, replayEnd: replayEnd,
-		unbindAt: time.Now().Add(idleTimeout),
+	// 所有生产者都持有 Engine.mu。首发和 PONG 各至多 sendLimit 条，
+	// 另为本轮补发及 READY_OK、RESUME_DONE、PING、CLOSE、CLOSE_OK 各留足空间。
+	capacity := 2*e.sendLimit + int(e.tried-peerRx) + 5
+	initial := bindingActive
+	if e.state == session.StateResuming {
+		initial = bindingReplaying
 	}
-}
-
-// wake 合并重复的唤醒信号，避免持有会话锁时阻塞在通知通道上。
-func wake(ch chan<- struct{}) {
-	select {
-	case ch <- struct{}{}:
-	default:
+	return &activeBinding{
+		engine: e, link: link, ctx: ctx, cancel: cancel, state: initial,
+		writeCh: make(chan outbound, capacity), epoch: epoch, sent: peerRx,
+		events: make(chan bindingEvent, 1), pings: make(chan uint64), writeReady: make(chan bool, 1),
+		unbindAt: time.Now().Add(idleTimeout),
 	}
 }
 
@@ -63,11 +58,11 @@ func (b *activeBinding) stop() {
 }
 
 // run 等待读、写和定时器三个循环全部结束，最后一个退出的绑定负责通知 End。
-func (b *activeBinding) run() {
+func (b *activeBinding) run(local wire.Control, deadline time.Time, started chan struct{}) {
 	var loops sync.WaitGroup
 	loops.Go(b.readLoop)
-	loops.Go(b.timerLoop)
-	b.writeLoop()
+	loops.Go(func() { b.writeLoop(deadline) })
+	b.timerLoop(local, started)
 	loops.Wait()
 	e := b.engine
 	e.mu.Lock()
@@ -101,32 +96,17 @@ func (b *activeBinding) readLoop() {
 	}
 }
 
-// writeLoop 串行写出握手应答、控制帧和 DATA。实际 I/O 在会话锁外执行。
-func (b *activeBinding) writeLoop() {
+// writeLoop 按入队顺序串行写出所有帧。CLOSE_OK 写完后仍由读协程或定时器结束绑定。
+func (b *activeBinding) writeLoop(deadline time.Time) {
 	for {
-		f, ok := b.nextWrite()
-		if !ok {
+		select {
+		case <-b.ctx.Done():
 			return
+		case msg := <-b.writeCh:
+			if err := b.writeFrame(msg, deadline); err != nil {
+				b.engine.disconnect(b, err)
+				return
+			}
 		}
-		if err := b.writeFrame(f); err != nil {
-			b.engine.disconnect(b, err)
-			return
-		}
-		if !b.finishWrite(f) {
-			return
-		}
-	}
-}
-
-func (b *activeBinding) writeFrame(f outbound) error {
-	switch f.control.Kind {
-	case wire.ReadyOK:
-		ctx, cancel := context.WithDeadline(b.ctx, b.firstDeadline)
-		defer cancel()
-		return b.link.WriteControl(ctx, f.control)
-	case wire.Data:
-		return b.link.WriteData(b.ctx, f.body, f.seq, f.control.Ack)
-	default:
-		return b.link.WriteControl(b.ctx, f.control)
 	}
 }

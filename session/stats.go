@@ -45,7 +45,7 @@ type Stats struct {
 	Received     uint64        `json:"received"`               // 本端去重后按序接收入队的消息数
 	Duplicates   uint64        `json:"duplicates"`             // 本端收到并丢弃的重复 DATA 帧数
 	Inflight     uint64        `json:"inflight"`               // 已尝试发送但尚未确认的消息数，含已淘汰的历史，关闭后归零
-	SendBufBytes uint64        `json:"send_buf_bytes"`         // 待发和重放队列中的原始载荷字节数
+	SendBufBytes uint64        `json:"send_buf_bytes"`         // 历史和当前链路待写 DATA 的原始载荷总字节数，同一条只计一次
 	RecvBufBytes uint64        `json:"recv_buf_bytes"`         // 接收队列持有的载荷字节数，不含已交给回调的消息
 	RTT          time.Duration `json:"rtt"`                    // 当前链路的平滑往返时间，无样本时为 0
 }

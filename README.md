@@ -4,7 +4,7 @@ we-net 是面向多人游戏的 Go 长连接网络库，提供客户端和服务
 
 每个 `Client` 只连接一个端点。玩家掉线后，客户端自动重拨原地址。重拨回到同一个服务进程、服务端仍保留会话且两端缓存都能补齐时，游戏逻辑沿用原来的会话对象。双方从对端最后连续接收的下一包开始补发。**等两端都处理完补发消息，再发送新消息。** 会话过期、缓存不足或进程重启后，由游戏重新登录并同步状态。
 
-**当前协议为 `we-net/9`**。明文和加密连接都需要客户端与服务端配套升级并建立新会话。玩家认证由游戏协议处理。详见 [v9 升级与关闭握手](docs/handshake-v9.md)和[会话恢复规则](docs/handshake-v7.md#4-断线与双向重放)。
+**当前协议为 `we-net/9`**。明文和加密连接都需要客户端与服务端配套升级并建立新会话。玩家认证由游戏协议处理。详见 [v9 升级与关闭握手](docs/handshake-v9.md)和[会话恢复规则](docs/design.md#72-双向续传握手)。
 
 ## 快速体验
 
@@ -55,11 +55,11 @@ c, err := client.New("tcp://127.0.0.1:7111", client.BuiltinHandler{})
 limits := server.DefaultLimits()
 limits.MaxPlain = 16 << 10 // 双向单条消息最多 16 KiB
 limits.GracePeriod = 30 * time.Second
-limits.ReplayMessages = 32 // 最多保留最近 32 条已尝试写出且未确认的下行消息
+limits.ReplayMessages = 32 // 保留最近入队的 32 条下行 DATA，确认后提前释放
 srv, err := server.New(listen, handler, server.WithLimits(limits))
 ```
 
-服务端默认 `MaxPlain` 为 8 KiB，按压缩前的载荷计算。默认宽限期 120 秒，设为 0 关闭断线恢复。两端独立设置待发、重放、接收三个队列，默认各 64 个槽位，载荷按需分配。所有限制都拒绝负值。默认单端单会话的环内原始载荷最多 **1.5 MiB**。应用负责限制玩家数量、登录时长和离线保留数量。
+服务端默认 `MaxPlain` 为 8 KiB，按压缩前的载荷计算。默认宽限期 120 秒，设为 0 关闭断线恢复。两端独立设置待发上限、历史深度和接收容量，默认各 64 条。所有限制都拒绝负值。默认每端每个离线会话的发送历史和接收队列合计最多保留 **1 MiB** 原始载荷。应用负责限制玩家数量、登录时长和离线保留数量。
 
 ### 压缩和加密
 
@@ -91,10 +91,11 @@ srv, err := server.New(listen, handler, server.WithLimits(limits))
 - 断线时两端各自调用 `OnDisconnect(s, cause)`，同一段离线期只通知一次。新链路建立后调用 `OnReconnect(s)`，双方处理完补发消息后调用 `OnResumeComplete(s)`。正常关闭或最终恢复失败时调用 `OnClose(s, cause)`。
 - 临时网络故障、`Busy` 和 `Incompatible` 会触发退避重试。收到明确的 `Shutdown` 时停止重试。首次建连通过 `Connect` 返回原因，已交付的会话通过 `OnClose` 通知业务。会话结束后可在原客户端上再次 `Connect`，调用过 `Client.Close` 的客户端则已永久关闭。
 - `Send(ctx, payload)` 成功表示本地已入队。`Close(ctx)` 写完最后一条 DATA 后发送 `CLOSE`，通过对端的 `CLOSE_OK` 确认消息已入队。若等待超时，返回 `ctx.Err()` 并结束会话。技能是否命中等业务结果由游戏另发消息返回。
-- DATA 和心跳都捎带累计 ACK。双方每 5 秒发一次 PING，收到后回复 PONG。纯单向发送时，确认可能要等到下一次心跳。关闭握手独立于心跳。连续 30 秒没有有效入站帧才判定心跳超时，ACK 停滞不会触发断链。详见[补发与探测](docs/design.md#63-补发与探测)。
-- 待发槽位在首次写出前释放，写协程无需等待 ACK 才能继续发送。`ReplayMessages` 为零时跟随 `SendMessages`，正值可单独设置。历史仅保存最近尝试写出的未确认消息，容量用尽时淘汰最早的消息。离线排队不会覆盖历史。收到跳号 DATA 时断开物理链路并尝试恢复。若任一端缺少所需历史，双方都不补发，客户端以 `CursorMismatch` 结束旧会话。
+- DATA 和心跳都捎带累计 ACK。双方每 5 秒安排一次 PING，收到后回复同编号的 PONG。控制帧和 DATA 共用当前链路的 FIFO 写队列。纯单向发送时，确认可能要等到下一次心跳。关闭握手独立于心跳。连续 30 秒没有有效入站帧才判定心跳超时，ACK 停滞不会触发断链。详见[补发与探测](docs/design.md#63-补发与探测)。
+- `SendMessages` 限制等待首次写出的消息数。开始写出就释放名额，无需等待 ACK。`ReplayMessages` 决定发送历史保留最近多少条 DATA，零值跟随 `SendMessages`。
+- **每次入队都可能覆盖旧历史**，包括离线和恢复期间。当前链路已排队的消息仍会按序写出。断线后只能从历史恢复，缺少任何必需的消息都会导致 `CursorMismatch`。例如历史深度为 2 时，入队 11、12 会淘汰 9、10。此时若对端只收到 8，就无法继续原会话。
 - 接收队列刚满仍可处理控制帧和重复消息。若下一条按序到达的新消息仍无法入队，本端记录一次告警并以 `session.ReceiveQueueFull` 结束会话。游戏需要重新登录并同步状态。设置 `ReceiveMessages` 时要考虑业务短暂停顿和补发时的突发流量。
-- `session.Diagnostics` 提供单个会话的只读统计。`SendBufBytes` 只统计待发和重放队列中的原始载荷字节数。启用压缩时，首发和补发都从原文编码，压缩率不影响这个值。消息一旦被确认或淘汰，就从统计中扣除。[会话接口](session/session.go) · [诊断字段](session/stats.go)
+- `session.Diagnostics` 提供单个会话的只读统计。`SendBufBytes` 统计发送历史和当前链路待写 DATA 的原始载荷字节数，同一条只计一次。如果历史已覆盖某条待写消息，统计会保留其字节数，直到消息开始写出或链路解绑。首发和补发都从原文编码，压缩率不影响这个值。[会话接口](session/session.go) · [诊断字段](session/stats.go)
 
 ### 断线后何时恢复玩家操作
 
@@ -106,7 +107,7 @@ srv, err := server.New(listen, handler, server.WithLimits(limits))
 | `OnMessage` 处理补发消息 | 允许将回复入队。两端都要等截止序号以内的 `OnMessage` 成功返回，包括掉线前已经入队的消息。若回调另起异步任务，网络库只能观察到回调返回。 |
 | `OnResumeComplete`，回到 `session.StateActive` | 两端已交换 `RESUME_DONE`，写协程可按序发送积压的新消息。即使双方都没有缺包，也会完成这次确认。 |
 
-每个方向只补发预留时已尝试写出的消息，截止序号为 `txTried`。再次重连时，对端报告的截止序号低于此前已提交的值会触发 `CursorMismatch`。尚未尝试发送的消息留在待发队列，双方完成 `RESUME_DONE` 后按序首次发送。
+每个方向只补发预留时已尝试写出的消息，截止序号为 `txTried`。再次重连时，对端报告的截止序号低于此前已提交的值会触发 `CursorMismatch`。离线和恢复期间的新消息只写入滚动历史。双方完成 `RESUME_DONE` 后，若待首发区间完整，就按序交给新链路。若区间已被覆盖，会话以 `CursorMismatch` 结束，应用需要重新登录并同步状态。
 
 每次进入 `Recovering` 后，双方有 **10 秒**完成补发、相关回调和双向确认。心跳不会延长期限。超时后会话以 `SessionGone` 结束，游戏需要重新登录并同步状态。这个期限与离线重连的 `GracePeriod` 分开计算。
 
@@ -114,7 +115,7 @@ srv, err := server.New(listen, handler, server.WithLimits(limits))
 
 掉线和恢复通知按顺序交付，可以与 `OnMessage` 并发。写协程无需等待 `OnResumeComplete` 回调返回。**请勿在补发的 `OnMessage` 中等待新回复的 ACK、对端业务响应或完成通知**，这些都依赖回调先返回。
 
-要排空回复再关闭，可以在 `OnResumeComplete` 中用带超时的上下文调用 `Close`。在 `OnMessage` 中请直接使用回调上下文。若回复还没尝试写出，且恢复可能要等回调先返回，`Session.Close` 和 `Client.Close` 会停止接受新消息，返回 `session.ErrWouldBlock`，并在后台继续排空。排空期间断线也适用这一规则。请在回调内处理该错误并返回 `nil`，无需重发回复。取消传给 `Close` 的上下文会中断排空。详见 [v7 回调关闭规则](docs/handshake-v7.md#回调中发送最后一条回复后关闭)。
+补发期间在 `OnMessage` 中调用 `Close` 时，请使用回调上下文。没有待首发的消息时，可以直接排空已提交的补发消息并关闭。如果先提交了回复，发送回复可能需要等当前回调返回。这时 `Session.Close` 和 `Client.Close` 会停止接受新消息，返回 `session.ErrWouldBlock`，并在后台继续排空。请在回调内处理该错误并返回 `nil`，无需重发回复。排空期间断线也适用这一规则。取消传给 `Close` 的上下文会中断排空。详见[补发期间关闭](docs/handshake-v9.md#补发期间关闭)。
 
 首次连接和断线恢复都通过 `READY` 和 `READY_OK` 交换接收进度。两帧的 `Flags` 固定为 0。
 

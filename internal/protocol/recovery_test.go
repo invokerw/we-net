@@ -165,7 +165,7 @@ func TestReplayCallbackSends(t *testing.T) {
 func TestReplayWakesBlockedHandlerAndRejectsFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		limits := session.DefaultLimits()
-		limits.SendMessages = 1
+		limits.SendMessages, limits.ReplayMessages = 1, 2
 		e := testEngine(t, limits, wire.None)
 		defer e.Close(t.Context())
 		// 回调在原链路上阻塞。它正在处理的消息已获确认，更换链路后不会重复交付。
@@ -241,7 +241,7 @@ func TestInvalidReplayFrames(t *testing.T) {
 func TestReplayQueueAcrossFailedReadyAndPartialAck(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		limits := session.DefaultLimits()
-		limits.ReplayMessages, limits.SendMessages = 2, 3
+		limits.ReplayMessages, limits.SendMessages = 5, 3
 		e := testEngine(t, limits, wire.None)
 		defer e.Close(t.Context())
 		old := newTap()
@@ -401,6 +401,31 @@ func TestReplayCallbackCloseWaitsForAttemptedData(t *testing.T) {
 		if err := <-closed; err != nil {
 			t.Fatal(err)
 		}
+	})
+}
+
+func TestCloseBeforeLocalDoneRejectsNewData(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := testEngine(t, session.DefaultLimits(), wire.None)
+		defer e.Close(t.Context())
+		startTap(t, e, newTap(), 0)
+		e.Detach()
+		p := newTap()
+		resumeTap(t, e, p, 2, 0, 1)
+		p.data(1, nil)
+		// 本端尚未处理完第 1 条，只发送 CLOSE。对端的 DONE 单独到达不能放行第 2 条。
+		closed := make(chan error, 1)
+		go func() { closed <- e.Session().Close(t.Context()) }()
+		p.want(t, wire.Close, 0, 1, 0)
+		p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2})
+		if e.State() != session.StateRecovering {
+			t.Fatal(e.Stats())
+		}
+		p.data(2, nil)
+		if err := <-closed; err != session.ProtocolError || e.Stats().Received != 1 {
+			t.Fatal(err, e.Stats())
+		}
+		p.quiet(t)
 	})
 }
 
@@ -646,21 +671,71 @@ func (p *heldDoneLink) WriteControl(ctx context.Context, f wire.Control) error {
 	}
 }
 
+func resumeWithHeldDone(t *testing.T, e *Engine) *heldDoneLink {
+	t.Helper()
+	startTap(t, e, newTap(), 0)
+	e.Detach()
+	if _, err := e.Reserve(wire.Control{}); err != nil {
+		t.Fatal(err)
+	}
+	p := &heldDoneLink{newTap(), make(chan struct{})}
+	if err := e.Commit(p, wire.Control{Kind: wire.ReadyOK, Epoch: 2}, e.Ready(wire.Ready, 2), time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	p.want(t, wire.ResumeDone, 0, 0, 0)
+	return p
+}
+
+func TestResumeDoneImmediatelyFollowedByData(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := testEngine(t, session.DefaultLimits(), wire.None)
+		defer e.Close(t.Context())
+		startTap(t, e, newTap(), 0)
+		e.Detach()
+		p := newTap()
+		resumeTap(t, e, p, 2, 0, 0)
+		p.want(t, wire.ResumeDone, 0, 0, 0)
+
+		// 读协程可以连续读到两帧，不能要求 timerLoop 恰好在两次读取之间运行。
+		p.in <- ActiveFrame{Control: wire.Control{Kind: wire.ResumeDone, Epoch: 2}}
+		p.in <- ActiveFrame{Control: wire.Control{Kind: wire.Data}, Message: wire.Received{Seq: 1}}
+		synctest.Wait()
+		if s := e.Stats(); s.State != session.StateActive || s.Received != 1 {
+			t.Fatal(s)
+		}
+		p.quiet(t)
+	})
+}
+
+func TestResumeDoneImmediatelyFollowedByClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := testEngine(t, session.DefaultLimits(), wire.None)
+		defer e.Close(t.Context())
+		h := new(replayHandler)
+		observeReplay(e, h)
+		startTap(t, e, newTap(), 0)
+		e.Detach()
+		p := newTap()
+		resumeTap(t, e, p, 2, 0, 0)
+		p.want(t, wire.ResumeDone, 0, 0, 0)
+
+		// 本端 DONE 已写成功，对端紧接着发来的 CLOSE 不能跳过恢复完成事件。
+		p.in <- ActiveFrame{Control: wire.Control{Kind: wire.ResumeDone, Epoch: 2}}
+		p.in <- ActiveFrame{Control: wire.Control{Kind: wire.Close, Reason: session.Normal}}
+		p.want(t, wire.CloseOK, 0, 0, 0)
+		if !slices.Equal(h.events, []string{"open", "disconnect", "reconnect", "complete", "close"}) {
+			t.Fatal(h.events)
+		}
+		p.quiet(t)
+	})
+}
+
 func TestResumeDoneWriteInFlight(t *testing.T) {
 	for _, detach := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			e := testEngine(t, session.DefaultLimits(), wire.None)
 			defer e.Close(t.Context())
-			startTap(t, e, newTap(), 0)
-			e.Detach()
-			if _, err := e.Reserve(wire.Control{}); err != nil {
-				t.Fatal(err)
-			}
-			p := &heldDoneLink{newTap(), make(chan struct{})}
-			if err := e.Commit(p, wire.Control{Kind: wire.ReadyOK, Epoch: 2}, e.Ready(wire.Ready, 2), time.Time{}); err != nil {
-				t.Fatal(err)
-			}
-			p.want(t, wire.ResumeDone, 0, 0, 0)
+			p := resumeWithHeldDone(t, e)
 			p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2})
 			p.data(1, nil)
 			if e.State() != session.StateRecovering || e.Stats().Received != 0 {
@@ -680,6 +755,93 @@ func TestResumeDoneWriteInFlight(t *testing.T) {
 			if e.State() != session.StateActive || e.Stats().Received != 1 {
 				t.Fatal("lost the first post-replay DATA", e.Stats())
 			}
+		})
+	}
+}
+
+func TestSimultaneousCloseWithQueuedDone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := testEngine(t, session.DefaultLimits(), wire.None)
+		defer e.Close(t.Context())
+		old := newTap()
+		startTap(t, e, old, 0)
+		if _, err := e.TrySend(nil); err != nil {
+			t.Fatal(err)
+		}
+		old.want(t, wire.Data, 1, 0, 0)
+		e.Detach()
+		p := newTap()
+		p.gate = make(chan struct{})
+		resumeTap(t, e, p, 2, 0, 0)
+		p.want(t, wire.Data, 1, 0, 0)
+		closed := make(chan error, 1)
+		go func() { closed <- e.Session().Close(t.Context()) }()
+		p.quiet(t)
+		p.inject(wire.Control{Kind: wire.Ping, PingID: 1})
+		p.inject(wire.Control{Kind: wire.Close, Reason: session.Normal, Ack: 1})
+		close(p.gate)
+		p.want(t, wire.ResumeDone, 0, 0, 0)
+		p.want(t, wire.Close, 0, 0, 0)
+		p.want(t, wire.CloseOK, 0, 0, 0)
+		if len(closed) != 0 {
+			t.Fatal("peer CLOSE substituted for CLOSE_OK")
+		}
+		p.inject(wire.Control{Kind: wire.CloseOK, Ack: 1})
+		p.Close()
+		if err := <-closed; err != nil {
+			t.Fatal(err)
+		}
+		p.quiet(t)
+	})
+}
+
+func TestCloseDuringResumeDone(t *testing.T) {
+	for _, timing := range []string{"during_write", "after_close"} {
+		t.Run(timing, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := testEngine(t, session.DefaultLimits(), wire.None)
+				defer e.Close(t.Context())
+				p := resumeWithHeldDone(t, e)
+				closed := make(chan error, 1)
+				go func() { closed <- e.Session().Close(t.Context()) }()
+				p.quiet(t)
+				done := wire.Control{Kind: wire.ResumeDone, Epoch: 2}
+				if timing == "during_write" {
+					p.inject(done)
+					p.data(1, nil)
+					if s := e.Stats(); s.Received != 0 || s.State != session.StateRecovering {
+						t.Fatal(s)
+					}
+				}
+				close(p.release)
+				synctest.Wait()
+				// 新 DATA 和 CLOSE 可同时交给读写协程，CLOSE 可能已经捎带其 ACK。
+				select {
+				case f := <-p.out:
+					if f.Kind != wire.Close || f.Reason != session.Normal || f.Ack > 1 {
+						t.Fatal(f)
+					}
+				default:
+					t.Fatal("missing CLOSE after DONE")
+				}
+				if timing == "after_close" {
+					p.inject(done)
+					p.data(1, nil)
+				}
+				if s := e.Stats(); s.Received != 1 || s.State != session.StateActive {
+					t.Fatal(s)
+				}
+				if _, err := e.TrySend(nil); err != session.Normal {
+					t.Fatal("send reopened during drain", err)
+				}
+				p.inject(wire.Control{Kind: wire.Ping, PingID: 1})
+				p.quiet(t)
+				p.inject(wire.Control{Kind: wire.CloseOK})
+				if err := <-closed; err != nil {
+					t.Fatal(err)
+				}
+				p.quiet(t)
+			})
 		})
 	}
 }
@@ -713,5 +875,145 @@ func TestDuplexReplyAfterResumeWithoutACK(t *testing.T) {
 		if st := e.Stats(); st.State != session.StateActive || st.SendBufBytes != 0 || st.Retransmits != 0 {
 			t.Fatal(st)
 		}
+	})
+}
+
+func TestReplayExceedsSendLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const depth = 12
+		l := session.DefaultLimits()
+		l.SendMessages, l.ReplayMessages = 1, depth
+		e := testEngine(t, l, wire.None)
+		defer e.Close(t.Context())
+		old := newTap()
+		startTap(t, e, old, 0)
+		for seq := uint64(1); seq <= depth; seq++ {
+			if _, err := e.TrySend(nil); err != nil {
+				t.Fatal(err)
+			}
+			old.want(t, wire.Data, seq, 0, 0)
+		}
+		e.Detach()
+		p := newTap()
+		resumeTap(t, e, p, 2, 0, 0)
+		for seq := uint64(1); seq <= depth; seq++ {
+			p.want(t, wire.Data, seq, 0, 0)
+		}
+		p.want(t, wire.ResumeDone, 0, 0, 0)
+		if _, err := e.TrySend(nil); err != nil {
+			t.Fatal(err)
+		}
+		p.quiet(t)
+		p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2, Ack: depth})
+		p.want(t, wire.Data, depth+1, 0, 0)
+		if s := e.Stats(); s.Retransmits != depth || s.State != session.StateActive {
+			t.Fatal(s)
+		}
+	})
+}
+
+// 本轮补发已交给 writeCh。新消息即使覆盖补发历史，也不能改变本轮补发内容。
+func TestReplaySurvivesHistoryOverwriteAfterCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := session.DefaultLimits()
+		l.SendMessages, l.ReplayMessages = 2, 2
+		e := testEngine(t, l, wire.None)
+		defer e.Close(t.Context())
+		old := newTap()
+		startTap(t, e, old, 0)
+		if _, err := e.SendBatch(t.Context(), [][]byte{{1}, {2, 2}}); err != nil {
+			t.Fatal(err)
+		}
+		old.want(t, wire.Data, 1, 0, 0)
+		old.want(t, wire.Data, 2, 0, 0)
+		e.Detach()
+
+		p := newTap()
+		p.gate = make(chan struct{})
+		resumeTap(t, e, p, 2, 0, 0)
+		p.want(t, wire.Data, 1, 0, 0)
+		if _, err := e.SendBatch(t.Context(), [][]byte{{3}, {4}}); err != nil {
+			t.Fatal(err)
+		}
+		if s := e.Stats(); s.SendBufBytes != 4 || s.Retransmits != 0 || s.Inflight != 2 {
+			t.Fatal(s)
+		}
+		close(p.gate)
+		f := p.want(t, wire.Data, 2, 0, 0)
+		frame, err := f.body.AppendFrame(nil, 2, 0)
+		if err != nil || len(frame) != 20 || frame[18] != 2 || frame[19] != 2 {
+			t.Fatal(frame, err)
+		}
+		p.want(t, wire.ResumeDone, 0, 0, 0)
+		p.quiet(t)
+		if s := e.Stats(); s.SendBufBytes != 2 || s.Retransmits != 2 || s.State != session.StateRecovering {
+			t.Fatal(s)
+		}
+		p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2, Ack: 2})
+		p.want(t, wire.Data, 3, 0, 0)
+		p.want(t, wire.Data, 4, 0, 0)
+		p.pong(4)
+		if s := e.Stats(); s.SendBufBytes != 0 || s.Retransmits != 2 || s.State != session.StateActive {
+			t.Fatal(s)
+		}
+	})
+}
+
+func TestDeferredDataOverwrittenBeforeDone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := session.DefaultLimits()
+		l.SendMessages, l.ReplayMessages = 2, 1
+		e := testEngine(t, l, wire.None)
+		defer e.Close(t.Context())
+		h := new(replayHandler)
+		observeReplay(e, h)
+		startTap(t, e, newTap(), 0)
+		e.Detach()
+		p := newTap()
+		resumeTap(t, e, p, 2, 0, 0)
+		p.want(t, wire.ResumeDone, 0, 0, 0)
+		if _, err := e.SendBatch(t.Context(), [][]byte{{1}, {2, 2}}); err != nil {
+			t.Fatal(err)
+		}
+		if s := e.Stats(); s.SendBufBytes != 2 || s.Sent != 0 {
+			t.Fatal(s)
+		}
+		p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2})
+		if f := p.want(t, wire.Close, 0, 0, 0); f.Reason != session.CursorMismatch {
+			t.Fatal(f)
+		}
+		if s := e.Stats(); s.State != session.StateClosed || s.CloseReason != session.CursorMismatch || s.Sent != 0 || s.SendBufBytes != 0 {
+			t.Fatal(s)
+		}
+		if !slices.Equal(h.events, []string{"open", "disconnect", "reconnect", "close"}) || h.closed != session.CursorMismatch {
+			t.Fatal(h.events, h.closed)
+		}
+		p.quiet(t)
+	})
+}
+
+func TestQueuedDoneDoesNotAuthorizeNewData(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := testEngine(t, session.DefaultLimits(), wire.None)
+		defer e.Close(t.Context())
+		old := newTap()
+		startTap(t, e, old, 0)
+		if _, err := e.TrySend(nil); err != nil {
+			t.Fatal(err)
+		}
+		old.want(t, wire.Data, 1, 0, 0)
+		e.Detach()
+		p := newTap()
+		p.gate = make(chan struct{})
+		resumeTap(t, e, p, 2, 0, 0)
+		p.want(t, wire.Data, 1, 0, 0)
+		p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2, Ack: 1})
+		p.data(1, nil)
+		if s := e.Stats(); s.CloseReason != session.ProtocolError || s.Received != 0 {
+			t.Fatal(s)
+		}
+		close(p.gate)
+		p.want(t, wire.Close, 0, 0, 0)
+		p.quiet(t)
 	})
 }

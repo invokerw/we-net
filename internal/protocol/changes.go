@@ -20,7 +20,10 @@ func (c *Changes) mark(e *Engine) {
 	}
 	c.pending[e] = struct{}{}
 	c.mu.Unlock()
-	wake(c.wake)
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
 }
 
 // Wake 返回变更通知通道。多次变更可合并为一次通知，唤醒后应处理整批变更。

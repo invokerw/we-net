@@ -60,8 +60,8 @@ func (d *Dispatcher) Run(s session.Session, h session.EventHandler) {
 		// 更换链路时，已入队的消息可能仍在处理。
 		// 因此要在整个逻辑会话内持续记录已成功处理到的序号。
 		e.rx.handled = msg.Seq
-		if b := e.active; e.state == session.StateRecovering && e.rx.handled == b.peerReplayEnd {
-			wake(b.writer)
+		if e.state == session.StateRecovering && e.rx.handled == e.committedPeerTried {
+			e.active.wake()
 		}
 		e.mu.Unlock()
 	}

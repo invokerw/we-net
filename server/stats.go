@@ -12,7 +12,7 @@ type Stats struct {
 	ActiveSessions     uint64 `json:"active_sessions"`      // 已绑定链路的会话数，含正在补发的会话
 	DetachedSessions   uint64 `json:"detached_sessions"`    // 仍在宽限期内的离线会话数，含等待恢复提交的会话
 	HandshakesInFlight uint64 `json:"handshakes_in_flight"` // 已占用的握手名额，含新建和恢复会话
-	SendBufBytes       uint64 `json:"send_buf_bytes"`       // 所有在册会话待发和重放队列中的原始载荷总字节数
+	SendBufBytes       uint64 `json:"send_buf_bytes"`       // 在册会话历史和待写 DATA 的原始载荷总字节数，同一条只计一次
 	RecvBufBytes       uint64 `json:"recv_buf_bytes"`       // 所有在册会话的接收缓冲区总字节数
 	ResumeAttempts     uint64 `json:"resume_attempts"`      // 收到并解析出 RESUME 请求的次数
 	ResumeSuccesses    uint64 `json:"resume_successes"`     // 服务端已提交恢复绑定的次数，尚不保证客户端收到 READY_OK

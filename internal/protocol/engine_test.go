@@ -295,7 +295,33 @@ func TestBlockedWritesDoNotBlockOtherSessions(t *testing.T) {
 	})
 }
 
-func TestControlBeforePendingDataAfterBlockedWrite(t *testing.T) {
+func TestServerReadyOKPrecedesQueuedData(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := testEngine(t, session.DefaultLimits(), wire.None)
+		defer e.Close(t.Context())
+		p := newTap()
+		if _, err := e.TrySend([]byte{1}); err != nil {
+			t.Fatal(err)
+		}
+		local := e.Ready(wire.ReadyOK, 1)
+		peer := wire.Control{Kind: wire.Ready, Epoch: 1}
+		if err := e.Commit(p, peer, local, time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		// 不等调度，提交绑定后立刻追加 DATA。两条 DATA 都必须排在握手首帧之后。
+		if _, err := e.TrySend([]byte{2}); err != nil {
+			t.Fatal(err)
+		}
+		if f := p.want(t, wire.ReadyOK, 0, 0, 0); f.Control != local {
+			t.Fatal(f)
+		}
+		p.want(t, wire.Data, 1, 0, 0)
+		p.want(t, wire.Data, 2, 0, 0)
+		p.quiet(t)
+	})
+}
+
+func TestWriteChannelPreservesDataAndControlOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		limits := session.DefaultLimits()
 		limits.SendMessages = 1
@@ -321,12 +347,12 @@ func TestControlBeforePendingDataAfterBlockedWrite(t *testing.T) {
 			t.Fatal(cur)
 		}
 		close(p.gate)
+		p.want(t, wire.Data, 2, 0, 0)
 		for _, id := range []uint64{7, 8} {
 			if f := p.want(t, wire.Pong, 0, 0, 0); f.PingID != id {
 				t.Fatal(f.PingID)
 			}
 		}
-		p.want(t, wire.Data, 2, 0, 0)
 	})
 }
 
@@ -1025,21 +1051,19 @@ func TestRollingReplayStorage(t *testing.T) {
 			p.want(t, wire.Data, seq, 0, 0)
 		}
 		e.Detach()
-		if first, err := e.SendBatch(t.Context(), messages(8, 1)); first != 13 || err != nil {
-			t.Fatal(first, err)
+		// 离线追加 13 后只剩 11、12、13，补发截止序号仍为 12。
+		if seq, err := e.TrySend([]byte{13}); seq != 13 || err != nil {
+			t.Fatal(seq, err)
 		}
-		if _, err := e.Send(t.Context(), nil); err != session.ErrWouldBlock {
-			t.Fatal(err)
-		}
-		if e.tx.floor != 9 || e.Stats().SendBufBytes != 14 || e.Stats().Acked != 7 {
+		if e.tx.floor != 10 || e.Stats().SendBufBytes != 5 || e.Stats().Acked != 7 {
 			t.Fatal(e.tx.floor, e.Stats())
 		}
-		if _, err := e.Reserve(wire.Control{Ack: 8}); err != session.CursorMismatch {
+		if _, err := e.Reserve(wire.Control{Ack: 9}); err != session.CursorMismatch {
 			t.Fatal(err)
 		}
 		p = newTap()
-		resumeTap(t, e, p, 2, 9, 0)
-		for seq := uint64(10); seq <= 12; seq++ {
+		resumeTap(t, e, p, 2, 10, 0)
+		for seq := uint64(11); seq <= 12; seq++ {
 			f := p.want(t, wire.Data, seq, 0, 0)
 			frame, err := f.body.AppendFrame(nil, seq, 0)
 			if err != nil || !bytes.Equal(frame[18:], []byte{byte(seq - 7), byte(seq - 7)}) {
@@ -1049,12 +1073,52 @@ func TestRollingReplayStorage(t *testing.T) {
 		p.want(t, wire.ResumeDone, 0, 0, 0)
 		p.quiet(t)
 		p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2, Ack: 12})
-		for seq := uint64(13); seq <= 20; seq++ {
+		p.want(t, wire.Data, 13, 0, 0)
+		p.pong(13)
+		if s := e.Stats(); s.Retransmits != 2 || s.SendBufBytes != 0 || s.Acked != 13 {
+			t.Fatal(s)
+		}
+	})
+}
+
+func TestAckProgressAcrossHistoryOverwrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := session.DefaultLimits()
+		l.ReplayMessages = 2
+		e := testEngine(t, l, wire.None)
+		defer e.Close(t.Context())
+		p := newTap()
+		startTap(t, e, p, 0)
+		if _, err := e.SendBatch(t.Context(), messages(4, 1)); err != nil {
+			t.Fatal(err)
+		}
+		for seq := uint64(1); seq <= 4; seq++ {
 			p.want(t, wire.Data, seq, 0, 0)
 		}
-		p.pong(20)
-		if s := e.Stats(); s.Retransmits != 3 || s.SendBufBytes != 0 || s.Acked != 20 {
-			t.Fatal(s)
+		// 本地只能补发 3、4。确认 1 后再收到旧 ACK，握手仍须报告 1。
+		p.pong(1)
+		p.pong(0)
+		if s := e.Stats(); s.Acked != 1 || s.Inflight != 3 || s.SendBufBytes != 2 || e.tx.floor != 2 {
+			t.Fatal(s, e.tx.floor)
+		}
+		e.Detach()
+		if _, err := e.Reserve(wire.Control{Ack: 1}); err != session.CursorMismatch {
+			t.Fatal(err)
+		}
+		cur, err := e.Reserve(wire.Control{Ack: 3})
+		if err != nil || cur.TxAck != 1 || e.Cursors() != cur {
+			t.Fatal(cur, err)
+		}
+		// 只有提交绑定才采纳新的对端游标，并释放仍在历史中的第 3 条。
+		p = newTap()
+		peer := wire.Control{Kind: wire.ReadyOK, Epoch: 2, Ack: 3}
+		if err := e.Commit(p, peer, e.Ready(wire.Ready, 2), time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		p.want(t, wire.Data, 4, 0, 0)
+		p.want(t, wire.ResumeDone, 0, 0, 0)
+		if s := e.Stats(); s.Acked != 3 || s.Inflight != 1 || s.SendBufBytes != 1 || e.Cursors().TxAck != 3 {
+			t.Fatal(s, e.Cursors())
 		}
 	})
 }
@@ -1064,21 +1128,21 @@ func TestIndependentReplayCapacity(t *testing.T) {
 		l := session.DefaultLimits()
 		l.SendMessages, l.ReplayMessages = tc.slots, tc.replay
 		e := testEngine(t, l, wire.None)
-		if len(e.tx.pending) != tc.slots || len(e.tx.replay) != tc.history {
+		if e.sendLimit != tc.slots || len(e.tx.ring) != tc.history {
 			t.Fatal(tc, e.tx)
 		}
 		if _, err := e.SendBatch(t.Context(), messages(tc.slots, 1)); err != nil {
 			t.Fatal(err)
 		}
 		e.Abandon(nil)
-		if e.Stats().SendBufBytes != uint64(tc.slots) {
+		if e.Stats().SendBufBytes != uint64(min(tc.history, tc.slots)) {
 			t.Fatal(tc, e.Stats())
 		}
 		e.Close(t.Context())
 	}
 }
 
-func TestPendingBatchDoesNotOverwriteReplay(t *testing.T) {
+func TestBlockedBatchLeavesHistoryUnchangedOnDetach(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := testEngine(t, session.DefaultLimits(), wire.None)
 		defer e.Close(t.Context())
@@ -1334,6 +1398,32 @@ func TestCloseOKRequiresMatchingCloseAndFinalAck(t *testing.T) {
 	}
 }
 
+func TestQueuedCloseRejectsEarlyCloseOK(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := testEngine(t, session.DefaultLimits(), wire.None)
+		defer e.Close(t.Context())
+		p := newTap()
+		p.gate = make(chan struct{})
+		startTap(t, e, p, 0)
+		if _, err := e.TrySend(nil); err != nil {
+			t.Fatal(err)
+		}
+		p.want(t, wire.Data, 1, 0, 0)
+		last := e.Freeze()
+		p.quiet(t)
+		// 即使 ACK 覆盖全部 DATA，排队中的 CLOSE 也不能接受应答。
+		p.inject(wire.Control{Kind: wire.CloseOK, Ack: last})
+		if s := e.Stats(); s.CloseReason != session.ProtocolError || s.Acked != 0 {
+			t.Fatal(s)
+		}
+		close(p.gate)
+		if f := p.want(t, wire.Close, 0, 0, 0); f.Reason != session.ProtocolError {
+			t.Fatal(f)
+		}
+		p.quiet(t)
+	})
+}
+
 func TestCloseOKDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := testEngine(t, session.DefaultLimits(), wire.None)
@@ -1425,5 +1515,143 @@ func TestApplicationCloseDeadline(t *testing.T) {
 		if st := s.(session.Diagnostics).Stats(); st.State != session.StateClosed || st.Enqueued != 2 || st.Acked != 0 || st.SendBufBytes != 0 {
 			t.Fatal(st)
 		}
+	})
+}
+
+// 历史已绕环的消息仍由原链路按序首次写出。队列和历史共享的条目只计一次。
+func TestEnqueueOverwritesHistoryWhileWriteBlocked(t *testing.T) {
+	for _, detach := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			l := session.DefaultLimits()
+			l.SendMessages, l.ReplayMessages = 3, 2
+			e := testEngine(t, l, wire.None)
+			defer e.Close(t.Context())
+			p := newTap()
+			p.gate = make(chan struct{})
+			startTap(t, e, p, 0)
+			if _, err := e.TrySend([]byte{1}); err != nil {
+				t.Fatal(err)
+			}
+			p.want(t, wire.Data, 1, 0, 0)
+			batch := [][]byte{{2, 2}, {3, 3, 3}, {4, 4, 4, 4}}
+			if first, err := e.SendBatch(t.Context(), batch); first != 2 || err != nil {
+				t.Fatal(first, err)
+			}
+			for _, m := range batch {
+				clear(m)
+			}
+			if _, err := e.TrySend(nil); err != session.ErrWouldBlock {
+				t.Fatal(err)
+			}
+			if cur := e.Cursors(); cur.TxTried != 1 || cur.TxLast != 4 || e.tx.floor != 2 || e.tx.lookup(2) != nil || e.Stats().SendBufBytes != 9 {
+				t.Fatal(cur, e.tx.floor, e.Stats())
+			}
+			// 已被覆盖的 DATA 仍可确认。后续首发要捎带写出时的最新 ACK。
+			p.pong(1)
+			p.data(1, nil)
+			if _, err := e.Reserve(wire.Control{Ack: 1, TxTried: 1}); err != session.CursorMismatch || e.State() != session.StateActive {
+				t.Fatal(err, e.State())
+			}
+			if detach {
+				e.Detach()
+				if s := e.Stats(); s.SendBufBytes != 7 || s.Acked != 1 {
+					t.Fatal(s)
+				}
+				if err := e.Activate(newTap(), 1); err != session.CursorMismatch {
+					t.Fatal(err)
+				}
+				return
+			}
+			close(p.gate)
+			for seq := uint64(2); seq <= 4; seq++ {
+				f := p.want(t, wire.Data, seq, 1, 0)
+				frame, err := f.body.AppendFrame(nil, seq, 1)
+				if err != nil || !bytes.Equal(frame[18:], bytes.Repeat([]byte{byte(seq)}, int(seq))) {
+					t.Fatal(seq, frame, err)
+				}
+			}
+			p.pong(2)
+			if s := e.Stats(); s.SendBufBytes != 7 || s.Acked != 2 || s.Sent != 4 || s.Retransmits != 0 {
+				t.Fatal(s)
+			}
+			p.pong(4)
+			if s := e.Stats(); s.SendBufBytes != 0 {
+				t.Fatal(s)
+			}
+		})
+	}
+}
+
+func TestPongBackpressureDoesNotBlockDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := session.DefaultLimits()
+		l.SendMessages = 1
+		e := testEngine(t, l, wire.None)
+		defer e.Close(t.Context())
+		p := newTap()
+		p.gate = make(chan struct{})
+		startTap(t, e, p, 0)
+		if _, err := e.TrySend(nil); err != nil {
+			t.Fatal(err)
+		}
+		p.want(t, wire.Data, 1, 0, 0)
+		p.inject(wire.Control{Kind: wire.Ping, PingID: 7})
+		p.inject(wire.Control{Kind: wire.Ping, PingID: 8})
+		p.pong(1)
+		if s := e.Stats(); s.Acked != 0 {
+			t.Fatal("read past the blocked PING", s)
+		}
+
+		// 排空事件不依赖 PONG 出队或下次心跳。放行读协程后仍保留已经排队的 PONG。
+		last := e.Freeze()
+		p.quiet(t)
+		if s := e.Stats(); s.Acked != last {
+			t.Fatal("drain did not release reader", s)
+		}
+		close(p.gate)
+		if f := p.want(t, wire.Pong, 0, 0, 0); f.PingID != 7 {
+			t.Fatal(f)
+		}
+		p.replyToClose(t, session.Shutdown, 0, last)
+		p.quiet(t)
+	})
+}
+
+func TestWriteChannelReservesControlAndDataSlots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := session.DefaultLimits()
+		l.SendMessages = 1
+		e := testEngine(t, l, wire.None)
+		defer e.Close(t.Context())
+		p := newTap()
+		p.gate = make(chan struct{})
+		startTap(t, e, p, 0)
+		if _, err := e.TrySend(nil); err != nil {
+			t.Fatal(err)
+		}
+		p.want(t, wire.Data, 1, 0, 0)
+		p.inject(wire.Control{Kind: wire.Ping, PingID: 42})
+		p.data(1, nil)
+		time.Sleep(2 * probeInterval)
+		// 积压多轮心跳时只排队一次 PING，PONG 和 PING 不占 DATA 名额。
+		if _, err := e.TrySend(nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.TrySend(nil); err != session.ErrWouldBlock {
+			t.Fatal(err)
+		}
+		p.quiet(t)
+		close(p.gate)
+		if f := p.want(t, wire.Pong, 0, 1, 0); f.PingID != 42 {
+			t.Fatal(f)
+		}
+		ping := p.want(t, wire.Ping, 0, 1, 0)
+		p.want(t, wire.Data, 2, 1, 0)
+		time.Sleep(time.Millisecond)
+		p.inject(wire.Control{Kind: wire.Pong, PingID: ping.PingID, Ack: 2})
+		if s := e.Stats(); s.RTT != time.Millisecond || s.Acked != 2 {
+			t.Fatal(s)
+		}
+		p.quiet(t)
 	})
 }

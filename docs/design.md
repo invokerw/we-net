@@ -106,12 +106,12 @@ we-net/
 │   ├── events.go           # 首次激活与恢复事件派发
 │   ├── changes.go          # 跨会话的状态变更集合
 │   ├── active.go           # 活动链路的读写循环
-│   ├── timer.go            # 定时心跳、失联检测、恢复和关闭期限
+│   ├── timer.go            # 绑定状态机、控制帧调度、心跳与超时
 │   ├── inbound.go          # 入站帧校验、接收与 ACK 处理
-│   ├── outbound.go         # 出站帧选择、准备与写入结果
+│   ├── outbound.go         # DATA 排队、帧写出与进度报告
 │   ├── lifecycle.go        # 状态变化、快照与停服
-│   ├── recovery.go         # 游标、预留、绑定提交与重放完成
-│   ├── sendbuf.go          # 待发队列与重放历史
+│   ├── recovery.go         # 游标、预留与绑定提交
+│   ├── sendbuf.go          # DATA 入队、滚动历史与累计确认
 │   ├── recvbuf.go          # 接收队列与处理进度
 │   ├── wire/
 │   └── secure/
@@ -296,7 +296,7 @@ OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。READY 和 READY_OK 分别携带�
 - 服务端在 HELLO 中选择 `lz4` 后，DATA 按载荷大小尝试编码，默认阈值 512 B。仅当 `2 + LZ4 块长度 < 原始长度` 且整条记录可写入时设置 `Compressed`，其余发送原始载荷。空载荷使用未压缩格式。
 - 控制帧使用原始编码。服务端默认选择 `none`。开启 `server.WithCompression(true)` 时选择 `lz4`。恢复链路沿用首次握手结果。逐消息重置仍会暴露单条消息的压缩长度，业务应将秘密和不可信输入分开发送，避免进入同一压缩上下文。
 - 收到压缩 DATA 时，先检查算法、两个长度字节和 `plainLen ≤ maxPlain`，再将剩余帧体作为一个 LZ4 块解码到 `plainLen` 字节的缓冲区。解码必须成功且输出长度恰为 `plainLen`。未压缩 DATA 直接检查推导出的长度。
-- 待发和重放队列只保存序号和入队时复制的原始载荷。首发和补发均从原文编码，按原序号和当前 `ack` 组帧。启用 AES-GCM 时，每次发送都使用当前链路的密钥和新的 nonce 加密。
+- 发送历史和链路写队列共享同一份 DATA 条目，其中只保存序号和入队时复制的原始载荷。首发和补发均从原文编码，按原序号和当前 `ack` 组帧。启用 AES-GCM 时，每次发送都使用当前链路的密钥和新的 nonce 加密。
 - LZ4 编码通过 `sync.Pool` 复用编码器和临时块缓冲区。每次压缩独占一个编码器，将结果复制到本次写入的帧体后归还编码器。解码直接写入接收方拥有的载荷缓冲区。编解码并发数和池中编码器数量均无固定上限。
 
 ## 6. 消息顺序、累计 ACK 与重传
@@ -310,19 +310,45 @@ OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。READY 和 READY_OK 分别携带�
 | `txAck` | 已从活动帧或成功握手获知的对端累计接收序号。 |
 | `rx` | 本端已连续接收入会话队列的最大对端序号，初值为 0。 |
 
-每个方向满足 `0 ≤ txAck ≤ txTried ≤ txLast`。设实际历史容量为 H，重放队列保存 `(max(txAck, txTried − H), txTried]`，待发队列保存 `(txTried, txLast]`。例如已尝试发送到 45、已确认到 42、H 为 3，则保留 43、44、45。对端报告 42 时补三包，报告 45 时补零包，报告 41 时拒绝确认回退。
+每个方向满足 `0 ≤ txAck ≤ txTried ≤ txLast`。`Engine` 保存 `tried` 和 `ack`，供握手、排空和统计共用。`sendBuffer` 只管理历史区间 `(floor, last]` 及其原始载荷。历史深度为 `H` 时，`floor = max(txAck, txLast − H)`，可以超过 `txTried`。
+
+例如历史深度为 2、已尝试写到 10、对端确认到 8。入队 11、12 会覆盖 9、10，此时 `floor = 10`，`ack = 8`。随后收到 ACK 9，`ack` 前进到 9，历史仍保留 11、12。再追加 13 会覆盖尚未写出的 11，原链路的写队列仍可正常发出 11。
 
 ### 6.1 发送
 
-`Send`、`TrySend` 和 `SendBatch` 在同一会话锁内检查可用槽位、拷贝载荷、按提交顺序编号并存入待发队列。批量提交失败不占号。
+`Send`、`TrySend` 和 `SendBatch` 在会话锁内检查整批容量、复制载荷、连续编号并追加到 `sendBuffer` 的环形历史。`txLast − txTried` 不能超过 `SendMessages`。批量提交失败时，序号、历史和写队列都保持不变。累计 ACK 前进时释放仍在历史中的已确认条目，覆盖历史不会推进 ACK。
 
-写协程优先发送控制帧。选中 DATA 后，在锁外编码帧体，再回到锁内核对绑定、检查新到的控制帧并读取当前 `rx`。确定首次写出时，将条目从待发队列移到重放队列，推进 `txTried`，释放待发槽位并唤醒等待者。随后在锁外执行 `WriteData`。写入出错时保留历史，由下次握手时对端的 `rx` 决定是否补发。
+每次绑定创建独立的 `writeCh`，控制帧和 DATA 由同一个写协程按 FIFO 顺序发出。`Active` 下，入队同时将 DATA 的引用投递到 `writeCh`。离线、恢复握手及补发期间，新消息只追加到历史。旧链路解绑后丢弃它的写队列，换链只依赖历史和游标。
 
-历史满时淘汰最早的一条，即使还未确认也可继续发送。淘汰不推进 `txAck`。累计 ACK 释放仍在历史中的已确认条目。
+每条绑定的 [`timerLoop`](../internal/protocol/timer.go) 统一推进 `activeBinding.state`，并把所有控制帧投递到 `writeCh`。收到对端 PING、RESUME_DONE 或 CLOSE、补发回调完成、请求排空和写入进度都会立即唤醒循环。只有定期探测、恢复超时和断链期限依赖时钟。`Engine.drainReason` 记录跨链路的排空请求，一旦设置就拒绝新发送。
 
-`SendBufBytes` 等于待发和重放队列中所有 `len(payload)` 之和。入队时增加，队列间移动和压缩不改变计数。确认或淘汰时立即扣减，清空发送队列时归零。临时帧体、密文以及已出队但写协程仍在使用的载荷均不计入。
+[写协程](../internal/protocol/outbound.go) 取到控制帧时，先向 `timerLoop` 报告该帧到达队首。`timerLoop` 复核绑定和会话状态，决定是否写出，补入当前 ACK，并在放行写入前更新应答校验所需的状态。READY_OK 保留握手时冻结的 ACK。RESUME_DONE 写成功后，写协程另行报告完成。若本端 DONE 已写成功，收到对端 DONE 后，读协程等 `timerLoop` 提交恢复再读下一帧，避免紧随其后的 CLOSE 跳过 `OnResumeComplete`。若本端 DONE 仍在写出，对端已发来 DONE 和新 DATA，则等写成功且恢复完成后再接收新 DATA。仅排队的 DONE 不能放行新 DATA，仅排队的 CLOSE 也不能接受 CLOSE_OK。
 
-恢复时检查历史是否完整覆盖对端缺口，缺失时返回 `CursorMismatch`。预留至双向确认完成前，写者只补发已经尝试写出的消息，`txTried` 保持不变。新消息进入独立的待发队列，既不占用历史，也不参与本轮补发。
+首次连接直接进入 `bindingActive`。正常恢复和主动关闭各自的路径如下。
+
+```text
+bindingReplaying → bindingDoneQueued → bindingWritingDone → bindingWaitingDone → bindingActive
+bindingActive → bindingCloseQueued → bindingCloseSent
+```
+
+补发回调直接调用 `Close` 时，若没有待首发 DATA，可从 `bindingReplaying` 直接进入 `bindingCloseQueued`，避免回调等待自身返回。若本端 DONE 已排队或正在写出，先完成这次写入。若还有待首发的回复，等双向 DONE 完成后按序排入回复和 CLOSE。
+
+本端已写完 DONE 但仍在等对端 DONE 时，可以先发 CLOSE。此时使用 `bindingCloseQueuedAfterDone` 和 `bindingCloseSentAfterDone`，保留本端已经写完 DONE 的事实。对端可能在看到 CLOSE 之前发来 DONE 和新 DATA。收到合法的 DONE 后，逻辑会话可以完成恢复，绑定仍停在相应的关闭阶段，发送入口保持关闭。
+
+| 事件 | 当前链路的动作 |
+| --- | --- |
+| 提交绑定 | 服务端先排入使用握手 ACK 和原截止时间的 READY_OK。恢复时将 `(对端.rx, txTried]` 的引用一次性排入写队列，后续覆盖历史不影响这批写请求。 |
+| 本端处理完对端补发区间 | 在本端补发 DATA 后排入一次 RESUME_DONE。区分已排队、正在写出、写出成功三个阶段，对端只有在本端开始写出后才可能收到完成帧。 |
+| 本端成功写出且已收到对端 RESUME_DONE | 检查 `(txTried, txLast]` 是否完整。完整时将这批新消息按序投递并进入 `Active`，有缺口时以 `CursorMismatch` 结束会话。 |
+| 定时心跳或收到 PING | 最多排队一个本端 PING。对端的每个 PING 分别排入同编号 PONG。探测时间从实际写出开始计算。 |
+| 请求排空 | 禁止新发送，最后一条 DATA 排入后再排入 CLOSE。只有开始写 CLOSE 才接受 CLOSE_OK。双方同时排空时，本端 CLOSE_OK 排在本端 CLOSE 后。 |
+| 强制关闭 | 释放历史，跳过积压的 DATA 和普通控制帧，在关闭期限内尽力完成关闭交换。 |
+
+写队列为首发 DATA 和 PONG 各留 `SendMessages` 个名额，另容纳本次补发和各一个 READY_OK、RESUME_DONE、PING、CLOSE、CLOSE_OK。PONG 名额耗尽时，`timerLoop` 暂停接收新的 PING 编号，读协程在会话锁外等待。写入进度、排空请求和超时仍可处理。排队的控制帧不会越过前面的 DATA。
+
+首发和补发都在锁外编码。写协程随后在锁内复核绑定、读取当前 `rx` 并更新本链路的 ACK 上限。首发在调用 `WriteData` 之前推进 `txTried`、释放名额并唤醒等待者。网络 I/O 在锁外执行。即使写入报错，对端也可能已经收到这条 DATA，是否补发由下次握手时对端报告的 `rx` 决定。
+
+`SendBufBytes` 统计发送历史和当前链路待写 DATA 的 `len(payload)`，按序号去重。被历史覆盖、仍在当前链路排队的条目计到实际开始写出或解绑。仅由在途写调用持有的载荷、临时帧体和密文不计入。会话关闭时归零。
 
 ### 6.2 接收与过载
 
@@ -343,7 +369,7 @@ OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。READY 和 READY_OK 分别携带�
 
 会话只在成功的 RESUME 后补发。网络层由 TCP、WS 或 KCP 按各自的机制恢复底层丢失。
 
-双方每 5 s 发一次 PING，收到后回复同编号的 PONG。双向传输时，反向 DATA 可以更早确认。收发 DATA、ACK 进度和 RTT 都不改变心跳周期。匹配的 PONG 用于统计 RTT。
+双方每 5 s 安排一次 PING，收到后回复同编号的 PONG。双向传输时，反向 DATA 可以更早确认。收发 DATA、ACK 进度和 RTT 都不改变心跳周期。匹配的 PONG 用于统计 RTT。
 
 纯单向传输时，累计确认可能要等接近 5 s，再加上网络和调度耗时。期间 `Acked` 可能暂时不变，`Inflight` 继续增长。发送可正常进行，重放历史仍按容量滚动。重连能否补齐取决于对端实际缺少的消息是否还在历史中。
 
@@ -355,17 +381,17 @@ OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。READY 和 READY_OK 分别携带�
 
 | 参数 | 默认值与约束 |
 | --- | --- |
-| `SendMessages` | 64 个待发槽位，也限制单批条数 |
+| `SendMessages` | 最多 64 条等待首次写出的消息，也限制单批条数 |
 | `ReceiveMessages` | 64 个接收槽位，每条消息占一槽，包括空消息 |
-| `ReplayMessages` | 零值沿用本端 `SendMessages`，正值可独立设置，包括大于发送槽位数的值 |
+| `ReplayMessages` | 保留最近入队的 H 条 DATA。零值沿用本端 `SendMessages`，正值可独立设置 |
 | `MaxPlain` | 服务端默认 8 KiB，双向共用 |
 | `GracePeriod` | 服务端默认 120 秒，0 关闭恢复，正值向上取整到毫秒 |
 
-用 `client.WithLimits` 和 `server.WithLimits` 设置各自的队列和历史上限。这三项不参与握手。所有字段拒绝负值，收发槽位、连接数、握手数和握手超时要求正值。`Inflight = txTried − txAck` 仅用于观测，可以大于历史容量。详见[队列容量与内存](handshake-v7.md#1-队列容量与内存)。
+用 `client.WithLimits` 和 `server.WithLimits` 设置各自的队列和历史上限。这三项不参与握手。所有字段拒绝负值，收发槽位、连接数、握手数和握手超时要求正值。`Inflight = txTried − txAck` 仅用于观测，可以大于历史容量。`ReplayMessages` 的选择应同时考虑可能需要补发的消息数和离线、握手期间预计追加的消息数。
 
 `ReceiveMessages` 应能容纳业务短暂停顿期间的突发流量，包括补发消息。待发空间不足时，`TrySend` 立即返回 `ErrWouldBlock`，`Send` 和 `SendBatch` 只在 `Active` 状态下等待可用槽位。断线和恢复时的行为见第 8 节。
 
-单端每个会话的环内原始载荷至多为 `(SendMessages + H + ReceiveMessages) × MaxPlain`。默认满载为 1.5 MiB。槽位、写者尚未释放的载荷、回调中的消息、编解码工作区和传输缓冲另计。服务端不再按字节或离线数量淘汰会话。应用管理玩家数量和离线保留策略。首次握手在服务端提交前中断或超时，服务端立即释放会话和令牌，不计入离线会话。
+离线时，每端每个会话的历史和接收队列最多保留 `(H + ReceiveMessages) × MaxPlain` 字节原始载荷，默认 1 MiB。当前链路的写队列还可能引用被覆盖的消息。算上这部分，收发缓冲合计上限为 `(SendMessages + H + ReceiveMessages) × MaxPlain`，默认 1.5 MiB。槽位、写者尚未释放的载荷、回调中的消息、编解码工作区和传输缓冲另计。服务端不再按字节或离线数量淘汰会话。应用管理玩家数量和离线保留策略。首次握手在服务端提交前中断或超时，服务端立即释放会话和令牌，不计入离线会话。
 
 ## 7. 会话生命周期与恢复
 
@@ -376,8 +402,8 @@ OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。READY 和 READY_OK 分别携带�
 | 状态 | 进入条件与对外行为 |
 | --- | --- |
 | `Opening` | 客户端从 SERVER_HELLO 读取通信参数。OPEN_OK 返回代次、ID 和令牌，客户端保存后发 READY。 |
-| `Active` | 首次绑定提交或双向补发处理完成后，按序发送待发队列中的 DATA。每个 SessionID 只启动一次业务处理函数。 |
-| `Detached` | 链路 EOF、写失败、DATA 跳号或心跳超时。按第 6.4 节规则保留会话水位和队列，默认宽限期 120 s。 |
+| `Active` | 首次绑定提交或双向补发处理完成后，按序发送链路写队列中的 DATA。每个 SessionID 只启动一次业务处理函数。 |
+| `Detached` | 链路 EOF、写失败、DATA 跳号或心跳超时。保留会话水位、滚动历史和接收队列，默认宽限期 120 s。 |
 | `Resuming` | 替代链路完成所选模式的握手，双方核对水位并等待 READY 提交。业务仍可在队列容量内 `Send`，`OnMessage` 继续交付已入队消息。 |
 | `Recovering` | 恢复链路已提交。写者只发控制帧和预留区间的 DATA。新的业务消息可在容量内入队，等双方处理完补发消息再发送。 |
 | `Closed` | 业务关闭、停服、到期或状态不可恢复。唤醒阻塞调用，撤销令牌并回收缓冲。新会话取得新 SessionID。 |
@@ -419,11 +445,11 @@ sequenceDiagram
 
 `epoch` 是本次候选绑定的编号：服务端分配并放入 RESUME_OK，客户端在 READY 中原样带回，服务端在 READY_OK 中确认。它同时是本地围栏 token：旧链路的读循环、写完成和定时器都带着旧 epoch，提交后其状态更新自然失效。epoch 只在上述控制帧体中出现。
 
-1. 客户端发送 RESUME，头部 `ack = C.rx` 表示最后连续接收的下行序号。服务端验证令牌、保护方式、固定参数和水位。服务端检查自己的历史覆盖完整下行区间 `(C.rx, S.txTried]`。通过后隔离旧链路、预留该区间，响应 RESUME_OK。响应头部的 `ack = S.rx` 表示最后连续接收的上行序号。两端仍核对 `本地.txAck ≤ 对端.rx ≤ 本地.txTried` 及 `对端.txAck ≤ 本地.rx ≤ 对端.txTried`，防止确认回退或超前。
-2. 客户端检查自己的历史覆盖完整上行区间 `(S.rx, C.txTried]`。任一端缺一包就发 `REJECT(CursorMismatch)`。服务端可在 RESUME 后拒绝，客户端可在 RESUME_OK 后用 REJECT 结束候选。两端都通过才交换 READY / READY_OK，在此之前候选不承载业务 DATA。新包进入待发队列，预留的补发区间保持不变。
-3. 两端预留时各自固定 `replayEnd = txTried`，通过 READY 和 READY_OK 交换。对端的截止序号必须等于它在 RESUME 或 RESUME_OK 中报告的 `txTried`。服务端收到匹配的 READY 后提交，先写 READY_OK。客户端收到匹配的 READY_OK 后提交。提交时才按对端的 `rx` 释放历史。各自进入 `Recovering`，向已发布的会话报告 `OnReconnect`，补发 `(对端.rx, 本端.replayEnd]`。`Retransmits` 只统计成功补发的 DATA。
-4. 业务协程按序记录 `OnMessage` 成功返回的最后序号 `handled`。它跨链路保留，可能落后于已经确认入队的 `rx`。写者发完自己的补发区间，且 `handled == 对端.replayEnd` 时，发送一次 RESUME_DONE。即使双方补发区间均为空，也要等待此前已入队的回调处理完并交换确认。补发期间 PING、PONG 和关闭握手仍可捎带累计确认。
-5. 每端等自己的 RESUME_DONE 写成功，并收到对端同一代次的 RESUME_DONE 后进入 `Active`，通知 `OnResumeComplete`，按序发送排队的新消息。确认须覆盖本端截止序号，且对端的补发 DATA 已收齐。错误代次、重复确认、提前确认或提前发送新 DATA 都会导致 `ProtocolError`。校验失败的帧不推进 ACK。
+1. 客户端发送 RESUME，头部 `ack = C.rx` 表示最后连续接收的下行序号。服务端验证令牌、保护方式、固定参数和水位。服务端检查自己的历史覆盖完整下行区间 `(C.rx, S.txLast]`。通过后隔离旧链路、固定补发截止序号，响应 RESUME_OK。响应头部的 `ack = S.rx` 表示最后连续接收的上行序号。两端仍核对 `本地.txAck ≤ 对端.rx ≤ 本地.txTried` 及 `对端.txAck ≤ 本地.rx ≤ 对端.txTried`，防止确认回退或超前。
+2. 客户端检查自己的历史覆盖完整上行区间 `(S.rx, C.txLast]`。任一端缺一包就发 `REJECT(CursorMismatch)`。服务端可在 RESUME 后拒绝，客户端可在 RESUME_OK 后用 REJECT 结束候选。两端都通过才交换 READY / READY_OK，在此之前候选不承载业务 DATA。预留只固定游标，握手期间新入队的 DATA 仍可覆盖历史。
+3. 两端预留时各自固定 `replayEnd = txTried`，通过 READY 和 READY_OK 交换。对端的截止序号必须等于它在 RESUME 或 RESUME_OK 中报告的 `txTried`。服务端收到匹配的 READY 后提交，先写 READY_OK。客户端收到匹配的 READY_OK 后提交。提交前再次检查 `floor ≤ 对端.rx ≤ txTried`，历史不足则拒绝本次提交。提交时才按对端的 `rx` 释放历史。各自进入 `Recovering`，向已发布的会话报告 `OnReconnect`，补发 `(对端.rx, 本端.replayEnd]`。`Retransmits` 只统计成功补发的 DATA。
+4. 业务协程按序记录 `OnMessage` 成功返回的最后序号 `handled`。它跨链路保留，可能落后于已经确认入队的 `rx`。`handled == 对端.replayEnd` 时，`timerLoop` 在本端补发 DATA 之后排入一次 RESUME_DONE。即使双方补发区间均为空，也要等待此前已入队的回调处理完并交换确认。补发期间 PING、PONG 和关闭握手仍可捎带累计确认。
+5. 每端等自己的 RESUME_DONE 写成功，并收到对端同一代次的 RESUME_DONE 后，按第 6.1 节检查待首发区间。只有区间完整才进入 `Active`，通知 `OnResumeComplete`，按序发送新消息。确认须覆盖本端截止序号，且对端的补发 DATA 已收齐。错误代次、重复确认、提前确认或提前发送新 DATA 都会导致 `ProtocolError`。校验失败的帧不推进 ACK。
 6. 同一时刻只允许一个候选绑定，其他尝试返回 `Busy`。每次预留的 `epoch` 单调递增。旧链路的迟到帧、写完成和定时器事件不能修改新绑定。若补发途中再次断线，本端放弃未完成的确认，保留原补发截止序号。下次按最新 `rx` 和现存缓存重新校验，已入队的消息无需重复投递。上轮等待发送的新消息仍在原截止序号之后。
 7. 首次 OPEN 在服务端提交前失败时，服务端撤销临时 SID 和令牌，释放队列，不触发业务回调。客户端未收到 OPEN_OK 时直接重试 OPEN。已尝试写出 READY 后断链，服务端可能已经提交。启用恢复时，客户端优先 RESUME，成功后仍只触发一次 `OnOpen`，同样执行双向确认。若服务端明确拒绝本次恢复并返回 `SessionGone`，尚未交付会话的客户端在原 `Connect` 内重新 OPEN。
 8. 已提交会话的恢复候选中断或握手超时会释放候选槽，保留原会话和离线截止时间。恢复提交后再次断线才开启新宽限期。
@@ -572,7 +598,7 @@ func (s *Server) Stats() Stats
 
 - 每个监听端点一个 accept 循环。按远端 IP 限制同时打开的连接（默认 128）和未完成的握手（默认 8），每个 Server 默认最多 256 个并发握手。开始高成本操作前取得额度，超限立即关闭。失败、超时和正常退出均归还对应额度。
 - 自接入起，链路握手、OPEN/RESUME 到 READY 的候选握手共享 5 s 截止时间。OPEN 注册新会话，RESUME 校验原会话的令牌、保护方式与进度。应用登录发生在释放握手名额之后，期限与并发限制由应用管理。
-- 握手和活动会话直接通过 `protocol.Binding` 读取并校验帧。每条链路独立串行写出，调度时优先选择控制帧，出站帧捎带累计 ACK。日志、错误和跟踪不得记录恢复令牌、原始握手帧或应用登录载荷。
+- 握手和活动会话直接通过 `protocol.Binding` 读取并校验帧。每条链路通过独立的 `writeCh` 串行写出控制帧和 DATA，出站帧捎带累计 ACK。日志、错误和跟踪不得记录恢复令牌、原始握手帧或应用登录载荷。
 - `registry` 以 `SessionID` 分片索引 `*entry`（所有者、状态、最后活跃、宽限定时器、协议引擎）。路由到同一进程的多个监听器共享该索引。
 - 协议引擎负责水位、缓冲和链路代次。每个会话的业务回调在独立 goroutine 中消费接收队列，通过 `Session` 发送。
 - 宽限期由共享时间轮管理；过期条目在注册表锁内摘除，再由引擎执行最终关闭和令牌撤销。
@@ -621,13 +647,13 @@ func (c *Client) Stats() Stats
 1. 首次 `Connect` 立即拨号。临时 I/O 错误、`Busy` 和 `Incompatible` 在原地址退避重试。收到 `Shutdown`、`EncryptionMismatch` 等终止原因时按第 7.3 节处理。
 2. 默认初始 `n=0`，令 `base = min(5 s, 100 ms × 2ⁿ)`。每次可重试的失败后在 `[base/2, base]` 中均匀取等待时长，再递增 `n`（达到上限后保持）。正常初始等待为 50～100 ms。每次断线后首次恢复如需等待，先将本次 `base` 限制在剩余时间的一半以内。后续尝试仍使用原退避序列。连续 Active 不足 30 s 又断线时先退避再重拨。连续 Active 满 30 s 后断线则将 `n` 清零，并立即尝试恢复。
 3. 每次拨号和候选握手分别最多 5 s。交付会话前受 `Connect(ctx)` 约束，交付后由会话生命周期控制。已有会话 ID 时，同一次掉线期间的所有退避、重拨和恢复握手共用首次离线时间加宽限期这一截止时间。到期后以 `SessionGone` 结束会话。
-4. 活动链路每 5 s 发一次 PING，连续 30 s 无有效入站帧则解绑。两端使用各自的单调时钟，服务端独立执行到期回收。
+4. 活动链路每 5 s 安排一次 PING，连续 30 s 无有效入站帧则解绑。两端使用各自的单调时钟，服务端独立执行到期回收。
 
 协议引擎跟踪 `Opening → Active → Detached → Resuming → Recovering → Active` 及最终的 `Closed` 状态。应用可从 `session.Diagnostics` 读取当前状态。事件方法在协议锁外执行，宽限期由服务端共享定时器管理。
 
 ## 10. 并发模型与关闭
 
-- 每条活动链路一个读循环、一个写循环；会话状态（水位、缓冲、绑定）只有一个串行修改入口。
+- 每条活动链路各有一个读循环、写循环和定时循环。`timerLoop` 负责绑定状态迁移和控制帧调度，`writeLoop` 独占链路写入。会话水位、缓冲和绑定由 `Engine.mu` 保护。
 - 网络 I/O、压缩、解密和业务代码都在锁外运行。
 - 读协程解压后、写协程编码后，都在提交进度前核对链路归属。旧链路迟到的写入结果不会更新当前会话的统计。
 - 载荷入队后只读。旧链路和新链路的写协程可以同时读取同一份原文。即使 ACK 早于写调用返回，移除历史条目也不影响正在进行的写入。

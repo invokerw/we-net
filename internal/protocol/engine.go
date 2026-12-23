@@ -49,8 +49,12 @@ type Engine struct {
 	changes *Changes    // 向注册表报告状态变化，单会话客户端可留空
 
 	// 双向消息缓冲
-	tx sendBuffer // 待发队列、重放历史和对端确认进度
-	rx recvBuffer // 接收队列及本端入队、处理进度
+	tx          sendBuffer   // 按入队顺序滚动的 DATA 历史
+	tried       uint64       // 已尝试写出的最大序号，补发期间保持不变
+	ack         uint64       // 对端实际确认的最大序号，历史覆盖不推进确认
+	sendLimit   int          // 等待首次写出的消息数上限
+	sendChanged notification // 待发空位或绑定发生变化
+	rx          recvBuffer   // 接收队列及本端入队、处理进度
 
 	// 断线恢复与统计
 	reservedRx, reservedPeerEnd uint64        // 对端在 READY 前承诺的接收游标和补发截止序号
@@ -69,7 +73,7 @@ func NewEngine(id session.ID, limits session.Limits, codec *wire.DataCodec) (*En
 	}
 	return &Engine{
 		id: id, codec: codec, state: session.StateOpening, logger: slog.Default(),
-		tx: newSendBuffer(limits),
+		tx: newSendBuffer(limits), sendLimit: limits.SendMessages,
 		rx: newRecvBuffer(limits),
 	}, nil
 }
@@ -96,15 +100,25 @@ func (e *Engine) Stats() session.Stats {
 	defer e.mu.Unlock()
 	s := e.stats
 	s.State, s.CloseReason, s.Enqueued = e.state, e.reason, e.tx.last
-	s.Acked, s.Received = e.tx.ack, e.rx.received
+	s.Acked, s.Received = e.ack, e.rx.received
 	s.SendBufBytes, s.RecvBufBytes = e.tx.bytes, e.rx.bytes
 	if e.state != session.StateClosed {
-		s.Inflight = e.tx.tried - e.tx.ack
+		s.Inflight = e.tried - e.ack
 	}
 	if e.active != nil {
-		s.RTT = e.active.srtt
+		s.RTT = e.active.probe.srtt
+		s.SendBufBytes += e.active.queueOnlyBytes
 	}
 	return s
+}
+
+// acknowledge 在会话锁内提交已校验的累计确认。即使对应 DATA 已被覆盖，
+// 仍要推进握手、统计和排空使用的确认进度。
+func (e *Engine) acknowledge(ack uint64) {
+	if ack > e.ack {
+		e.ack = ack
+		e.tx.releaseThrough(ack)
+	}
 }
 
 // Activate 假定收发两个方向均已就绪，跳过 READY 交换，直接绑定链路。
@@ -130,7 +144,7 @@ func (e *Engine) unbind(b *activeBinding, cause error) {
 	if e.active == b {
 		e.active = nil
 		// 全部消息已确认时无需为关闭而重连。停服期间即使有未确认消息也不恢复。
-		if e.drainReason == session.Shutdown || (e.drainReason == session.Normal && e.tx.ack == e.tx.last) {
+		if e.drainReason == session.Shutdown || (e.drainReason == session.Normal && e.ack == e.tx.last) {
 			e.terminate(e.drainReason)
 		} else if e.state != session.StateClosed {
 			e.detach(cause)
@@ -164,11 +178,12 @@ func (e *Engine) finish(reason session.Reason, deliverReceived bool) {
 	if !deliverReceived || e.rx.queued == 0 {
 		e.rx.discard()
 	}
-	e.tx.changed.wake()
+	e.sendChanged.wake()
 	e.rx.changed.wake()
 	if b := e.active; b != nil {
 		b.unbindAt = time.Now().Add(closeGrace)
-		wake(b.writer)
+		b.queueOnlyBytes = 0
+		b.wake()
 	}
 }
 

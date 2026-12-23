@@ -78,10 +78,10 @@ func (e *Engine) Stop(reason session.Reason) {
 // beginDrain 固定发送队列的末尾。写协程写完最后一条 DATA 后发出 CLOSE。
 func (e *Engine) beginDrain(reason session.Reason) {
 	e.drainReason = reason
-	e.tx.changed.wake()
+	e.sendChanged.wake()
 	if e.active != nil {
-		wake(e.active.writer)
-	} else if reason == session.Shutdown || e.tx.ack == e.tx.last {
+		e.active.wake()
+	} else if reason == session.Shutdown || e.ack == e.tx.last {
 		e.terminate(reason)
 	}
 }
@@ -95,8 +95,8 @@ func (e *Engine) waitDrain(ctx context.Context, last uint64, mayYield bool) erro
 			return err
 		}
 		// 已尝试写出的消息可直接补发。首次写出可能依赖当前回调返回后才能交换 DONE。
-		if mayYield && last > e.tx.tried && (e.state == session.StateDetached || e.state == session.StateResuming ||
-			(e.state == session.StateRecovering && e.rx.handled < e.active.peerReplayEnd)) {
+		if mayYield && last > e.tried && (e.state == session.StateDetached || e.state == session.StateResuming ||
+			(e.state == session.StateRecovering && e.rx.handled < e.committedPeerTried)) {
 			return session.ErrWouldBlock
 		}
 		changed := e.lifecycle.changed.watch()
@@ -107,7 +107,7 @@ func (e *Engine) waitDrain(ctx context.Context, last uint64, mayYield bool) erro
 		}
 		e.mu.Lock()
 	}
-	if e.tx.ack < last || e.reason == session.ProtocolError {
+	if e.ack < last || e.reason == session.ProtocolError {
 		return e.reason
 	}
 	return nil

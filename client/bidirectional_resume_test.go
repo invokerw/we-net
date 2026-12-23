@@ -173,7 +173,7 @@ func TestBidirectionalResume(t *testing.T) {
 	}{
 		{"both", 3, 1, 0, false}, {"client_only", 3, 0, 0, false}, {"server_only", 0, 1, 0, false}, {"caught_up", 0, 0, 0, false},
 		{"exact_capacity", 4, 3, 0, false}, {"client_evicted", 5, 1, 0, false}, {"server_evicted", 1, 4, 0, false},
-		{"new_during_ready", 3, 1, 5, false}, {"gap_at_server", 1, 0, 0, true}, {"gap_at_client", 0, 1, 0, true},
+		{"new_during_ready", 3, 1, 1, false}, {"overwritten_during_ready", 1, 2, 2, false}, {"gap_at_server", 1, 0, 0, true}, {"gap_at_client", 0, 1, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
@@ -230,10 +230,20 @@ func TestBidirectionalResume(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())
 				}
-				// 双方已各自预留补发区间。新一批消息的数量超过两端的历史容量。
+				// 双方已各自预留补发区间。提交绑定时要再次检查旧历史是否已被覆盖。
 				sendRange(t, ctx, p.local, clientPrefix+tc.up, tc.newEach, 1)
 				sendRange(t, ctx, p.remote, serverPrefix+tc.down, tc.newEach, 2)
 				close(release)
+				if tc.down+tc.newEach > serverHistory {
+					waitTrace(t, ctx, "READY rejected after eviction", func() bool {
+						return p.svc.s.Stats().ResumeFailures == 1 && p.local.Stats().State == session.StateClosed
+					})
+					if err := p.local.closeCause(ctx); !errors.Is(err, session.CursorMismatch) {
+						t.Fatal(err)
+					}
+					p.assertData(t, 2, nil, nil)
+					return
+				}
 			}
 			waitTrace(t, ctx, "resume commit", func() bool { return p.c.Stats().ResumeSuccesses == 1 && p.svc.s.Stats().ResumeSuccesses == 1 })
 			p.assertReports(t, 2, serverPrefix, clientPrefix)
@@ -323,9 +333,8 @@ func TestResumeCompleteWaitsForBothHandlers(t *testing.T) {
 			waitEvent(t, ctx, p.events, "OnReconnect")
 			awaitAck(t, ctx, p.local, clientPrefix+1)
 			awaitAck(t, ctx, p.remote, serverPrefix+1)
-			// 待发队列能容纳的消息数超过重放历史的 3 条上限。
-			// 这些消息目前都还不能发送。
-			const deferred = 4
+			// 让尚未首发的消息恰好填满历史。回调完成前它们不能上链。
+			const deferred = serverHistory
 			sendRange(t, ctx, p.local, clientPrefix+1, deferred, 1)
 			sendRange(t, ctx, p.remote, serverPrefix+1, deferred, 2)
 			// 先只让服务端完成处理。即使收到服务端的 DONE，
@@ -396,7 +405,7 @@ func TestResumeDoneLostAfterLocalCompletion(t *testing.T) {
 	p.waitMissing(t, ctx, 0, 1)
 	p.r.cut(1)
 	waitTrace(t, ctx, "client received replay", func() bool { return p.local.Stats().Received == serverPrefix+1 })
-	const deferred = 4
+	const deferred = serverHistory
 	sendRange(t, ctx, p.local, clientPrefix, deferred, 1)
 	sendRange(t, ctx, p.remote, serverPrefix+1, deferred, 2)
 	recvRange(t, ctx, p.local, serverPrefix, 1, 2)
@@ -540,6 +549,8 @@ func TestResumePendingSendDuringOffer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
 	defer cancel()
 	offer, release := make(chan struct{}), make(chan struct{})
+	limits := session.DefaultLimits()
+	limits.ReplayMessages = 4
 	p := newResumePair(t, ctx, func(linkCtx context.Context, f traceFrame, _ []byte) bool {
 		if f.link == 2 && f.kind == wire.ResumeOK {
 			close(offer)
@@ -550,7 +561,7 @@ func TestResumePendingSendDuringOffer(t *testing.T) {
 			}
 		}
 		return !missingOnFirst(f)
-	})
+	}, WithLimits(limits))
 	sendRange(t, ctx, p.local, 42, 3, 1)
 	sendRange(t, ctx, p.remote, 104, 1, 2)
 	p.waitMissing(t, ctx, 3, 1)
@@ -560,7 +571,7 @@ func TestResumePendingSendDuringOffer(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	// 服务端已预留序号 105 的消息用于补发。客户端将 46 入队时不能淘汰 43。
+	// 服务端已预留序号 105 的消息用于补发。客户端历史容量足以同时保存 43 到 46。
 	sendRange(t, ctx, p.local, 45, 1, 1)
 	close(release)
 	recvRange(t, ctx, p.remote, 42, 3, 1)

@@ -10,20 +10,18 @@ import (
 
 var errInvalidSeq = errors.New("protocol: invalid sequence number")
 
-// sendEntry 入队后保持只读。首发和补发都从同一份原始载荷编码。
+// sendEntry 入队后保持只读。历史和当前链路的写请求共享同一份原始载荷。
 type sendEntry struct {
 	seq     uint64
 	payload []byte
 }
 
-// sendBuffer 按首次写出进度划分两个互不重叠的环形队列，由 Engine.mu 保护。
-// last 是最后入队的序号，tried 是最后尝试写出的序号，ack 是对端累计确认的序号。
-// floor 是已移出历史的最大序号。淘汰未确认消息时，floor 可以超过 ack。
+// sendBuffer 只保存最近入队且尚未确认的 DATA，由 Engine.mu 保护。
+// ring 覆盖 (floor, last]。入队就可能淘汰尚未写出的消息，因此 floor 可超过 tried。
 type sendBuffer struct {
-	pending, replay         []*sendEntry // 待发区间 (tried, last] 和重放区间 (floor, tried]
-	last, tried, ack, floor uint64       // 始终满足 ack ≤ floor ≤ tried ≤ last
-	bytes                   uint64       // 待发和重放队列中的原始载荷字节数
-	changed                 notification // 唤醒等待入队的发送方
+	ring        []*sendEntry
+	last, floor uint64
+	bytes       uint64
 }
 
 func newSendBuffer(l session.Limits) sendBuffer {
@@ -31,71 +29,49 @@ func newSendBuffer(l session.Limits) sendBuffer {
 	if history == 0 {
 		history = l.SendMessages
 	}
-	return sendBuffer{
-		pending: make([]*sendEntry, l.SendMessages),
-		replay:  make([]*sendEntry, history),
-	}
+	return sendBuffer{ring: make([]*sendEntry, history)}
 }
+
+func (tx *sendBuffer) slot(seq uint64) uint64 { return (seq - 1) % uint64(len(tx.ring)) }
 
 func (tx *sendBuffer) lookup(seq uint64) *sendEntry {
-	ring := tx.pending
-	if seq <= tx.tried {
-		ring = tx.replay
+	if seq <= tx.floor || seq > tx.last {
+		return nil
 	}
-	return ring[(seq-1)%uint64(len(ring))]
+	return tx.ring[tx.slot(seq)]
 }
 
-// 首次写出前先把条目引用从待发队列移到重放队列。
-// 即使 WriteData 返回错误，对端也可能已收到并确认该 DATA。
-func (tx *sendBuffer) startWrite(item *sendEntry) {
-	if tx.tried-tx.floor == uint64(len(tx.replay)) {
-		tx.discardThrough(tx.floor + 1)
+// append 返回新消息及被覆盖的旧消息。覆盖历史不会修改已交给写协程的条目。
+func (tx *sendBuffer) append(payload []byte) (item, evicted *sendEntry) {
+	tx.last++
+	slot := tx.slot(tx.last)
+	evicted = tx.ring[slot]
+	if evicted != nil {
+		tx.floor = evicted.seq
+		tx.bytes -= uint64(len(evicted.payload))
 	}
-	tx.pending[(item.seq-1)%uint64(len(tx.pending))] = nil
-	tx.replay[(item.seq-1)%uint64(len(tx.replay))] = item
-	tx.tried = item.seq
-	tx.changed.wake()
+	item = &sendEntry{seq: tx.last, payload: make([]byte, len(payload))}
+	copy(item.payload, payload)
+	tx.ring[slot] = item
+	tx.bytes += uint64(len(payload))
+	return item, evicted
 }
 
 func (tx *sendBuffer) discard() {
-	tx.pending, tx.replay, tx.bytes = nil, nil, 0
+	tx.ring, tx.floor, tx.bytes = nil, tx.last, 0
 }
 
-// discardThrough 移除序号不大于 end 的历史条目。确认和容量淘汰共用此操作。
-func (tx *sendBuffer) discardThrough(end uint64) {
-	for tx.floor < end {
+// releaseThrough 释放历史中序号不超过 seq 的条目，已覆盖的部分无需处理。
+func (tx *sendBuffer) releaseThrough(seq uint64) {
+	for tx.floor < seq {
 		tx.floor++
-		slot := (tx.floor - 1) % uint64(len(tx.replay))
-		tx.bytes -= uint64(len(tx.replay[slot].payload))
-		tx.replay[slot] = nil
+		slot := tx.slot(tx.floor)
+		tx.bytes -= uint64(len(tx.ring[slot].payload))
+		tx.ring[slot] = nil
 	}
 }
 
-// acknowledge 只接受前进的累计确认，释放已确认的历史。
-func (tx *sendBuffer) acknowledge(ack uint64) {
-	if ack <= tx.ack {
-		return
-	}
-	tx.ack = ack
-	tx.discardThrough(ack)
-}
-
-// appendBatch 先检查整批容量，再复制载荷并连续编号。返回 false 时队列保持不变。
-func (tx *sendBuffer) appendBatch(msgs [][]byte) bool {
-	if len(msgs) > len(tx.pending)-int(tx.last-tx.tried) {
-		return false
-	}
-	for _, m := range msgs {
-		owned := make([]byte, len(m))
-		copy(owned, m)
-		tx.last++
-		tx.pending[(tx.last-1)%uint64(len(tx.pending))] = &sendEntry{seq: tx.last, payload: owned}
-		tx.bytes += uint64(len(m))
-	}
-	return true
-}
-
-// Send 将消息复制到待发队列，成功时返回消息序号。
+// Send 复制消息并分配序号，在线时同时交给当前链路。
 func (e *Engine) Send(ctx context.Context, payload []byte) (uint64, error) {
 	return e.enqueue(ctx, [][]byte{payload}, true)
 }
@@ -110,8 +86,8 @@ func (e *Engine) SendBatch(ctx context.Context, msgs [][]byte) (uint64, error) {
 	return e.enqueue(ctx, msgs, true)
 }
 
-// enqueue 只在 wait 为 true 且会话处于 StateActive 时等待空位。
-// 离线和补发期间仍可直接入队，但不能阻塞负责推进恢复的业务回调。
+// enqueue 在同一把锁下检查整批容量、更新历史并提交写请求。
+// 离线及补发期间只追加历史，不能阻塞负责推进恢复的业务回调。
 func (e *Engine) enqueue(ctx context.Context, msgs [][]byte, wait bool) (uint64, error) {
 	if len(msgs) == 0 {
 		return 0, nil
@@ -123,7 +99,7 @@ func (e *Engine) enqueue(ctx context.Context, msgs [][]byte, wait bool) (uint64,
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	binding := e.active
+	b := e.active
 	for {
 		if e.state == session.StateClosed {
 			return 0, e.reason
@@ -134,33 +110,36 @@ func (e *Engine) enqueue(ctx context.Context, msgs [][]byte, wait bool) (uint64,
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		if len(msgs) > len(e.tx.pending) {
+		if len(msgs) > e.sendLimit {
 			return 0, session.ErrTooLarge
 		}
 		if uint64(len(msgs)) > math.MaxUint64-e.tx.last {
 			return 0, errInvalidSeq
 		}
-		// 发送方在旧链路上等待空位时若发生断线，即使唤醒前已重连成功，
-		// 也不能在新链路上直接将消息入队。
-		if binding != e.active {
+		// 在旧链路上等待空位的调用不能跨链路提交。
+		if b != e.active {
 			return 0, session.ErrWouldBlock
 		}
-		if e.tx.appendBatch(msgs) {
+		if len(msgs) <= e.sendLimit-int(e.tx.last-e.tried) {
 			break
 		}
 		if !wait || e.state != session.StateActive {
 			return 0, session.ErrWouldBlock
 		}
-		local := e.tx.changed.watch()
+		changed := e.sendChanged.watch()
 		e.mu.Unlock()
 		select {
-		case <-local:
+		case <-changed:
 		case <-ctx.Done():
 		}
 		e.mu.Lock()
 	}
-	if e.active != nil {
-		wake(e.active.writer)
+	first := e.tx.last + 1
+	for _, payload := range msgs {
+		item, evicted := e.tx.append(payload)
+		if b != nil {
+			b.enqueue(item, evicted)
+		}
 	}
-	return e.tx.last - uint64(len(msgs)) + 1, nil
+	return first, nil
 }
