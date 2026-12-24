@@ -66,7 +66,7 @@ python3 scripts/m4_baseline.py /tmp/wenetbench /tmp/wenet-m4-results
 go vet ./...
 python3 scripts/check_layers.py
 go test -race -count=1 ./...
-go test ./internal/protocol/wire -run '^$' -fuzz '^FuzzControl$' -fuzztime=10s -parallel=4
+go test ./internal/protocol/wire -run '^$' -fuzz '^FuzzPacket$' -fuzztime=10s -parallel=4
 go test ./internal/protocol/wire -run '^$' -fuzz '^FuzzDecodeData$' -fuzztime=10s -parallel=4
 go run ./cmd/example/echo -message 'M4 echo'
 ```

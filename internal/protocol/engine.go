@@ -15,9 +15,8 @@ import (
 // ActiveLink 在 READY 交换完成后传输已校验的帧。每个绑定各有一个读协程和一个写协程。
 // Close 必须能同时中断两个方向的 I/O。
 type ActiveLink interface {
-	ReadActive(context.Context, *wire.DataCodec) (ActiveFrame, error)
-	WriteData(context.Context, wire.DataBody, uint64, uint64) error
-	WriteControl(context.Context, wire.Control) error
+	ReadActive(context.Context, *wire.DataCodec) (wire.Packet, error)
+	WritePacket(context.Context, wire.Packet) error
 	Close() error
 }
 

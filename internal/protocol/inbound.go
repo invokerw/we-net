@@ -20,31 +20,30 @@ func (e *Engine) receiveOverflow() {
 }
 
 // 只有当前绑定仍然有效时才能处理该帧。
-func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
+func (e *Engine) acceptFrame(b *activeBinding, f wire.Packet) bool {
 	e.mu.Lock()
 	if e.active != b {
 		e.mu.Unlock()
 		return false
 	}
-	f := frame.Control
+	closeOK := f.Type == wire.TypeSession && f.MsgID == wire.CloseOK
 	if e.state == session.StateClosed {
 		e.mu.Unlock()
 		// 强制关闭时队列已释放，迟到的应答只结束物理链路。
-		if f.Kind == wire.CloseOK {
+		if closeOK {
 			e.disconnect(b, session.Normal)
 		}
 		return false
 	}
 	// 在同一条有序链路上，CLOSE_OK 必须覆盖 CLOSE 之前的全部 DATA。
-	if (f.Kind == wire.CloseOK && (!b.closeSent || f.Ack != e.tx.last)) ||
-		(b.peerClose != 0 && f.Kind != wire.CloseOK) {
+	if (closeOK && (!b.closeSent || f.Ack != e.tx.last)) || (b.peerClose != 0 && !closeOK) {
 		e.terminate(session.ProtocolError)
 		e.mu.Unlock()
 		return false
 	}
 	// DATA 跳号时丢弃整帧及其捎带的 ACK，断开当前链路，保留收发进度供 RESUME 使用。
-	seq := frame.Message.Seq
-	if f.Kind == wire.Data && seq > e.rx.received && seq-e.rx.received > 1 {
+	seq := f.Seq
+	if f.Type == wire.TypeApp && seq > e.rx.received && seq-e.rx.received > 1 {
 		e.unbind(session.CursorMismatch)
 		e.mu.Unlock()
 		b.stop()
@@ -56,7 +55,7 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 		return false
 	}
 	// 接收队列已满时仍可处理控制帧和重复消息，只有下一条新 DATA 才可能触发溢出。
-	if f.Kind == wire.Data && seq > e.rx.received && e.rx.queued == len(e.rx.ring) {
+	if f.Type == wire.TypeApp && seq > e.rx.received && e.rx.queued == len(e.rx.ring) {
 		e.receiveOverflow()
 		return false
 	}
@@ -65,31 +64,34 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 		b.unbindAt = now.Add(idleTimeout)
 	}
 	e.acknowledge(f.Ack)
-	switch f.Kind {
-	case wire.Data:
+	switch f.Type {
+	case wire.TypeApp:
 		if seq <= e.rx.received {
 			e.stats.Duplicates++
 		} else {
-			e.rx.append(frame.Message)
+			e.rx.append(f)
 		}
-	case wire.Ping:
-		b.queuePong(f.PingID)
-	case wire.Pong:
-		b.probe.receive(f.PingID, now)
-	case wire.Close:
-		b.peerClose = f.Reason
-		if e.drainReason == 0 || (f.Reason != session.Normal && f.Reason != session.Shutdown) {
-			e.finish(f.Reason, f.Reason == session.Normal)
-		} else {
-			b.wake()
-		}
-	case wire.CloseOK:
-		e.finish(e.drainReason, b.peerClose == session.Normal)
-		if b.peerClose == 0 {
-			e.unbind(e.reason)
-			e.mu.Unlock()
-			b.stop()
-			return false
+	case wire.TypeSession:
+		switch f.MsgID {
+		case wire.Ping:
+			b.queuePong(f.PingID())
+		case wire.Pong:
+			b.probe.receive(f.PingID(), now)
+		case wire.Close:
+			b.peerClose = f.Reason()
+			if e.drainReason == 0 || (b.peerClose != session.Normal && b.peerClose != session.Shutdown) {
+				e.finish(b.peerClose, b.peerClose == session.Normal)
+			} else {
+				b.wake()
+			}
+		case wire.CloseOK:
+			e.finish(e.drainReason, b.peerClose == session.Normal)
+			if b.peerClose == 0 {
+				e.unbind(e.reason)
+				e.mu.Unlock()
+				b.stop()
+				return false
+			}
 		}
 	}
 	active := e.active == b // 等待 PONG 名额时可能已换链
@@ -103,7 +105,7 @@ func (b *activeBinding) queuePong(id uint64) {
 	for e.active == b && e.state == session.StateActive && e.drainReason == 0 {
 		if b.pongs < e.sendLimit {
 			b.pongs++
-			b.queueControl(wire.Control{Kind: wire.Pong, PingID: id})
+			b.writeCh <- outbound{msgID: wire.Pong, pingID: id}
 			return
 		}
 		changed := e.sendChanged.watch()

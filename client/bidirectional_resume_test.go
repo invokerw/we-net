@@ -140,15 +140,15 @@ func (p *resumePair) assertData(t *testing.T, link int, up, down []uint64) {
 func (p *resumePair) assertReadyProgress(t *testing.T, link int, clientRx, serverRx uint64) {
 	t.Helper()
 	for _, dir := range []struct {
-		up   bool
-		kind wire.Kind
-		rx   uint64
+		up    bool
+		msgID uint16
+		rx    uint64
 	}{{true, wire.Ready, clientRx}, {false, wire.ReadyOK, serverRx}} {
-		if got := p.r.observed(link, dir.up, dir.kind); len(got) != 1 || got[0].ack != dir.rx || got[0].flags != 0 {
-			t.Fatalf("link %d: expected %x with ack=%d, got %v", link, dir.kind, dir.rx, got)
+		if got := p.r.observed(link, dir.up, dir.msgID); len(got) != 1 || got[0].ack != dir.rx || got[0].flags != 0 {
+			t.Fatalf("link %d: expected %x with ack=%d, got %v", link, dir.msgID, dir.rx, got)
 		}
 		if got := p.r.observed(link, dir.up, 0x11); len(got) != 0 {
-			t.Fatalf("link %d: unexpected standalone ACK after %x: %v", link, dir.kind, got)
+			t.Fatalf("link %d: unexpected standalone ACK after %x: %v", link, dir.msgID, got)
 		}
 	}
 }
@@ -160,7 +160,7 @@ func (p *resumePair) waitMissing(t *testing.T, ctx context.Context, up, down int
 	})
 }
 func missingOnFirst(f traceFrame) bool {
-	return f.link == 1 && f.kind == wire.Data && ((f.up && f.seq > clientPrefix) || (!f.up && f.seq > serverPrefix))
+	return f.link == 1 && f.packetType == wire.TypeApp && ((f.up && f.seq > clientPrefix) || (!f.up && f.seq > serverPrefix))
 }
 func TestBidirectionalResume(t *testing.T) {
 	// 每个发送端独立设置重放历史深度，不受对端配置影响。
@@ -184,12 +184,12 @@ func TestBidirectionalResume(t *testing.T) {
 			p := newResumePair(t, ctx, func(linkCtx context.Context, f traceFrame, b []byte) bool {
 				if missingOnFirst(f) {
 					if tc.gap {
-						binary.BigEndian.PutUint64(b[2:10], f.seq+1)
+						binary.BigEndian.PutUint64(b[4:12], f.seq+1)
 						return true
 					}
 					return false
 				}
-				if tc.newEach > 0 && f.link == 2 && f.kind == wire.Ready {
+				if tc.newEach > 0 && f.link == 2 && f.msgID == wire.Ready {
 					close(atReady)
 					select {
 					case <-release:
@@ -362,7 +362,7 @@ func TestResumeReadyOKLostAfterReplay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
 	defer cancel()
 	p := newResumePair(t, ctx, func(linkCtx context.Context, f traceFrame, _ []byte) bool {
-		if f.link == 2 && f.kind == wire.ReadyOK {
+		if f.link == 2 && f.msgID == wire.ReadyOK {
 			<-linkCtx.Done()
 			return false
 		}
@@ -441,7 +441,7 @@ type uncertainWrite struct {
 }
 
 func (l *uncertainWrite) WriteRecord(ctx context.Context, p []byte) error {
-	const recordSize = 18 + 16 + 73
+	const recordSize = wire.HeaderSize + 16 + 73
 	if len(p) != recordSize {
 		return l.Link.WriteRecord(ctx, p)
 	}
@@ -520,7 +520,7 @@ func TestResumePendingSendDuringOffer(t *testing.T) {
 	limits := session.DefaultLimits()
 	limits.ReplayMessages = 4
 	p := newResumePair(t, ctx, func(linkCtx context.Context, f traceFrame, _ []byte) bool {
-		if f.link == 2 && f.kind == wire.ResumeOK {
+		if f.link == 2 && f.msgID == wire.ResumeOK {
 			close(offer)
 			select {
 			case <-release:
@@ -564,7 +564,7 @@ func TestInitialReadyOKLostReplaysBeforeOnOpen(t *testing.T) {
 	}
 	svc := startKeyedService(t, key, tcp.New())
 	r := startRelay(t, svc.endpoints["tcp"], key, func(linkCtx context.Context, f traceFrame, _ []byte) bool {
-		if f.link == 1 && f.kind == wire.ReadyOK {
+		if f.link == 1 && f.msgID == wire.ReadyOK {
 			<-linkCtx.Done()
 			return false
 		}
@@ -607,9 +607,9 @@ func TestResumeRejectsStaleReadyOKAck(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
 	p := newResumePair(t, ctx, func(_ context.Context, f traceFrame, b []byte) bool {
-		if f.link == 2 && f.kind == wire.ReadyOK {
+		if f.link == 2 && f.msgID == wire.ReadyOK {
 			// 用 RESUME_OK 里的旧 ACK 替换补发后的最终确认。
-			binary.BigEndian.PutUint64(b[10:18], clientPrefix)
+			binary.BigEndian.PutUint64(b[12:20], clientPrefix)
 		}
 		return !missingOnFirst(f)
 	})

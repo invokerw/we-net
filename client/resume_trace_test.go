@@ -3,7 +3,6 @@ package client
 import (
 	"context"
 	"crypto/ed25519"
-	"encoding/binary"
 	"sync"
 	"testing"
 	"time"
@@ -15,14 +14,20 @@ import (
 	"github.com/invokerw/we-net/transport/tcp"
 )
 
+func isCloseRecord(record []byte) bool {
+	p, err := wire.DecodePacket(record)
+	return err == nil && p.Type == wire.TypeSession && p.MsgID == wire.Close
+}
+
 // 测试使用自己的签名密钥。TCP 中继只修改测试场景选定的帧，不记录恢复令牌。
 type traceFrame struct {
-	link     int
-	up       bool // 从客户端发往服务端
-	kind     wire.Kind
-	flags    byte
-	seq, ack uint64
-	reason   session.Reason
+	link       int
+	up         bool // 从客户端发往服务端
+	packetType wire.PacketType
+	msgID      uint16
+	flags      byte
+	seq, ack   uint64
+	reason     session.Reason
 }
 type frameRelay struct {
 	endpoint string
@@ -88,16 +93,16 @@ func (r *frameRelay) bridge(parent context.Context, index int, local transport.L
 		defer cancel()
 		for {
 			p, err := from.ReadRecord(ctx)
-			if err != nil || len(p) < 18 {
+			if err != nil {
 				return
 			}
-			f := traceFrame{link: index, up: up, kind: wire.Kind(p[0]), flags: p[1], seq: binary.BigEndian.Uint64(p[2:10]), ack: binary.BigEndian.Uint64(p[10:18])}
-			if f.kind == wire.Reject {
-				c, err := wire.DecodeControl(p)
-				if err != nil {
-					return
-				}
-				f.reason = c.Reason
+			packet, err := wire.DecodePacket(p)
+			if err != nil {
+				return
+			}
+			f := traceFrame{link: index, up: up, packetType: packet.Type, msgID: packet.MsgID, flags: packet.Flags, seq: packet.Seq, ack: packet.Ack}
+			if packet.Type == wire.TypeSession && packet.MsgID == wire.Reject {
+				f.reason = packet.Reason()
 			}
 			r.mu.Lock()
 			r.frames = append(r.frames, f)
@@ -120,12 +125,12 @@ func (r *frameRelay) cut(index int) {
 	r.mu.Unlock()
 	cut()
 }
-func (r *frameRelay) observed(link int, up bool, kind wire.Kind) []traceFrame {
+func (r *frameRelay) observed(link int, up bool, msgID uint16) []traceFrame {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var got []traceFrame
 	for _, f := range r.frames {
-		if f.link == link && f.up == up && f.kind == kind {
+		if f.link == link && f.up == up && f.msgID == msgID {
 			got = append(got, f)
 		}
 	}

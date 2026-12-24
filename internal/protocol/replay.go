@@ -8,8 +8,8 @@ import (
 )
 
 type replayLink interface {
-	readReplay(context.Context, *wire.DataCodec) (wire.Received, uint64, error)
-	WriteData(context.Context, wire.DataBody, uint64, uint64) error
+	readReplay(context.Context, *wire.DataCodec) (wire.Packet, error)
+	WritePacket(context.Context, wire.Packet) error
 }
 
 // Replay 在 RESUME_OK 和 READY 之间交换缺失的 DATA。双向都有缺口时并发读写，
@@ -41,7 +41,7 @@ func (p *PreparedResume) Replay(ctx context.Context, link replayLink) error {
 func (p *PreparedResume) sendReplay(ctx context.Context, link replayLink) error {
 	e := p.engine
 	for _, item := range p.replay {
-		body, err := e.codec.EncodeBody(item.payload)
+		packet, err := e.codec.NewDataPacket(item.seq, 0, item.payload)
 		if err != nil {
 			return err
 		}
@@ -51,9 +51,9 @@ func (p *PreparedResume) sendReplay(ctx context.Context, link replayLink) error 
 			return err
 		}
 		p.sent = item.seq
-		ack := e.rx.received
+		packet.Ack = e.rx.received
 		e.mu.Unlock()
-		if err := link.WriteData(ctx, body, item.seq, ack); err != nil {
+		if err := link.WritePacket(ctx, packet); err != nil {
 			return err
 		}
 		e.mu.Lock()
@@ -76,7 +76,7 @@ func (p *PreparedResume) sendReplay(ctx context.Context, link replayLink) error 
 func (p *PreparedResume) receiveReplay(ctx context.Context, link replayLink) error {
 	e := p.engine
 	for received := p.Local.Rx; received < p.peerEnd; received++ {
-		msg, ack, err := link.readReplay(ctx, e.codec)
+		packet, err := link.readReplay(ctx, e.codec)
 		if err != nil {
 			return err
 		}
@@ -85,7 +85,7 @@ func (p *PreparedResume) receiveReplay(ctx context.Context, link replayLink) err
 			e.mu.Unlock()
 			return err
 		}
-		if msg.Seq != e.rx.received+1 || ack > p.sent {
+		if packet.Seq != e.rx.received+1 || packet.Ack > p.sent {
 			e.mu.Unlock()
 			return session.ProtocolError
 		}
@@ -94,7 +94,7 @@ func (p *PreparedResume) receiveReplay(ctx context.Context, link replayLink) err
 			return session.ReceiveQueueFull
 		}
 		e.rx.replayEnd = p.peerEnd
-		e.rx.append(msg)
+		e.rx.append(packet)
 		e.mu.Unlock()
 	}
 	return nil

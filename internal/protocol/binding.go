@@ -77,99 +77,89 @@ func ServerBinding(ctx context.Context, link transport.Link, scheme string, pool
 }
 
 func (b *Binding) Close() error { return b.channel.Close() }
-func (b *Binding) WriteControl(ctx context.Context, f wire.Control) error {
-	p, err := f.AppendFrame(nil)
+
+// WritePacket 将一个完整的包写为一条记录。
+func (b *Binding) WritePacket(ctx context.Context, p wire.Packet) error {
+	record, err := p.Encode()
 	if err != nil {
 		return err
 	}
-	return b.channel.WriteRecord(ctx, p)
+	return b.channel.WriteRecord(ctx, record)
 }
 
 // Reject 发送拒绝帧，结束候选链路的握手。
 func (b *Binding) Reject(ctx context.Context, reason session.Reason) {
-	record, err := (wire.Control{Kind: wire.Reject, Reason: reason}).AppendFrame(nil)
+	record, err := wire.NewRejectPacket(reason).Encode()
 	if err == nil {
 		secure.RejectRecord(ctx, b.channel, record)
 	}
 }
 
-// WriteData 按本次写入的序号和确认进度组帧，再交给当前链路。
-func (b *Binding) WriteData(ctx context.Context, body wire.DataBody, seq, ack uint64) error {
-	p, err := body.AppendFrame(nil, seq, ack)
+// readPacket 完成整包校验和 DATA 解压后才返回 ACK。握手阶段不提供 DATA 编解码器。
+func (b *Binding) readPacket(ctx context.Context, codec *wire.DataCodec) (wire.Packet, error) {
+	record, err := b.channel.ReadRecord(ctx)
 	if err != nil {
-		return err
+		return wire.Packet{}, err
 	}
-	return b.channel.WriteRecord(ctx, p)
+	p, err := wire.DecodePacket(record)
+	if err != nil || p.Type != wire.TypeApp {
+		return p, err
+	}
+	// Session.Send 和 OnMessage 使用原始字节载荷，不能静默丢弃其他业务消息编号。
+	if codec == nil || p.MsgID != wire.Data {
+		return wire.Packet{}, wire.ErrInvalidFrame
+	}
+	return codec.DecodeData(p)
 }
 
-// ReadCandidate 只接受指定类型的握手帧。客户端可以接受 REJECT，
-// 服务端首次读取时可同时接受 OPEN 和 RESUME。出错时不返回任何序号水位。
-func (b *Binding) ReadCandidate(ctx context.Context, expected ...wire.Kind) (wire.Control, error) {
-	p, err := b.channel.ReadRecord(ctx)
+// ReadCandidate 只接受指定 MsgID 的会话握手包。客户端可以接受 REJECT，
+// 服务端首次读取时可同时接受 OPEN 和 RESUME。
+func (b *Binding) ReadCandidate(ctx context.Context, expected ...uint16) (wire.Packet, error) {
+	p, err := b.readPacket(ctx, nil)
 	if err != nil {
-		return wire.Control{}, err
+		return wire.Packet{}, err
 	}
-	f, err := wire.DecodeControl(p)
-	if err != nil {
-		return wire.Control{}, err
+	if p.Type != wire.TypeSession || !slices.Contains(expected, p.MsgID) {
+		return wire.Packet{}, wire.ErrInvalidFrame
 	}
-	if f.Kind >= wire.Open && f.Kind <= wire.Reject {
-		if slices.Contains(expected, f.Kind) {
-			return f, nil
-		}
+	switch p.MsgID {
+	case wire.Open, wire.OpenOK, wire.Resume, wire.ResumeOK, wire.Ready, wire.ReadyOK, wire.Reject:
+		return p, nil
+	default:
+		return wire.Packet{}, wire.ErrInvalidFrame
 	}
-	return wire.Control{}, wire.ErrInvalidFrame
 }
 
 // readReplay 只接受本轮缺失的 DATA 或对端的明确拒绝。最后一条 DATA 后交回握手读取 READY。
-func (b *Binding) readReplay(ctx context.Context, codec *wire.DataCodec) (wire.Received, uint64, error) {
-	record, err := b.channel.ReadRecord(ctx)
+func (b *Binding) readReplay(ctx context.Context, codec *wire.DataCodec) (wire.Packet, error) {
+	p, err := b.readPacket(ctx, codec)
 	if err != nil {
-		return wire.Received{}, 0, err
+		return wire.Packet{}, err
 	}
-	if len(record) > 0 && wire.Kind(record[0]) == wire.Reject {
-		f, err := wire.DecodeControl(record)
-		if err != nil {
-			return wire.Received{}, 0, err
-		}
-		return wire.Received{}, 0, f.Reason
-	}
-	return codec.Decode(record)
-}
-
-// ActiveFrame 的所有帧都使用 Control.Kind 和 Control.Ack，DATA 帧还包含 Message。
-type ActiveFrame struct {
-	Control wire.Control
-	Message wire.Received
-}
-
-// ReadActive 只接受绑定生效后的 DATA 和控制帧。整帧解码通过后才向引擎返回 ACK。
-func (b *Binding) ReadActive(ctx context.Context, c *wire.DataCodec) (ActiveFrame, error) {
-	p, err := b.channel.ReadRecord(ctx)
-	if err != nil {
-		return ActiveFrame{}, err
-	}
-	if len(p) == 0 {
-		return ActiveFrame{}, wire.ErrInvalidFrame
-	}
-	if wire.Kind(p[0]) == wire.Data {
-		if c == nil {
-			return ActiveFrame{}, wire.ErrInvalidFrame
-		}
-		msg, ack, err := c.Decode(p)
-		if err != nil {
-			return ActiveFrame{}, err
-		}
-		return ActiveFrame{Control: wire.Control{Kind: wire.Data, Ack: ack}, Message: msg}, nil
-	}
-	f, err := wire.DecodeControl(p)
-	if err != nil {
-		return ActiveFrame{}, err
-	}
-	switch f.Kind {
-	case wire.Ping, wire.Pong, wire.Close, wire.CloseOK:
-		return ActiveFrame{Control: f}, nil
+	switch {
+	case p.Type == wire.TypeApp:
+		return p, nil
+	case p.Type == wire.TypeSession && p.MsgID == wire.Reject:
+		return wire.Packet{}, p.Reason()
 	default:
-		return ActiveFrame{}, wire.ErrInvalidFrame
+		return wire.Packet{}, wire.ErrInvalidFrame
 	}
+}
+
+// ReadActive 只接受绑定生效后的 DATA、心跳和关闭包。
+func (b *Binding) ReadActive(ctx context.Context, codec *wire.DataCodec) (wire.Packet, error) {
+	p, err := b.readPacket(ctx, codec)
+	if err != nil {
+		return wire.Packet{}, err
+	}
+	switch p.Type {
+	case wire.TypeApp:
+		return p, nil
+	case wire.TypeSession:
+		switch p.MsgID {
+		case wire.Ping, wire.Pong, wire.Close, wire.CloseOK:
+			return p, nil
+		}
+	}
+	return wire.Packet{}, wire.ErrInvalidFrame
 }

@@ -79,17 +79,17 @@ func testBindings(t *testing.T, key ed25519.PrivateKey) {
 				}
 			}
 			cb, sb, first := connect(t, ctx, clients, ln, ep, key, pool)
-			open := wire.Control{Kind: wire.Open}
-			if err = cb.WriteControl(ctx, open); err != nil {
+			open := wire.NewOpenPacket()
+			if err = cb.WritePacket(ctx, open); err != nil {
 				t.Fatal(err)
 			}
-			frame, err := open.AppendFrame(nil)
+			frame, err := open.Encode()
 			if err != nil {
 				t.Fatal(err)
 			}
 			writes := first.writes
 			if scheme == "kcp" {
-				if len(writes) == 0 || len(writes[0]) != 576 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 10, 4}) {
+				if len(writes) == 0 || len(writes[0]) != 576 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 11, 4}) {
 					t.Fatal("missing KCP START")
 				}
 				writes = writes[1:]
@@ -98,15 +98,15 @@ func testBindings(t *testing.T, key ed25519.PrivateKey) {
 				if len(first.hello) != 50 || len(writes) != 1 || !bytes.Equal(writes[0], frame) {
 					t.Fatal("expected only a plaintext OPEN")
 				}
-			} else if len(first.hello) != 568 || len(writes) != 2 || len(writes[0]) != 388 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 10, 2}) || len(writes[1]) != len(frame)+16 || bytes.Contains(writes[1], frame) {
+			} else if len(first.hello) != 568 || len(writes) != 2 || len(writes[0]) != 388 || !bytes.HasPrefix(writes[0], []byte{'W', 'N', 11, 2}) || len(writes[1]) != len(frame)+16 || bytes.Contains(writes[1], frame) {
 				t.Fatal("expected KEY_REQ followed by encrypted OPEN")
 			}
 			offer, err := sb.ReadCandidate(ctx, wire.Open, wire.Resume)
-			if err != nil || open != offer {
+			if err != nil || !reflect.DeepEqual(open, offer) {
 				t.Fatal("OPEN", err)
 			}
-			ok := wire.Control{Kind: wire.OpenOK, Epoch: 1, SID: session.ID{15: 1}, Token: [32]byte{31: 1}}
-			if err = sb.WriteControl(ctx, ok); err != nil {
+			ok := wire.NewOpenOKPacket(session.ID{15: 1}, [32]byte{31: 1})
+			if err = sb.WritePacket(ctx, ok); err != nil {
 				t.Fatal(err)
 			}
 			reply, err := cb.ReadCandidate(ctx, wire.OpenOK, wire.Reject)
@@ -129,28 +129,29 @@ func testBindings(t *testing.T, key ed25519.PrivateKey) {
 			if bytes.Equal(first.hello[15:47], second.hello[15:47]) {
 				t.Fatal("fresh link reused serverRandom")
 			}
-			exchange(t, ctx, cb, sb, wire.Control{Kind: wire.Resume, SID: reply.SID, Token: reply.Token, Ack: 3, TxAck: 3, TxTried: 3})
-			exchange(t, ctx, sb, cb, wire.Control{Kind: wire.ResumeOK, Epoch: 2, Ack: 3, TxAck: 3, TxTried: 3})
+			sid, token := reply.Credentials()
+			exchange(t, ctx, cb, sb, wire.NewResumePacket(sid, token, 3, 3, 3))
+			exchange(t, ctx, sb, cb, wire.NewResumeOKPacket(2, 3, 3, 3))
 			ready(t, ctx, cb, sb, 2, 3)
 			transfer(t, ctx, cb, sb, clientData, serverData, 4)
-			if err := cb.WriteControl(ctx, wire.Control{Kind: wire.Ready, Epoch: 1}); err != nil {
+			if err := cb.WritePacket(ctx, wire.NewReadyPacket(1, 0)); err != nil {
 				t.Fatal(err)
 			}
-			if f, err := sb.ReadActive(ctx, serverData); !errors.Is(err, wire.ErrInvalidFrame) || f.Control.Ack != 0 {
+			if f, err := sb.ReadActive(ctx, serverData); !errors.Is(err, wire.ErrInvalidFrame) || f.Ack != 0 {
 				t.Fatal("candidate in active state", err)
 			}
-			if err := sb.WriteControl(ctx, wire.Control{Kind: wire.Ping, PingID: 1, Ack: 10}); err != nil {
+			if err := sb.WritePacket(ctx, wire.NewPingPacket(1, 10)); err != nil {
 				t.Fatal(err)
 			}
 			if f, err := cb.ReadCandidate(ctx, wire.ReadyOK); !errors.Is(err, wire.ErrInvalidFrame) || f.Ack != 0 {
 				t.Fatal("active frame in handshake", err)
 			}
 			// 即使 KCP 没有 FIN，CLOSE 帧也能传递会话最终关闭的原因。
-			if err := sb.WriteControl(ctx, wire.Control{Kind: wire.Close, Reason: session.ProtocolError, Ack: 6}); err != nil {
+			if err := sb.WritePacket(ctx, wire.NewClosePacket(session.ProtocolError, 6)); err != nil {
 				t.Fatal(err)
 			}
 			terminal, err := cb.ReadActive(ctx, clientData)
-			if err != nil || terminal.Control.Kind != wire.Close || terminal.Control.Reason != session.ProtocolError || terminal.Control.Ack != 6 {
+			if err != nil || terminal.MsgID != wire.Close || terminal.Reason() != session.ProtocolError || terminal.Ack != 6 {
 				t.Fatal("terminal control", err)
 			}
 		})
@@ -200,21 +201,21 @@ func connect(t *testing.T, ctx context.Context, clients *transport.Registry, ln 
 	return cb, sb, observed
 }
 
-func exchange(t *testing.T, ctx context.Context, from, to *protocol.Binding, f wire.Control) {
+func exchange(t *testing.T, ctx context.Context, from, to *protocol.Binding, f wire.Packet) {
 	t.Helper()
-	if err := from.WriteControl(ctx, f); err != nil {
+	if err := from.WritePacket(ctx, f); err != nil {
 		t.Fatal(err)
 	}
-	got, err := to.ReadCandidate(ctx, f.Kind)
+	got, err := to.ReadCandidate(ctx, f.MsgID)
 	if err != nil || !reflect.DeepEqual(got, f) {
-		t.Fatalf("control %x: %v", f.Kind, err)
+		t.Fatalf("control %x: %v", f.MsgID, err)
 	}
 }
 
 func ready(t *testing.T, ctx context.Context, c, s *protocol.Binding, epoch, ack uint64) {
 	t.Helper()
-	exchange(t, ctx, c, s, wire.Control{Kind: wire.Ready, Epoch: epoch, Ack: ack})
-	exchange(t, ctx, s, c, wire.Control{Kind: wire.ReadyOK, Epoch: epoch, Ack: ack})
+	exchange(t, ctx, c, s, wire.NewReadyPacket(epoch, ack))
+	exchange(t, ctx, s, c, wire.NewReadyOKPacket(epoch, ack))
 }
 
 func transfer(t *testing.T, ctx context.Context, cb, sb *protocol.Binding, clientData, serverData *wire.DataCodec, firstSeq uint64) {
@@ -226,19 +227,19 @@ func transfer(t *testing.T, ctx context.Context, cb, sb *protocol.Binding, clien
 	}{{cb, sb, clientData, serverData, 8192}, {sb, cb, serverData, clientData, 8192}} {
 		for i, msg := range [][]byte{nil, bytes.Repeat([]byte{'a'}, dir.max), bytes.Repeat([]byte{'b'}, dir.max)} {
 			seq := firstSeq + uint64(i)
-			data, err := dir.tx.EncodeBody(msg)
+			data, err := dir.tx.NewDataPacket(seq, firstSeq-1, msg)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = dir.from.WriteData(ctx, data, seq, firstSeq-1); err != nil {
+			if err = dir.from.WritePacket(ctx, data); err != nil {
 				t.Fatal(err)
 			}
 			got, err := dir.to.ReadActive(ctx, dir.rx)
-			if err != nil || got.Control.Ack != firstSeq-1 || got.Message.Seq != seq || !bytes.Equal(got.Message.Payload, msg) {
+			if err != nil || got.Ack != firstSeq-1 || got.Seq != seq || !bytes.Equal(got.Payload, msg) {
 				t.Fatalf("DATA %d: %v", seq, err)
 			}
 		}
-		if _, err := dir.tx.EncodeBody(make([]byte, dir.max+1)); !errors.Is(err, session.ErrTooLarge) {
+		if _, err := dir.tx.NewDataPacket(1, 0, make([]byte, dir.max+1)); !errors.Is(err, session.ErrTooLarge) {
 			t.Fatal("send limit", err)
 		}
 	}

@@ -44,7 +44,7 @@ func TestDetachedStorm(t *testing.T) {
 	defer endSamples()
 	codec, _ := wire.NewDataCodec(limits.MaxPlain, wire.None)
 	payload := make([]byte, size)
-	body, err := codec.EncodeBody(payload)
+	packet, err := codec.NewDataPacket(1, 0, payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestDetachedStorm(t *testing.T) {
 		if err := app.Session.(session.BatchSender).SendBatch(s.ctx, batch); err != nil {
 			t.Fatal(err)
 		}
-		if err := b.WriteData(s.ctx, body, 1, 0); err != nil {
+		if err := b.WritePacket(s.ctx, packet); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -93,7 +93,7 @@ func TestInterruptedOpenStorm(t *testing.T) {
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	baseline, peak := mem.HeapAlloc, mem.HeapAlloc
-	var first wire.Control
+	var first wire.Packet
 	for i := range count {
 		link, ok := s.begin(t)
 		if i == 0 {
@@ -104,7 +104,8 @@ func TestInterruptedOpenStorm(t *testing.T) {
 			r := &s.sessions
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			return r.shard(ok.SID)[ok.SID] == nil
+			sid, _ := ok.Credentials()
+			return r.shard(sid)[sid] == nil
 		})
 		runtime.ReadMemStats(&mem)
 		peak = max(peak, mem.HeapAlloc)
@@ -127,7 +128,7 @@ func TestFullSessionQueues(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := make([]byte, s.limits.MaxPlain)
-	body, err := codec.EncodeBody(payload)
+	packet, err := codec.NewDataPacket(1, 0, payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,12 +145,13 @@ func TestFullSessionQueues(t *testing.T) {
 	// 读完传输层收到的所有 DATA，但不发确认。
 	for seq := 1; seq <= s.limits.SendMessages; seq++ {
 		f, err := b.ReadActive(s.ctx, codec)
-		if err != nil || f.Message.Seq != uint64(seq) {
+		if err != nil || f.Seq != uint64(seq) {
 			t.Fatal(seq, err)
 		}
 	}
 	for i := range s.limits.ReceiveMessages {
-		if err := b.WriteData(s.ctx, body, uint64(i+1), 0); err != nil {
+		packet.Seq = uint64(i + 1)
+		if err := b.WritePacket(s.ctx, packet); err != nil {
 			t.Fatal(err)
 		}
 		if i%16 == 15 {

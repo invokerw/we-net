@@ -363,12 +363,12 @@ func TestReplayInterruptedReceiveKeepsProgress(t *testing.T) {
 func TestInvalidReplayFrames(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		f    ActiveFrame
+		f    wire.Packet
 		want error
 	}{
-		{"gap", ActiveFrame{Control: wire.Control{Kind: wire.Data}, Message: wire.Received{Seq: 2}}, session.ProtocolError},
-		{"future_ack", ActiveFrame{Control: wire.Control{Kind: wire.Data, Ack: 2}, Message: wire.Received{Seq: 1}}, session.ProtocolError},
-		{"early_ready", ActiveFrame{Control: wire.Control{Kind: wire.Ready, Epoch: 2}}, wire.ErrInvalidFrame},
+		{"gap", wire.Packet{Type: wire.TypeApp, Seq: 2}, session.ProtocolError},
+		{"future_ack", wire.Packet{Type: wire.TypeApp, Ack: 2, Seq: 1}, session.ProtocolError},
+		{"early_ready", wire.NewReadyPacket(2, 0), wire.ErrInvalidFrame},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -420,6 +420,74 @@ func (l replayPipe) WriteRecord(ctx context.Context, b []byte) error {
 }
 func (l replayPipe) Close() error { return nil }
 
+// 即使编号与调用方的预期相同，握手也只接受会话类型的握手消息。
+func TestCandidateRequiresSessionHandshake(t *testing.T) {
+	in := make(chan []byte, 1)
+	b := &Binding{channel: replayPipe{in: in}}
+	for _, p := range []wire.Packet{
+		wire.NewAppPacket(1, 7, wire.Open, nil),
+		wire.NewPingPacket(2, 7), wire.NewPongPacket(2, 7),
+		wire.NewClosePacket(session.Normal, 7), wire.NewCloseOKPacket(7),
+	} {
+		record, err := p.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		in <- record
+		got, err := b.ReadCandidate(t.Context(), p.MsgID)
+		if !errors.Is(err, wire.ErrInvalidFrame) || got.Type != 0 || got.Ack != 0 || got.Payload != nil {
+			t.Fatalf("unexpected handshake packet %x/%x: %+v, %v", p.Type, p.MsgID, got, err)
+		}
+	}
+}
+
+func TestHeartbeatRequiresActiveBinding(t *testing.T) {
+	in := make(chan []byte, 1)
+	b := &Binding{channel: replayPipe{in: in}}
+	for _, p := range []wire.Packet{wire.NewPingPacket(0, 7), wire.NewPongPacket(1, 7)} {
+		record, err := p.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		in <- record
+		if got, err := b.readReplay(t.Context(), nil); !errors.Is(err, wire.ErrInvalidFrame) || got.Ack != 0 {
+			t.Fatalf("heartbeat during replay: %+v, %v", got, err)
+		}
+		in <- record
+		got, err := b.ReadActive(t.Context(), nil)
+		if err != nil || got.Type != wire.TypeSession || got.MsgID != p.MsgID || got.Ack != p.Ack || got.PingID() != p.PingID() {
+			t.Fatalf("active heartbeat: %+v, %v", got, err)
+		}
+	}
+}
+
+// 业务编号不支持、DATA 超限或解压失败时，首发和补发都不能采纳其中的 ACK。
+func TestBindingRejectsInvalidDataBeforeACK(t *testing.T) {
+	codec, err := wire.NewDataCodec(8, wire.LZ4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := make(chan []byte, 1)
+	b := &Binding{channel: replayPipe{in: in}}
+	for _, packet := range []wire.Packet{
+		wire.NewAppPacket(1, 7, wire.Reject, nil),
+		{Type: wire.TypeApp, Seq: 1, Ack: 7, Payload: make([]byte, 9)},
+		{Type: wire.TypeApp, Seq: 1, Ack: 7, Flags: wire.FlagCompressed, Payload: []byte{0, 8, 0xff}},
+	} {
+		record, err := packet.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, read := range []func(context.Context, *wire.DataCodec) (wire.Packet, error){b.ReadActive, b.readReplay} {
+			in <- record
+			got, err := read(t.Context(), codec)
+			if !errors.Is(err, wire.ErrInvalidFrame) || got.Ack != 0 || got.Seq != 0 || got.Payload != nil {
+				t.Fatalf("invalid DATA exposed %+v, err=%v", got, err)
+			}
+		}
+	}
+}
+
 func TestReplayFullDuplex(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -434,7 +502,7 @@ func TestReplayFullDuplex(t *testing.T) {
 				t.Fatal(err)
 			}
 			for seq := uint64(1); seq <= 3; seq++ {
-				old.want(t, wire.Data, seq, 0, 0)
+				old.want(t, wire.Data, seq, 0, wire.FlagCompressed)
 			}
 			e.Detach()
 		}

@@ -22,7 +22,7 @@ func (s *Server) open(ctx context.Context, b *protocol.Binding, finishHandshake 
 			s.sessions.abortOpen(e)
 		}
 	}()
-	if err := b.WriteControl(ctx, opened); err != nil {
+	if err := b.WritePacket(ctx, opened); err != nil {
 		return false
 	}
 	ready, err := b.ReadCandidate(ctx, wire.Ready)
@@ -30,7 +30,7 @@ func (s *Server) open(ctx context.Context, b *protocol.Binding, finishHandshake 
 		s.rejectCandidate(ctx, b, err)
 		return false
 	}
-	if ready.Epoch != 1 || ready.Ack != 0 {
+	if ready.Epoch() != 1 || ready.Ack != 0 {
 		s.rejectCandidate(ctx, b, session.ProtocolError)
 		return false
 	}
@@ -38,25 +38,25 @@ func (s *Server) open(ctx context.Context, b *protocol.Binding, finishHandshake 
 		s.rejectCandidate(ctx, b, err)
 		return false
 	}
-	if err := b.WriteControl(ctx, wire.Control{Kind: wire.ReadyOK, Epoch: 1}); err != nil {
+	if err := b.WritePacket(ctx, wire.NewReadyOKPacket(1, 0)); err != nil {
 		return false
 	}
 	return s.sessions.commitOpen(e, b, finishHandshake) == nil
 }
 
 // beginOpen 在发送 OPEN_OK 前占用 SID。处于 Opening 的引擎不接受接管。
-func (r *sessionRegistry) beginOpen(ctx context.Context, offer protocol.Offer) (*entry, wire.Control, error) {
+func (r *sessionRegistry) beginOpen(ctx context.Context, offer protocol.Offer) (*entry, wire.Packet, error) {
 	codec, err := offer.DataCodec()
 	if err != nil {
-		return nil, wire.Control{}, err
+		return nil, wire.Packet{}, err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.stopping {
-		return nil, wire.Control{}, session.Shutdown
+		return nil, wire.Packet{}, session.Shutdown
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, wire.Control{}, err
+		return nil, wire.Packet{}, err
 	}
 	var id session.ID
 	for {
@@ -67,13 +67,13 @@ func (r *sessionRegistry) beginOpen(ctx context.Context, offer protocol.Offer) (
 	}
 	eng, err := protocol.NewEngine(id, r.limits.Limits, codec)
 	if err != nil {
-		return nil, wire.Control{}, err
+		return nil, wire.Packet{}, err
 	}
 	eng.SetLogger(r.logger)
 	token, digest := secure.NewToken()
 	e := &entry{engine: eng, digest: digest, epoch: 1, offer: offer}
 	r.register(e)
-	return e, wire.Control{Kind: wire.OpenOK, SID: id, Token: token, Epoch: 1}, nil
+	return e, wire.NewOpenOKPacket(id, token), nil
 }
 
 // checkOpen 在锁外写 READY_OK 前确认本次握手仍可继续。

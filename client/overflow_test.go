@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/server"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
@@ -22,7 +21,7 @@ type lostOverflowClose struct{ transport.Link }
 
 func (l lostOverflowClose) ReadRecord(ctx context.Context) ([]byte, error) {
 	b, err := l.Link.ReadRecord(ctx)
-	if err == nil && len(b) != 0 && wire.Kind(b[0]) == wire.Close {
+	if err == nil && isCloseRecord(b) {
 		return nil, net.ErrClosed
 	}
 	return b, err

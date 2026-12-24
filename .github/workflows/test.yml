@@ -20,5 +20,5 @@ jobs:
         run: python3 scripts/check_layers.py
       - if: runner.os == 'Linux'
         run: |
-          go test ./internal/protocol/wire -run '^$' -fuzz '^FuzzControl$' -fuzztime=10s
+          go test ./internal/protocol/wire -run '^$' -fuzz '^FuzzPacket$' -fuzztime=10s
           go test ./internal/protocol/wire -run '^$' -fuzz '^FuzzDecodeData$' -fuzztime=10s

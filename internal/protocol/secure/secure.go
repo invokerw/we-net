@@ -1,4 +1,4 @@
-// Package secure 实现 we-net/10 握手、记录加密和认证。
+// Package secure 实现 we-net/11 握手、记录加密和认证。
 package secure
 
 import (

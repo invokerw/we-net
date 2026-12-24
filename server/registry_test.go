@@ -35,7 +35,7 @@ func TestOfflineSendsAndExpiry(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			if phase == "resuming" {
-				req := wire.Control{Kind: wire.Resume, SID: e.ID(), Token: token}
+				req := wire.NewResumePacket(e.ID(), token, 0, 0, 0)
 				if _, _, err := r.reserveResume(ctx, cancel, protocol.Offer{}, req); err != nil {
 					t.Fatal(err)
 				}

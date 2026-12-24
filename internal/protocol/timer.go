@@ -75,19 +75,19 @@ func (b *activeBinding) timerLoop() {
 		}
 		if e.state == session.StateClosed || e.drainReason != 0 {
 			if !closeQueued && (e.state != session.StateClosed || b.peerClose == 0) {
-				b.queueControl(wire.Control{Kind: wire.Close})
+				b.writeCh <- outbound{msgID: wire.Close}
 				closeQueued = true
 			}
 			// 同时关闭时，CLOSE_OK 排在本端 CLOSE 之后。
 			if !replied && b.peerClose != 0 {
-				b.queueControl(wire.Control{Kind: wire.CloseOK})
+				b.writeCh <- outbound{msgID: wire.CloseOK}
 				replied = true
 			}
 		} else {
 			if !nextPing.After(now) {
 				if !b.probe.queued {
 					b.probe.queued = true
-					b.queueControl(wire.Control{Kind: wire.Ping})
+					b.writeCh <- outbound{msgID: wire.Ping}
 				}
 				nextPing = now.Add(probeInterval)
 			}

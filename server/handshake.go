@@ -54,7 +54,7 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 		s.rejectCandidate(ctx, b, err)
 		return
 	}
-	switch req.Kind {
+	switch req.MsgID {
 	case wire.Open:
 		committed = s.open(ctx, b, link.finishHandshake)
 	case wire.Resume:

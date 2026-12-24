@@ -87,25 +87,25 @@ func tcpBindings(t testing.TB, ctx context.Context, key ed25519.PrivateKey, capt
 type faultBinding struct {
 	*Binding
 	duplicated, lostACK bool
-	next                ActiveFrame
+	next                wire.Packet
 }
 
-func (b *faultBinding) ReadActive(ctx context.Context, c *wire.DataCodec) (ActiveFrame, error) {
-	if b.next.Control.Kind != 0 {
+func (b *faultBinding) ReadActive(ctx context.Context, c *wire.DataCodec) (wire.Packet, error) {
+	if b.next.Type != 0 {
 		f := b.next
-		b.next = ActiveFrame{}
+		b.next = wire.Packet{}
 		return f, nil
 	}
 	f, err := b.Binding.ReadActive(ctx, c)
 	if err != nil {
-		return ActiveFrame{}, err
+		return wire.Packet{}, err
 	}
 	// 只抹去首次捎带的确认，仍交付同帧的 DATA 或心跳。
-	if f.Control.Ack > 0 && !b.lostACK {
+	if f.Ack > 0 && !b.lostACK {
 		b.lostACK = true
-		f.Control.Ack = 0
+		f.Ack = 0
 	}
-	if f.Control.Kind == wire.Data && f.Message.Seq == 1 && !b.duplicated {
+	if f.Type == wire.TypeApp && f.Seq == 1 && !b.duplicated {
 		b.next = f
 		b.duplicated = true
 	}
@@ -143,7 +143,7 @@ func TestEncryptedBidirectionalFaults(t *testing.T) {
 	drained := make(chan error, 2)
 	for side, dst := range []*Engine{b, a} {
 		go func() {
-			buf := make([]wire.Received, 7)
+			buf := make([]Received, 7)
 			received := 0
 			for received < count {
 				n, err := dst.RecvBatch(ctx, buf)
@@ -223,8 +223,8 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 		}
 		<-capture // 跳过握手时的 KEY_REQ
 		f, err := peer.ReadActive(ctx, e.codec)
-		if err != nil || f.Message.Seq != 1 || !bytes.Equal(payload, f.Message.Payload) {
-			t.Fatal(round, f.Control, err)
+		if err != nil || f.Seq != 1 || !bytes.Equal(payload, f.Payload) {
+			t.Fatal(round, f, err)
 		}
 		select {
 		case record := <-capture:
@@ -242,11 +242,11 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 		}
 		// 对端可能在 DATA 写协程更新统计之前就收到记录。
 		// 等观察到后续控制帧写出后，再解除绑定。
-		if err := peer.WriteControl(ctx, wire.Control{Kind: wire.Ping, PingID: 7, Ack: uint64(round)}); err != nil {
+		if err := peer.WritePacket(ctx, wire.NewPingPacket(7, uint64(round))); err != nil {
 			t.Fatal(err)
 		}
-		if reply, err := peer.ReadActive(ctx, e.codec); err != nil || reply.Control.Kind != wire.Pong || reply.Control.PingID != 7 {
-			t.Fatal(reply.Control, err)
+		if reply, err := peer.ReadActive(ctx, e.codec); err != nil || reply.MsgID != wire.Pong || reply.PingID() != 7 {
+			t.Fatal(reply, err)
 		}
 		if round == 0 {
 			e.Detach()

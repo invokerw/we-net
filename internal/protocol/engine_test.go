@@ -20,45 +20,40 @@ import (
 // tapLink 让测试能观察校验通过的完整帧，并能在对端收到 DATA 后让写调用继续阻塞。
 // 所有定时器测试都使用虚拟时钟。
 type tapLink struct {
-	in   chan ActiveFrame
-	out  chan sentFrame
+	in   chan wire.Packet
+	out  chan wire.Packet
 	done chan struct{}
 	gate chan struct{}
 	once sync.Once
 }
-type sentFrame struct {
-	wire.Control
-	seq  uint64
-	body wire.DataBody
-}
 
 func newTap() *tapLink {
-	return &tapLink{in: make(chan ActiveFrame, 128), out: make(chan sentFrame, 128), done: make(chan struct{})}
+	return &tapLink{in: make(chan wire.Packet, 128), out: make(chan wire.Packet, 128), done: make(chan struct{})}
 }
-func (p *tapLink) ReadActive(ctx context.Context, _ *wire.DataCodec) (ActiveFrame, error) {
+func (p *tapLink) ReadActive(ctx context.Context, _ *wire.DataCodec) (wire.Packet, error) {
 	select {
 	case f := <-p.in:
 		return f, nil
 	case <-ctx.Done():
-		return ActiveFrame{}, ctx.Err()
+		return wire.Packet{}, ctx.Err()
 	case <-p.done:
-		return ActiveFrame{}, io.EOF
+		return wire.Packet{}, io.EOF
 	}
 }
-func (p *tapLink) readReplay(ctx context.Context, c *wire.DataCodec) (wire.Received, uint64, error) {
+func (p *tapLink) readReplay(ctx context.Context, c *wire.DataCodec) (wire.Packet, error) {
 	f, err := p.ReadActive(ctx, c)
-	if err == nil && f.Control.Kind != wire.Data {
-		err = wire.ErrInvalidFrame
+	if err == nil && f.Type != wire.TypeApp {
+		return wire.Packet{}, wire.ErrInvalidFrame
 	}
-	return f.Message, f.Control.Ack, err
+	return f, err
 }
-func (p *tapLink) WriteData(ctx context.Context, body wire.DataBody, seq, ack uint64) error {
+func (p *tapLink) WritePacket(ctx context.Context, packet wire.Packet) error {
 	select {
-	case p.out <- sentFrame{Control: wire.Control{Kind: wire.Data, Ack: ack}, seq: seq, body: body}:
+	case p.out <- packet:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	if p.gate != nil {
+	if packet.Type == wire.TypeApp && p.gate != nil {
 		select {
 		case <-p.gate:
 		case <-ctx.Done():
@@ -67,34 +62,26 @@ func (p *tapLink) WriteData(ctx context.Context, body wire.DataBody, seq, ack ui
 	}
 	return nil
 }
-func (p *tapLink) WriteControl(ctx context.Context, f wire.Control) error {
-	select {
-	case p.out <- sentFrame{Control: f}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-func (p *tapLink) Close() error          { p.once.Do(func() { close(p.done) }); return nil }
-func (p *tapLink) inject(f wire.Control) { p.in <- ActiveFrame{Control: f}; synctest.Wait() }
+func (p *tapLink) Close() error         { p.once.Do(func() { close(p.done) }); return nil }
+func (p *tapLink) inject(f wire.Packet) { p.in <- f; synctest.Wait() }
 
 // 模拟 PONG 捎带的累计确认，不匹配当前探测编号，不影响 RTT。
 func (p *tapLink) pong(ack uint64) {
-	p.inject(wire.Control{Kind: wire.Pong, Ack: ack})
+	p.inject(wire.NewPongPacket(0, ack))
 }
 
 func (p *tapLink) replyToPing(t *testing.T, rx, ack uint64) {
 	t.Helper()
 	ping := p.want(t, wire.Ping, 0, rx, 0)
-	p.inject(wire.Control{Kind: wire.Pong, PingID: ping.PingID, Ack: ack})
+	p.inject(wire.NewPongPacket(ping.PingID(), ack))
 }
 
 func (p *tapLink) replyToClose(t *testing.T, reason session.Reason, rx, ack uint64) {
 	t.Helper()
-	if f := p.want(t, wire.Close, 0, rx, 0); f.Reason != reason {
-		t.Fatalf("CLOSE reason = %v, want %v", f.Reason, reason)
+	if f := p.want(t, wire.Close, 0, rx, 0); f.Reason() != reason {
+		t.Fatalf("CLOSE reason = %v, want %v", f.Reason(), reason)
 	}
-	p.inject(wire.Control{Kind: wire.CloseOK, Ack: ack})
+	p.inject(wire.NewCloseOKPacket(ack))
 }
 
 // 从心跳周期起点推进虚拟时钟。对端正常回 PONG，但不推进 ACK。
@@ -110,21 +97,25 @@ func (p *tapLink) keepAlive(t *testing.T, d time.Duration, rx uint64) {
 }
 
 func (p *tapLink) data(seq uint64, payload []byte) {
-	p.in <- ActiveFrame{Control: wire.Control{Kind: wire.Data}, Message: wire.Received{Seq: seq, Payload: payload}}
+	p.in <- wire.Packet{Type: wire.TypeApp, Seq: seq, Payload: payload}
 	synctest.Wait()
 }
-func (p *tapLink) want(t *testing.T, kind wire.Kind, seq, ack uint64, flags byte) sentFrame {
+func (p *tapLink) want(t *testing.T, msgID uint16, seq, ack uint64, flags byte) wire.Packet {
 	t.Helper()
 	synctest.Wait()
 	select {
 	case f := <-p.out:
-		if f.Kind != kind || f.seq != seq || f.Ack != ack || f.Flags != flags {
-			t.Fatalf("got kind=%x seq=%d ack=%d flags=%d, want %x/%d/%d/%d", f.Kind, f.seq, f.Ack, f.Flags, kind, seq, ack, flags)
+		wantType := wire.TypeSession
+		if msgID == wire.Data {
+			wantType = wire.TypeApp
+		}
+		if f.Type != wantType || f.MsgID != msgID || f.Seq != seq || f.Ack != ack || f.Flags != flags {
+			t.Fatalf("got type=%x msgID=%x seq=%d ack=%d flags=%d, want %x/%x/%d/%d/%d", f.Type, f.MsgID, f.Seq, f.Ack, f.Flags, wantType, msgID, seq, ack, flags)
 		}
 		return f
 	default:
-		t.Fatalf("missing kind=%x seq=%d ack=%d flags=%d", kind, seq, ack, flags)
-		return sentFrame{}
+		t.Fatalf("missing msgID=%x seq=%d ack=%d flags=%d", msgID, seq, ack, flags)
+		return wire.Packet{}
 	}
 }
 func (p *tapLink) quiet(t *testing.T) {
@@ -132,7 +123,7 @@ func (p *tapLink) quiet(t *testing.T) {
 	synctest.Wait()
 	select {
 	case f := <-p.out:
-		t.Fatalf("unexpected output kind=%x seq=%d ack=%d", f.Kind, f.seq, f.Ack)
+		t.Fatalf("unexpected output msgID=%x seq=%d ack=%d", f.MsgID, f.Seq, f.Ack)
 	default:
 	}
 }
@@ -288,7 +279,7 @@ func TestContinuousWritesWithoutACK(t *testing.T) {
 
 func TestBlockedWritesDoNotBlockOtherSessions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		// 让 64 条慢链路同时阻塞在 WriteData，覆盖原来的进程级并发上限。
+		// 让 64 条慢链路同时阻塞在 WritePacket，覆盖原来的进程级并发上限。
 		for range 64 {
 			slow := testEngine(t, session.DefaultLimits(), wire.None)
 			defer slow.Detach()
@@ -354,8 +345,8 @@ func TestWriteChannelPreservesDataAndControlOrder(t *testing.T) {
 		if _, err := e.TrySend([]byte{2}); err != nil {
 			t.Fatal(err)
 		}
-		p.inject(wire.Control{Kind: wire.Ping, PingID: 7})
-		p.inject(wire.Control{Kind: wire.Ping, PingID: 8})
+		p.inject(wire.NewPingPacket(7, 0))
+		p.inject(wire.NewPingPacket(8, 0))
 		p.quiet(t)
 		if _, err := e.TrySend(nil); err != session.ErrWouldBlock {
 			t.Fatal(err)
@@ -366,8 +357,8 @@ func TestWriteChannelPreservesDataAndControlOrder(t *testing.T) {
 		close(p.gate)
 		p.want(t, wire.Data, 2, 0, 0)
 		for _, id := range []uint64{7, 8} {
-			if f := p.want(t, wire.Pong, 0, 0, 0); f.PingID != id {
-				t.Fatal(f.PingID)
+			if f := p.want(t, wire.Pong, 0, 0, 0); f.PingID() != id {
+				t.Fatal(f.PingID())
 			}
 		}
 	})
@@ -390,7 +381,7 @@ func TestDataGapDiscardsWholeFrameAndResumes(t *testing.T) {
 		p.want(t, wire.Data, 1, 0, 0)
 		p.data(1, nil)
 		// 跳号帧连同它捎带的 ACK 一起丢弃。
-		p.in <- ActiveFrame{Control: wire.Control{Kind: wire.Data, Ack: 1}, Message: wire.Received{Seq: 3}}
+		p.in <- wire.Packet{Type: wire.TypeApp, Ack: 1, Seq: 3}
 		synctest.Wait()
 		select {
 		case <-p.done:
@@ -449,10 +440,10 @@ func TestOrderedReceiveAndPiggybackACK(t *testing.T) {
 		resumeTap(t, e, p, 2, 0, 43)
 		p.data(42, nil)
 		p.quiet(t)
-		p.inject(wire.Control{Kind: wire.Ping, PingID: 5})
+		p.inject(wire.NewPingPacket(5, 0))
 		p.want(t, wire.Pong, 0, 43, 0)
 		p.quiet(t)
-		dst := make([]wire.Received, 44)
+		dst := make([]Received, 44)
 		n, err := e.RecvBatch(t.Context(), dst)
 		if err != nil || n != 43 || e.Stats().Duplicates != 1 {
 			t.Fatal(n, err, e.Stats())
@@ -477,7 +468,7 @@ func TestBidirectionalDataCarriesACK(t *testing.T) {
 			t.Fatal(err)
 		}
 		p.want(t, wire.Data, 1, 1, 0)
-		p.in <- ActiveFrame{Control: wire.Control{Kind: wire.Data, Ack: 1}, Message: wire.Received{Seq: 2}}
+		p.in <- wire.Packet{Type: wire.TypeApp, Ack: 1, Seq: 2}
 		synctest.Wait()
 		if s := e.Stats(); s.Acked != 1 || s.Received != 2 {
 			t.Fatal(s)
@@ -502,16 +493,16 @@ func TestReceiveWatermarksAndOwnership(t *testing.T) {
 			p.data(uint64(i+1), make([]byte, size))
 		}
 		p.quiet(t)
-		p.inject(wire.Control{Kind: wire.Ping, PingID: 17})
-		if f := p.want(t, wire.Pong, 0, 5, 0); f.PingID != 17 {
-			t.Fatal(f.PingID)
+		p.inject(wire.NewPingPacket(17, 0))
+		if f := p.want(t, wire.Pong, 0, 5, 0); f.PingID() != 17 {
+			t.Fatal(f.PingID())
 		}
 		if s := e.Stats(); s.Received != 5 || s.RecvBufBytes != 8 {
 			t.Fatal(s)
 		}
 		cancelled, cancel := context.WithCancel(t.Context())
 		cancel()
-		buf := make([]wire.Received, 2)
+		buf := make([]Received, 2)
 		if n, err := e.RecvBatch(cancelled, buf); n != 0 || !errors.Is(err, context.Canceled) {
 			t.Fatal(n, err)
 		}
@@ -623,7 +614,7 @@ func TestHeartbeatTimeoutAndGenerationFence(t *testing.T) {
 		}
 		p = newTap()
 		resumeTap(t, e, p, 2, 0, 0)
-		if e.acceptFrame(old, ActiveFrame{Control: wire.Control{Kind: wire.Pong, Ack: 2}}) || e.Stats().Acked != 1 {
+		if e.acceptFrame(old, wire.NewPongPacket(0, 2)) || e.Stats().Acked != 1 {
 			t.Fatal("stale ACK committed")
 		}
 		e.disconnect(old, context.Canceled)
@@ -631,7 +622,7 @@ func TestHeartbeatTimeoutAndGenerationFence(t *testing.T) {
 		time.Sleep(probeInterval)
 		ping := p.want(t, wire.Ping, 0, 0, 0)
 		time.Sleep(30 * time.Millisecond)
-		p.inject(wire.Control{Kind: wire.Pong, PingID: ping.PingID, Ack: 1})
+		p.inject(wire.NewPongPacket(ping.PingID(), 1))
 		if s := e.Stats(); s.RTT != 30*time.Millisecond || s.Acked != 1 {
 			t.Fatal(s)
 		}
@@ -680,7 +671,7 @@ func TestIndependentReceiveAndRebind(t *testing.T) {
 		pa.quiet(t)
 		pa.data(2, make([]byte, 4))
 		resumeTap(t, a, pa, 2, 0, 2)
-		pa.inject(wire.Control{Kind: wire.Ping})
+		pa.inject(wire.NewPingPacket(0, 0))
 		pa.want(t, wire.Pong, 0, 2, 0)
 	})
 }
@@ -703,12 +694,12 @@ func TestServerSelectedSendCompression(t *testing.T) {
 			if err := s.(session.BatchSender).SendBatch(t.Context(), [][]byte{payload, payload}); err != nil {
 				t.Fatal(err)
 			}
+			var flags byte
+			if compression == wire.LZ4 {
+				flags = wire.FlagCompressed
+			}
 			for seq := uint64(1); seq <= 4; seq++ {
-				f := p.want(t, wire.Data, seq, 0, 0)
-				frame, err := f.body.AppendFrame(nil, seq, 0)
-				if err != nil || (frame[1] != 0) != (compression == wire.LZ4) {
-					t.Fatalf("DATA %d, compression %d: flags %d, error %v", seq, compression, frame[1], err)
-				}
+				p.want(t, wire.Data, seq, 0, flags)
 			}
 		})
 	}
@@ -732,14 +723,10 @@ func TestSendBufBytesWithCompressedReplay(t *testing.T) {
 		// 首发和换链补发都使用入队时的原文，各自捎带当时的 ACK。
 		checkWrite := func(p *tapLink, ack uint64) {
 			t.Helper()
-			f := p.want(t, wire.Data, 1, ack, 0)
-			frame, err := f.body.AppendFrame(nil, f.seq, f.Ack)
-			if err != nil {
-				t.Fatal(err)
-			}
-			msg, gotAck, err := e.codec.Decode(frame)
-			if err != nil || frame[1] != 1 || gotAck != ack || !bytes.Equal(msg.Payload, want) {
-				t.Fatal("compressed DATA", gotAck, err)
+			f := p.want(t, wire.Data, 1, ack, wire.FlagCompressed)
+			msg, err := e.codec.DecodeData(f)
+			if err != nil || msg.Ack != ack || !bytes.Equal(msg.Payload, want) {
+				t.Fatal("compressed DATA", msg.Ack, err)
 			}
 			if s := e.Stats(); s.SendBufBytes != uint64(len(want)) || !bytes.Equal(e.tx.lookup(1).payload, want) {
 				t.Fatal("replay payload", s)
@@ -852,9 +839,9 @@ func TestBatchTransactionsAndCloseWaiters(t *testing.T) {
 		}
 		go func() { _, err := e.Send(ctx, make([]byte, 8)); done <- err }()
 		go func() { _, err := e.SendBatch(ctx, messages(2, 4)); done <- err }()
-		go func() { _, err := e.RecvBatch(ctx, make([]wire.Received, 3)); done <- err }()
+		go func() { _, err := e.RecvBatch(ctx, make([]Received, 3)); done <- err }()
 		synctest.Wait()
-		p.inject(wire.Control{Kind: wire.Close, Reason: session.Shutdown, Ack: 2})
+		p.inject(wire.NewClosePacket(session.Shutdown, 2))
 		for range 3 {
 			if err := <-done; !errors.Is(err, session.Shutdown) {
 				t.Fatal(err)
@@ -870,7 +857,10 @@ func TestBatchTransactionsAndCloseWaiters(t *testing.T) {
 }
 
 func TestFutureACKRejectsWholeFrame(t *testing.T) {
-	for _, kind := range []wire.Kind{wire.Data, wire.Ping, wire.Pong, wire.Close, wire.CloseOK} {
+	for _, packet := range []wire.Packet{
+		{Type: wire.TypeApp, Seq: 1, Ack: 2}, wire.NewPingPacket(0, 2), wire.NewPongPacket(0, 2),
+		wire.NewClosePacket(session.Normal, 2), wire.NewCloseOKPacket(2),
+	} {
 		synctest.Test(t, func(t *testing.T) {
 			e := testEngine(t, session.DefaultLimits(), wire.None)
 			defer e.Close(t.Context())
@@ -880,9 +870,9 @@ func TestFutureACKRejectsWholeFrame(t *testing.T) {
 				t.Fatal(err)
 			}
 			p.want(t, wire.Data, 1, 0, 0)
-			p.in <- ActiveFrame{Control: wire.Control{Kind: kind, Ack: 2, Reason: session.Normal}, Message: wire.Received{Seq: 1}}
+			p.in <- packet
 			f := p.want(t, wire.Close, 0, 0, 0)
-			if f.Reason != session.ProtocolError || e.Cursors() != (Cursors{TxLast: 1, TxTried: 1}) || e.Stats().CloseReason != session.ProtocolError {
+			if f.Reason() != session.ProtocolError || e.Cursors() != (Cursors{TxLast: 1, TxTried: 1}) || e.Stats().CloseReason != session.ProtocolError {
 				t.Fatal(f, e.Cursors(), e.Stats())
 			}
 		})
@@ -928,7 +918,7 @@ func TestReceiveCapacity(t *testing.T) {
 				}
 				rx := uint64(len(tc.sizes))
 				p.quiet(t)
-				p.inject(wire.Control{Kind: wire.Ping})
+				p.inject(wire.NewPingPacket(0, 0))
 				p.want(t, wire.Pong, 0, rx, 0)
 				for range 2 {
 					if _, err := e.Recv(t.Context()); err != nil {
@@ -952,7 +942,7 @@ func TestReceiveCapacity(t *testing.T) {
 // 写入失败时，对端可能已经收到部分甚至整条记录。
 type failingWrite struct{ *tapLink }
 
-func (p failingWrite) WriteData(context.Context, wire.DataBody, uint64, uint64) error {
+func (p failingWrite) WritePacket(context.Context, wire.Packet) error {
 	return io.ErrUnexpectedEOF
 }
 
@@ -1075,9 +1065,8 @@ func TestRollingReplayStorage(t *testing.T) {
 			payload[0] = 0
 			f := p.want(t, wire.Data, seq, 0, 0)
 			p.pong(seq)
-			frame, err := f.body.AppendFrame(nil, seq, 0)
-			if err != nil || !bytes.Equal(frame[18:], bytes.Repeat([]byte{byte(seq)}, 4)) {
-				t.Fatal(seq, e.Stats(), err)
+			if !bytes.Equal(f.Payload, bytes.Repeat([]byte{byte(seq)}, 4)) {
+				t.Fatal(seq, e.Stats(), f.Payload)
 			}
 			if s := e.Stats(); s.Acked != seq || s.SendBufBytes != 4*min(seq, uint64(l.ReplayMessages)) {
 				t.Fatal(seq, s)
@@ -1113,9 +1102,8 @@ func TestRollingReplayStorage(t *testing.T) {
 		resumeTap(t, e, p, 2, 10, 0)
 		for seq := uint64(11); seq <= 12; seq++ {
 			f := p.want(t, wire.Data, seq, 0, 0)
-			frame, err := f.body.AppendFrame(nil, seq, 0)
-			if err != nil || !bytes.Equal(frame[18:], []byte{byte(seq - 7), byte(seq - 7)}) {
-				t.Fatal(seq, frame, err)
+			if !bytes.Equal(f.Payload, []byte{byte(seq - 7), byte(seq - 7)}) {
+				t.Fatal(seq, f.Payload)
 			}
 		}
 		p.want(t, wire.Data, 13, 0, 0)
@@ -1270,7 +1258,7 @@ func TestOverflowRejectsOnlyNextInOrderDATA(t *testing.T) {
 				}
 			} else {
 				p.data(2, []byte{2})
-				if f := p.want(t, wire.Close, 0, 1, 0); f.Reason != session.ReceiveQueueFull {
+				if f := p.want(t, wire.Close, 0, 1, 0); f.Reason() != session.ReceiveQueueFull {
 					t.Fatal(f)
 				}
 			}
@@ -1337,7 +1325,7 @@ func TestCloseFollowsLastWriteAndWaitsForCloseOK(t *testing.T) {
 		if len(done) != 0 || e.State() != session.StateActive {
 			t.Fatal("completed before CLOSE_OK")
 		}
-		p.inject(wire.Control{Kind: wire.CloseOK, Ack: 2})
+		p.inject(wire.NewCloseOKPacket(2))
 		if err := <-done; err != nil || e.State() != session.StateClosed {
 			t.Fatal(err, e.Stats())
 		}
@@ -1361,7 +1349,7 @@ func TestSimultaneousClose(t *testing.T) {
 		go func() { done <- e.Session().Close(t.Context()) }()
 		synctest.Wait()
 		// 收到对端的 CLOSE 时，本端尚有一条 DATA 未写出。
-		p.inject(wire.Control{Kind: wire.Close, Reason: session.Normal, Ack: 1})
+		p.inject(wire.NewClosePacket(session.Normal, 1))
 		close(p.gate)
 		p.want(t, wire.Data, 2, 1, 0)
 		p.want(t, wire.Close, 0, 1, 0)
@@ -1370,7 +1358,7 @@ func TestSimultaneousClose(t *testing.T) {
 		if len(done) != 0 {
 			t.Fatal("peer CLOSE substituted for CLOSE_OK")
 		}
-		p.inject(wire.Control{Kind: wire.CloseOK, Ack: 2})
+		p.inject(wire.NewCloseOKPacket(2))
 		select {
 		case <-p.done:
 			t.Fatal("closed before buffered CLOSE_OK could be sent")
@@ -1442,7 +1430,7 @@ func TestCloseOKRequiresMatchingCloseAndFinalAck(t *testing.T) {
 						ack = 3
 					}
 				}
-				p.inject(wire.Control{Kind: wire.CloseOK, Ack: ack})
+				p.inject(wire.NewCloseOKPacket(ack))
 				if s := e.Stats(); s.CloseReason != session.ProtocolError || s.Acked != 0 {
 					t.Fatal(s)
 				}
@@ -1471,12 +1459,12 @@ func TestQueuedCloseRejectsEarlyCloseOK(t *testing.T) {
 		last := e.Freeze()
 		p.quiet(t)
 		// 即使 ACK 覆盖全部 DATA，排队中的 CLOSE 也不能接受应答。
-		p.inject(wire.Control{Kind: wire.CloseOK, Ack: last})
+		p.inject(wire.NewCloseOKPacket(last))
 		if s := e.Stats(); s.CloseReason != session.ProtocolError || s.Acked != 0 {
 			t.Fatal(s)
 		}
 		close(p.gate)
-		if f := p.want(t, wire.Close, 0, 0, 0); f.Reason != session.ProtocolError {
+		if f := p.want(t, wire.Close, 0, 0, 0); f.Reason() != session.ProtocolError {
 			t.Fatal(f)
 		}
 		p.quiet(t)
@@ -1527,7 +1515,7 @@ func TestApplicationCloseDrainsAcrossResume(t *testing.T) {
 		p = newTap()
 		resumeTap(t, e, p, 2, 1, 0)
 		p.want(t, wire.Data, 2, 0, 0)
-		if e.acceptFrame(old, ActiveFrame{Control: wire.Control{Kind: wire.CloseOK, Ack: 2}}) || len(closed) != 0 {
+		if e.acceptFrame(old, wire.NewCloseOKPacket(2)) || len(closed) != 0 {
 			t.Fatal("old CLOSE_OK ended the new binding")
 		}
 		p.replyToClose(t, session.Normal, 0, 2)
@@ -1623,9 +1611,8 @@ func TestEnqueueOverwritesHistoryWhileWriteBlocked(t *testing.T) {
 			close(p.gate)
 			for seq := uint64(2); seq <= 4; seq++ {
 				f := p.want(t, wire.Data, seq, 1, 0)
-				frame, err := f.body.AppendFrame(nil, seq, 1)
-				if err != nil || !bytes.Equal(frame[18:], bytes.Repeat([]byte{byte(seq)}, int(seq))) {
-					t.Fatal(seq, frame, err)
+				if !bytes.Equal(f.Payload, bytes.Repeat([]byte{byte(seq)}, int(seq))) {
+					t.Fatal(seq, f.Payload)
 				}
 			}
 			p.pong(2)
@@ -1653,8 +1640,8 @@ func TestPongBackpressureDoesNotBlockDrain(t *testing.T) {
 			t.Fatal(err)
 		}
 		p.want(t, wire.Data, 1, 0, 0)
-		p.inject(wire.Control{Kind: wire.Ping, PingID: 7})
-		p.inject(wire.Control{Kind: wire.Ping, PingID: 8})
+		p.inject(wire.NewPingPacket(7, 0))
+		p.inject(wire.NewPingPacket(8, 0))
 		p.pong(1)
 		if s := e.Stats(); s.Acked != 0 {
 			t.Fatal("read past the blocked PING", s)
@@ -1667,7 +1654,7 @@ func TestPongBackpressureDoesNotBlockDrain(t *testing.T) {
 			t.Fatal("drain did not release reader", s)
 		}
 		close(p.gate)
-		if f := p.want(t, wire.Pong, 0, 0, 0); f.PingID != 7 {
+		if f := p.want(t, wire.Pong, 0, 0, 0); f.PingID() != 7 {
 			t.Fatal(f)
 		}
 		p.replyToClose(t, session.Shutdown, 0, last)
@@ -1698,8 +1685,8 @@ func TestRebindWhilePongBlocked(t *testing.T) {
 			t.Fatal(err)
 		}
 		old.want(t, wire.Data, 1, 0, 0)
-		old.inject(wire.Control{Kind: wire.Ping, PingID: 7})
-		old.inject(wire.Control{Kind: wire.Ping, PingID: 8})
+		old.inject(wire.NewPingPacket(7, 0))
+		old.inject(wire.NewPingPacket(8, 0))
 
 		// 读协程等待第二个 PONG 的名额，写协程阻塞在 DATA。换链后两者都应退出。
 		next := newTap()
@@ -1707,9 +1694,9 @@ func TestRebindWhilePongBlocked(t *testing.T) {
 		if e.running != 1 || old.closes.Load() != 1 {
 			t.Fatalf("running bindings = %d, old link closes = %d", e.running, old.closes.Load())
 		}
-		next.inject(wire.Control{Kind: wire.Ping, PingID: 9})
-		if f := next.want(t, wire.Pong, 0, 0, 0); f.PingID != 9 {
-			t.Fatal(f.PingID)
+		next.inject(wire.NewPingPacket(9, 0))
+		if f := next.want(t, wire.Pong, 0, 0, 0); f.PingID() != 9 {
+			t.Fatal(f.PingID())
 		}
 		next.quiet(t)
 	})
@@ -1728,7 +1715,7 @@ func TestWriteChannelReservesControlAndDataSlots(t *testing.T) {
 			t.Fatal(err)
 		}
 		p.want(t, wire.Data, 1, 0, 0)
-		p.inject(wire.Control{Kind: wire.Ping, PingID: 42})
+		p.inject(wire.NewPingPacket(42, 0))
 		p.data(1, nil)
 		time.Sleep(2 * probeInterval)
 		// 积压多轮心跳时只排队一次 PING，PONG 和 PING 不占 DATA 名额。
@@ -1740,13 +1727,13 @@ func TestWriteChannelReservesControlAndDataSlots(t *testing.T) {
 		}
 		p.quiet(t)
 		close(p.gate)
-		if f := p.want(t, wire.Pong, 0, 1, 0); f.PingID != 42 {
+		if f := p.want(t, wire.Pong, 0, 1, 0); f.PingID() != 42 {
 			t.Fatal(f)
 		}
 		ping := p.want(t, wire.Ping, 0, 1, 0)
 		p.want(t, wire.Data, 2, 1, 0)
 		time.Sleep(time.Millisecond)
-		p.inject(wire.Control{Kind: wire.Pong, PingID: ping.PingID, Ack: 2})
+		p.inject(wire.NewPongPacket(ping.PingID(), 2))
 		if s := e.Stats(); s.RTT != time.Millisecond || s.Acked != 2 {
 			t.Fatal(s)
 		}

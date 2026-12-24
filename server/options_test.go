@@ -45,10 +45,10 @@ func TestLimitsDefaultsAndValidation(t *testing.T) {
 			t.Fatal("unexpected replay validation", depth)
 		}
 	}
-	for _, size := range []int{1, 65501, 65502} {
+	for _, size := range []int{1, 65499, 65500} {
 		l := want
 		l.MaxPlain = size
-		if (l.Validate() == nil) != (size <= 65501) {
+		if (l.Validate() == nil) != (size <= 65499) {
 			t.Fatal("invalid message limit check", size)
 		}
 	}

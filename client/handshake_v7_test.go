@@ -45,7 +45,7 @@ func TestOpenRejectsInvalidReply(t *testing.T) {
 			if _, err = b.ReadCandidate(ctx, wire.Open); err != nil {
 				t.Fatal(err)
 			}
-			reply, err := (wire.Control{Kind: wire.OpenOK, Epoch: 1}).AppendFrame(nil)
+			reply, err := wire.NewOpenOKPacket(session.ID{}, [32]byte{}).Encode()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -55,17 +55,17 @@ func TestOpenRejectsInvalidReply(t *testing.T) {
 			case "truncated":
 				reply = reply[:len(reply)-1]
 			case "epoch":
-				reply[25] = 2
+				reply[wire.HeaderSize+7] = 2
 			case "READY_OK epoch":
 				if err := remote.WriteRecord(ctx, reply); err != nil {
 					t.Fatal(err)
 				}
 				ready, err := b.ReadCandidate(ctx, wire.Ready)
-				if err != nil || ready.Epoch != 1 || ready.Ack != 0 {
+				if err != nil || ready.Epoch() != 1 || ready.Ack != 0 {
 					t.Fatal(ready, err)
 				}
 				// 帧本身合法，但恢复代次不能用于首次绑定。
-				reply, err = (wire.Control{Kind: wire.ReadyOK, Epoch: 2}).AppendFrame(nil)
+				reply, err = wire.NewReadyOKPacket(2, 0).Encode()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -192,7 +192,7 @@ type dataProbe struct {
 }
 
 func (l dataProbe) WriteRecord(ctx context.Context, b []byte) error {
-	if len(b) == 18+96+16 {
+	if len(b) == wire.HeaderSize+96+16 {
 		select {
 		case l.records <- bytes.Clone(b):
 		default:

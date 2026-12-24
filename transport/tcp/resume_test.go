@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/client"
+	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/server"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
@@ -53,9 +54,10 @@ type truncateConn struct {
 	written chan int
 }
 
+const truncatedRecordSize = wire.HeaderSize + 16 + 73 // DATA 帧头、AES-GCM 认证标签和测试载荷
+
 func (c *truncateConn) Write(p []byte) (int, error) {
-	const record = 18 + 16 + 73 // DATA 帧头、AES-GCM 认证标签和测试载荷
-	if len(p) == record+2 && int(binary.BigEndian.Uint16(p)) == record {
+	if len(p) == truncatedRecordSize+2 && int(binary.BigEndian.Uint16(p)) == truncatedRecordSize {
 		n, err := c.Conn.Write(p[:len(p)/2])
 		c.written <- n
 		c.Conn.Close()
@@ -158,8 +160,9 @@ func TestResumePartialTCPWrite(t *testing.T) {
 			t.Fatal(ctx.Err())
 		}
 	}
-	if n != 54 || c.Stats().ResumeSuccesses != 1 || s.Stats().ResumeSuccesses != 1 || sent.Stats().Retransmits != 1 || received.Stats().Duplicates != 0 || local.ID() != remote.ID() {
+	const writeSize = truncatedRecordSize + 2 // TCP 长度前缀
+	if n != writeSize/2 || c.Stats().ResumeSuccesses != 1 || s.Stats().ResumeSuccesses != 1 || sent.Stats().Retransmits != 1 || received.Stats().Duplicates != 0 || local.ID() != remote.ID() {
 		t.Fatal(n, c.Stats(), received.Stats())
 	}
-	t.Logf("original TCP write=%d/109 bytes, C->S delivered=[%d] replay writes=%d, S->C replay writes=%d", n, received.Stats().Received, sent.Stats().Retransmits, received.Stats().Retransmits)
+	t.Logf("original TCP write=%d/%d bytes, C->S delivered=[%d] replay writes=%d, S->C replay writes=%d", n, writeSize, received.Stats().Received, sent.Stats().Retransmits, received.Stats().Retransmits)
 }

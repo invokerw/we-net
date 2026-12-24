@@ -10,7 +10,7 @@ import (
 )
 
 // resume 独占一次恢复预留。写完 READY_OK 之前失败时，保留已入队的补发和原离线期限。
-func (s *Server) resume(ctx context.Context, cancel context.CancelFunc, b *protocol.Binding, req wire.Control, finishHandshake func()) (committed bool) {
+func (s *Server) resume(ctx context.Context, cancel context.CancelFunc, b *protocol.Binding, req wire.Packet, finishHandshake func()) (committed bool) {
 	attempt, reply, err := s.sessions.reserveResume(ctx, cancel, b.Offer, req)
 	defer func() {
 		if !committed {
@@ -21,7 +21,7 @@ func (s *Server) resume(ctx context.Context, cancel context.CancelFunc, b *proto
 		s.rejectCandidate(ctx, b, err)
 		return false
 	}
-	if err := b.WriteControl(ctx, reply); err != nil {
+	if err := b.WritePacket(ctx, reply); err != nil {
 		return false
 	}
 	if err := attempt.prepared.Replay(ctx, b); err != nil {
@@ -36,10 +36,10 @@ func (s *Server) resume(ctx context.Context, cancel context.CancelFunc, b *proto
 		s.rejectCandidate(ctx, b, err)
 		return false
 	}
-	if ready.Kind == wire.Reject && ready.Reason == session.CursorMismatch {
+	if ready.MsgID == wire.Reject && ready.Reason() == session.CursorMismatch {
 		return false
 	}
-	if ready.Kind != wire.Ready || ready.Epoch != reply.Epoch || ready.Ack != reply.TxTried {
+	if ready.MsgID != wire.Ready || ready.Epoch() != reply.Epoch() || ready.Ack != attempt.prepared.Local.TxTried {
 		s.rejectCandidate(ctx, b, session.ProtocolError)
 		return false
 	}
@@ -47,8 +47,9 @@ func (s *Server) resume(ctx context.Context, cancel context.CancelFunc, b *proto
 		s.rejectCandidate(ctx, b, err)
 		return false
 	}
-	ok := wire.Control{Kind: wire.ReadyOK, Epoch: reply.Epoch, Ack: req.TxTried}
-	if err := b.WriteControl(ctx, ok); err != nil {
+	_, peerEnd := req.SendProgress()
+	ok := wire.NewReadyOKPacket(reply.Epoch(), peerEnd)
+	if err := b.WritePacket(ctx, ok); err != nil {
 		return false
 	}
 	// 对端可能已经开始收发活动帧，此后不能再发送 REJECT。
@@ -65,46 +66,48 @@ type resumeAttempt struct {
 }
 
 // reserveResume 核对令牌、通信参数和游标后预留恢复绑定。
-func (r *sessionRegistry) reserveResume(ctx context.Context, cancel context.CancelFunc, offer protocol.Offer, req wire.Control) (*resumeAttempt, wire.Control, error) {
+func (r *sessionRegistry) reserveResume(ctx context.Context, cancel context.CancelFunc, offer protocol.Offer, req wire.Packet) (*resumeAttempt, wire.Packet, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.totals.ResumeAttempts++
 	r.reconcile(time.Now())
 	if r.stopping {
-		return nil, wire.Control{}, session.Shutdown
+		return nil, wire.Packet{}, session.Shutdown
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, wire.Control{}, err
+		return nil, wire.Packet{}, err
 	}
-	e := r.shard(req.SID)[req.SID]
+	sid, token := req.Credentials()
+	e := r.shard(sid)[sid]
 	// ReserveResume 会隔离当前链路，禁用恢复时要先拒绝接管请求。
 	if e == nil || r.limits.GracePeriod == 0 {
-		return nil, wire.Control{}, session.SessionGone
+		return nil, wire.Packet{}, session.SessionGone
 	}
-	if !e.digest.Matches(req.Token) {
-		return nil, wire.Control{}, session.AuthDenied
+	if !e.digest.Matches(token) {
+		return nil, wire.Packet{}, session.AuthDenied
 	}
 	if err := e.offer.CheckResume(offer); err != nil {
-		return nil, wire.Control{}, err
+		return nil, wire.Packet{}, err
 	}
 	if e.engine.State() == session.StateOpening || e.resuming != nil {
-		return nil, wire.Control{}, session.Busy
+		return nil, wire.Packet{}, session.Busy
 	}
-	peer := protocol.Cursors{Rx: req.Ack, TxAck: req.TxAck, TxTried: req.TxTried}
+	txAck, txTried := req.SendProgress()
+	peer := protocol.Cursors{Rx: req.Ack, TxAck: txAck, TxTried: txTried}
 	epoch := e.epoch + 1
 	prepared, err := e.engine.ReserveResume(epoch, peer)
 	if err != nil {
-		return nil, wire.Control{}, err
+		return nil, wire.Packet{}, err
 	}
 	e.epoch = epoch
 	attempt := &resumeAttempt{entry: e, cancel: cancel, prepared: prepared}
 	e.resuming = attempt
 	r.reconcile(time.Now()) // 接管活动链路时开始计算新的宽限期
 	if e.resuming != attempt {
-		return nil, wire.Control{}, session.SessionGone
+		return nil, wire.Packet{}, session.SessionGone
 	}
 	cur := prepared.Local
-	return attempt, wire.Control{Kind: wire.ResumeOK, Epoch: epoch, Ack: cur.Rx, TxAck: cur.TxAck, TxTried: cur.TxTried}, nil
+	return attempt, wire.NewResumeOKPacket(epoch, cur.Rx, cur.TxAck, cur.TxTried), nil
 }
 
 // abortResume 统计所有失败，包括预留前的拒绝。只有当前预留的持有者可以释放它。

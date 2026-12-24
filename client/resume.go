@@ -13,9 +13,9 @@ import (
 // 首次 Connect 只有收到明确的拒绝才可另开会话。本地宽限期到期仍返回 SessionGone。
 var errResumeGone = fmt.Errorf("client: RESUME rejected: %w", session.SessionGone)
 
-func resumeResponse(ctx context.Context, b *protocol.Binding, expected wire.Kind) (wire.Control, error) {
+func resumeResponse(ctx context.Context, b *protocol.Binding, expected uint16) (wire.Packet, error) {
 	f, err := response(ctx, b, expected)
-	if f.Kind == wire.Reject && f.Reason == session.SessionGone {
+	if f.MsgID == wire.Reject && f.Reason() == session.SessionGone {
 		return f, errResumeGone
 	}
 	return f, err
@@ -38,16 +38,17 @@ func (c *Client) resume(ctx context.Context, b *protocol.Binding, l *logicalSess
 	}()
 
 	cur := l.engine.Cursors()
-	req := wire.Control{Kind: wire.Resume, SID: l.engine.ID(), Token: l.token, Ack: cur.Rx, TxAck: cur.TxAck, TxTried: cur.TxTried}
-	if err := b.WriteControl(ctx, req); err != nil {
+	req := wire.NewResumePacket(l.engine.ID(), l.token, cur.Rx, cur.TxAck, cur.TxTried)
+	if err := b.WritePacket(ctx, req); err != nil {
 		return err
 	}
 	peer, err := resumeResponse(ctx, b, wire.ResumeOK)
 	if err != nil {
 		return err
 	}
-	remote := protocol.Cursors{Rx: peer.Ack, TxAck: peer.TxAck, TxTried: peer.TxTried}
-	prepared, err := l.engine.ReserveResume(peer.Epoch, remote)
+	txAck, txTried := peer.SendProgress()
+	remote := protocol.Cursors{Rx: peer.Ack, TxAck: txAck, TxTried: txTried}
+	prepared, err := l.engine.ReserveResume(peer.Epoch(), remote)
 	if err != nil {
 		if errors.Is(err, session.CursorMismatch) {
 			b.Reject(ctx, session.CursorMismatch)
@@ -66,15 +67,15 @@ func (c *Client) resume(ctx context.Context, b *protocol.Binding, l *logicalSess
 		}
 		return err
 	}
-	ready := wire.Control{Kind: wire.Ready, Epoch: peer.Epoch, Ack: peer.TxTried}
-	if err := b.WriteControl(ctx, ready); err != nil {
+	ready := wire.NewReadyPacket(peer.Epoch(), remote.TxTried)
+	if err := b.WritePacket(ctx, ready); err != nil {
 		return err
 	}
 	ok, err := resumeResponse(ctx, b, wire.ReadyOK)
 	if err != nil {
 		return err
 	}
-	if ok.Epoch != peer.Epoch || ok.Ack != prepared.Local.TxTried {
+	if ok.Epoch() != peer.Epoch() || ok.Ack != prepared.Local.TxTried {
 		return session.ProtocolError
 	}
 	if err := ctx.Err(); err != nil {

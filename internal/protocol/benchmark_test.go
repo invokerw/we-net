@@ -42,7 +42,7 @@ func BenchmarkOrderedSession(b *testing.B) {
 			for i := range msgs {
 				msgs[i] = bytes.Repeat([]byte{byte(i)}, tc.size)
 			}
-			var dst [count]wire.Received
+			var dst [count]Received
 			transfer := func() {
 				var last uint64
 				if tc.batch {

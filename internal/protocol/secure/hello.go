@@ -17,18 +17,19 @@ import (
 )
 
 const (
-	serverHello = 1
-	keyReq      = 2
-	keyAck      = 3
-	start       = 4
-	headerSize  = 4
-	helloPrefix = headerSize + 2 + 4 + 4 + 32
-	rsaSize     = 3072 / 8
-	derSize     = 422 // PKIX 格式的 RSA-3072 公钥，公钥指数 e = 65537
-	helloDomain = "we-net/10 hello"
+	serverHello      = 1
+	keyReq           = 2
+	keyAck           = 3
+	start            = 4
+	headerSize       = 4
+	packetHeaderSize = 20 // 与 wire.HeaderSize 一致，握手时预留明文包头。
+	helloPrefix      = headerSize + 2 + 4 + 4 + 32
+	rsaSize          = 3072 / 8
+	derSize          = 422 // PKIX 格式的 RSA-3072 公钥，公钥指数 e = 65537
+	helloDomain      = "we-net/11 hello"
 )
 
-func header(kind byte) []byte { return []byte{'W', 'N', 10, kind} }
+func header(kind byte) []byte { return []byte{'W', 'N', 11, kind} }
 
 // 使用 KCP 时，客户端必须先写入数据，服务端才能接入该链路。
 // 服务端收到完整的填充记录后，才能对响应签名。
@@ -57,7 +58,7 @@ type Hello struct {
 }
 
 func (h Hello) valid() bool {
-	return h.Compression <= 1 && h.MaxPlain > 0 && h.MaxPlain <= maxRecordSize-tagSize-18
+	return h.Compression <= 1 && h.MaxPlain > 0 && h.MaxPlain <= maxRecordSize-tagSize-packetHeaderSize
 }
 
 type exchangeKey struct {

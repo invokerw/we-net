@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	hiVector  = "1000000000000000002a00000000000000126869"
-	lz4Vector = "1001000000000000002b000000000000001202001f610100ffe8506161616161"
+	hiVector  = "01000000000000000000002a00000000000000126869"
+	lz4Vector = "01010000000000000000002b000000000000001202001f610100ffe8506161616161"
 )
 
 func mustCodec(t testing.TB, limit int, compression Compression) *DataCodec {
@@ -35,6 +35,14 @@ func vector(t testing.TB, src string) []byte {
 	return frame
 }
 
+func decodeData(c *DataCodec, record []byte) (Packet, error) {
+	p, err := DecodePacket(record)
+	if err != nil {
+		return Packet{}, err
+	}
+	return c.DecodeData(p)
+}
+
 func TestDesignVectors(t *testing.T) {
 	c := mustCodec(t, DefaultMaxPlain, LZ4)
 	for _, tt := range []struct {
@@ -46,38 +54,38 @@ func TestDesignVectors(t *testing.T) {
 		{lz4Vector, 43, bytes.Repeat([]byte{'a'}, 512)},
 	} {
 		frame := vector(t, tt.hex)
-		msg, ack, err := c.Decode(frame)
-		if err != nil || msg.Seq != tt.seq || ack != 18 || !bytes.Equal(msg.Payload, tt.payload) {
-			t.Fatalf("decode seq %d: seq=%d ack=%d len=%d err=%v", tt.seq, msg.Seq, ack, len(msg.Payload), err)
+		msg, err := decodeData(c, frame)
+		if err != nil || msg.Seq != tt.seq || msg.Ack != 18 || !bytes.Equal(msg.Payload, tt.payload) {
+			t.Fatalf("decode seq %d: seq=%d ack=%d len=%d err=%v", tt.seq, msg.Seq, msg.Ack, len(msg.Payload), err)
 		}
-		body, err := c.EncodeBody(msg.Payload)
+		packet, err := c.NewDataPacket(tt.seq, msg.Ack, msg.Payload)
 		if err != nil {
 			t.Fatal(err)
 		}
-		encoded, err := body.AppendFrame(nil, tt.seq, ack)
+		encoded, err := packet.Encode()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(encoded[:headerSize], frame[:headerSize]) {
+		if !bytes.Equal(encoded[:HeaderSize], frame[:HeaderSize]) {
 			t.Fatalf("header mismatch for seq %d: %x", tt.seq, encoded)
 		}
 		if tt.hex == hiVector && !bytes.Equal(encoded, frame) {
 			t.Fatalf("uncompressed encoding = %x, want %x", encoded, frame)
 		}
-		decoded, _, err := c.Decode(encoded)
-		if err != nil || !bytes.Equal(decoded.Payload, tt.payload) {
+		decoded, err := decodeData(c, encoded)
+		if err != nil || decoded.Flags != 0 || !bytes.Equal(decoded.Payload, tt.payload) {
 			t.Fatalf("round trip failed for seq %d: %v", tt.seq, err)
 		}
-		body, err = c.EncodeBody(msg.Payload)
+		packet, err = c.NewDataPacket(tt.seq, 99, msg.Payload)
 		if err != nil {
 			t.Fatal(err)
 		}
-		retry, err := body.AppendFrame(nil, tt.seq, 99)
+		retry, err := packet.Encode()
 		if err != nil {
 			t.Fatal(err)
 		}
-		resent, retryAck, err := c.Decode(retry)
-		if err != nil || resent.Seq != tt.seq || retryAck != 99 || !bytes.Equal(resent.Payload, tt.payload) {
+		resent, err := decodeData(c, retry)
+		if err != nil || resent.Seq != tt.seq || resent.Ack != 99 || !bytes.Equal(resent.Payload, tt.payload) {
 			t.Fatal("re-encoded DATA changed the message or lost its new ACK", err)
 		}
 	}
@@ -89,24 +97,24 @@ func TestBidirectionalLimits(t *testing.T) {
 			sender := mustCodec(t, limit, compression)
 			receiver := mustCodec(t, limit, compression)
 			payload := bytes.Repeat([]byte{1}, limit)
-			body, err := sender.EncodeBody(payload)
+			packet, err := sender.NewDataPacket(1, 7, payload)
 			if err != nil {
 				t.Fatal(err)
 			}
-			frame, err := body.AppendFrame(nil, 1, 0)
+			frame, err := packet.Encode()
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, _, err := receiver.Decode(frame)
+			got, err := decodeData(receiver, frame)
 			if err != nil || !bytes.Equal(got.Payload, payload) {
 				t.Fatalf("receive at limit %d = %v", limit, err)
 			}
 			payload = append(payload, 1)
-			if _, err := sender.EncodeBody(payload); !errors.Is(err, session.ErrTooLarge) {
+			if _, err := sender.NewDataPacket(1, 0, payload); !errors.Is(err, session.ErrTooLarge) {
 				t.Fatalf("send above peer limit %d = %v", limit, err)
 			}
 			smaller := mustCodec(t, limit-1, LZ4)
-			if _, ack, err := smaller.Decode(frame); !errors.Is(err, ErrInvalidFrame) || ack != 0 {
+			if msg, err := decodeData(smaller, frame); !errors.Is(err, ErrInvalidFrame) || msg.Ack != 0 {
 				t.Fatalf("receive above local limit %d = %v", limit-1, err)
 			}
 		}
@@ -128,23 +136,23 @@ func TestDataBoundariesAndCompressionChoice(t *testing.T) {
 		compression Compression
 		flag        byte
 	}{
-		{"empty", nil, LZ4, uncompressed},
-		{"below threshold", make([]byte, 511), LZ4, uncompressed},
-		{"at threshold", make([]byte, 512), LZ4, compressed},
-		{"incompressible", random, LZ4, uncompressed},
-		{"break even with length prefix", breakEven, LZ4, uncompressed},
-		{"save one byte with length prefix", oneByteSaved, LZ4, compressed},
-		{"maximum compressed payload", make([]byte, MaxPlain), LZ4, compressed},
-		{"forbidden", make([]byte, 512), None, uncompressed},
-		{"wire maximum", make([]byte, MaxPlain), None, uncompressed},
+		{"empty", nil, LZ4, 0},
+		{"below threshold", make([]byte, 511), LZ4, 0},
+		{"at threshold", make([]byte, 512), LZ4, FlagCompressed},
+		{"incompressible", random, LZ4, 0},
+		{"break even with length prefix", breakEven, LZ4, 0},
+		{"save one byte with length prefix", oneByteSaved, LZ4, FlagCompressed},
+		{"maximum compressed payload", make([]byte, MaxPlain), LZ4, FlagCompressed},
+		{"forbidden", make([]byte, 512), None, 0},
+		{"wire maximum", make([]byte, MaxPlain), None, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := mustCodec(t, MaxPlain, tt.compression)
-			data, err := c.EncodeBody(tt.payload)
+			data, err := c.NewDataPacket(1, 1, tt.payload)
 			if err != nil {
 				t.Fatal(err)
 			}
-			frame, err := data.AppendFrame(nil, 1, 1)
+			frame, err := data.Encode()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -154,47 +162,43 @@ func TestDataBoundariesAndCompressionChoice(t *testing.T) {
 			if tt.name == "wire maximum" && len(frame)+gcmTagSize != 65535 {
 				t.Fatalf("maximum encrypted record size = %d", len(frame)+gcmTagSize)
 			}
-			decoded, _, err := c.Decode(frame)
+			decoded, err := decodeData(c, frame)
 			clear(frame)
-			if err != nil || !bytes.Equal(decoded.Payload, tt.payload) {
+			if err != nil || decoded.Flags != 0 || !bytes.Equal(decoded.Payload, tt.payload) {
 				t.Fatalf("owned payload mismatch: %v", err)
 			}
 		})
 	}
-	body, err := c.EncodeBody(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := body.AppendFrame(nil, 0, 0); !errors.Is(err, ErrInvalidFrame) {
+	if _, err := c.NewDataPacket(0, 0, nil); !errors.Is(err, ErrInvalidFrame) {
 		t.Fatalf("zero sequence = %v", err)
 	}
 }
 
-func TestConcurrentLZ4RetainsBodies(t *testing.T) {
+func TestConcurrentLZ4RetainsPackets(t *testing.T) {
 	c := mustCodec(t, DefaultMaxPlain, LZ4)
 	var wg sync.WaitGroup
 	for worker := range 32 {
 		wg.Go(func() {
-			var bodies [8]DataBody
+			var packets [8]Packet
 			payload := func(i int) []byte {
 				return bytes.Repeat([]byte{byte(worker), byte(i)}, 1024)
 			}
-			for i := range bodies {
-				body, err := c.EncodeBody(payload(i))
-				if err != nil || body.flags != compressed {
-					t.Errorf("worker %d message %d: flags=%d err=%v", worker, i, body.flags, err)
+			for i := range packets {
+				packet, err := c.NewDataPacket(uint64(i+1), 0, payload(i))
+				if err != nil || packet.Flags != FlagCompressed {
+					t.Errorf("worker %d message %d: flags=%d err=%v", worker, i, packet.Flags, err)
 					return
 				}
-				bodies[i] = body
+				packets[i] = packet
 			}
-			// 后续调用 EncodeBody 时可能已复用同一个编码器。
-			for i, body := range bodies {
-				frame, err := body.AppendFrame(nil, uint64(i+1), 0)
+			// 后续调用 NewDataPacket 时可能已复用同一个编码器。
+			for i, packet := range packets {
+				frame, err := packet.Encode()
 				if err != nil {
 					t.Error(err)
 					return
 				}
-				msg, _, err := c.Decode(frame)
+				msg, err := decodeData(c, frame)
 				if err != nil || !bytes.Equal(msg.Payload, payload(i)) {
 					t.Errorf("worker %d message %d: retained payload mismatch, err=%v", worker, i, err)
 					return
@@ -209,17 +213,17 @@ func TestInvalidDataDoesNotExposeACK(t *testing.T) {
 	c := mustCodec(t, MaxPlain, LZ4)
 	raw, zipped := vector(t, hiVector), vector(t, lz4Vector)
 	invalid := map[string][]byte{
-		"short header": raw[:headerSize-1], "oversize record": append(bytes.Clone(raw), make([]byte, MaxPlain)...),
-		"missing plain length": zipped[:headerSize+1], "empty block": zipped[:headerSize+2],
+		"short header": raw[:HeaderSize-1], "oversize record": append(bytes.Clone(raw), make([]byte, MaxPlain)...),
+		"missing plain length": zipped[:HeaderSize+1], "empty block": zipped[:HeaderSize+2],
 		"truncated block": zipped[:len(zipped)-1],
-		"trailing bytes":  append(bytes.Clone(zipped), 0), "second block": append(bytes.Clone(zipped), zipped[headerSize+2:]...),
+		"trailing bytes":  append(bytes.Clone(zipped), 0), "second block": append(bytes.Clone(zipped), zipped[HeaderSize+2:]...),
 	}
 	for name, patch := range map[string]func([]byte){
-		"control frame": func(f []byte) { f[0] = byte(Ping) }, "reserved flag": func(f []byte) { f[1] |= 0x80 },
+		"session packet": func(f []byte) { f[0] = byte(TypeSession) }, "reserved flag": func(f []byte) { f[1] |= 0x80 },
 		"invalid compression flag": func(f []byte) { f[1] = 0x02 },
-		"zero sequence":            func(f []byte) { clear(f[2:10]) },
-		"short output":             func(f []byte) { binary.BigEndian.PutUint16(f[headerSize:headerSize+2], 513) },
-		"long output":              func(f []byte) { binary.BigEndian.PutUint16(f[headerSize:headerSize+2], 511) },
+		"zero sequence":            func(f []byte) { clear(f[4:12]) },
+		"short output":             func(f []byte) { binary.BigEndian.PutUint16(f[HeaderSize:HeaderSize+2], 513) },
+		"long output":              func(f []byte) { binary.BigEndian.PutUint16(f[HeaderSize:HeaderSize+2], 511) },
 	} {
 		f := bytes.Clone(zipped)
 		patch(f)
@@ -227,14 +231,14 @@ func TestInvalidDataDoesNotExposeACK(t *testing.T) {
 	}
 	for name, frame := range invalid {
 		t.Run(name, func(t *testing.T) {
-			msg, ack, err := c.Decode(frame)
-			if !errors.Is(err, ErrInvalidFrame) || ack != 0 || msg.Seq != 0 || msg.Payload != nil {
-				t.Fatalf("rejected frame returned seq=%d ack=%d err=%v", msg.Seq, ack, err)
+			msg, err := decodeData(c, frame)
+			if !errors.Is(err, ErrInvalidFrame) || msg.Ack != 0 || msg.Seq != 0 || msg.Payload != nil {
+				t.Fatalf("rejected frame returned seq=%d ack=%d err=%v", msg.Seq, msg.Ack, err)
 			}
 		})
 	}
 	plain := mustCodec(t, MaxPlain, None)
-	if _, ack, err := plain.Decode(zipped); err == nil || ack != 0 {
+	if msg, err := decodeData(plain, zipped); err == nil || msg.Ack != 0 {
 		t.Fatal("accepted unnegotiated compression")
 	}
 }
@@ -245,9 +249,9 @@ func FuzzDecodeData(f *testing.F) {
 	f.Add(vector(f, lz4Vector))
 	f.Add([]byte{})
 	f.Fuzz(func(t *testing.T, frame []byte) {
-		msg, ack, err := c.Decode(frame)
+		msg, err := decodeData(c, frame)
 		if err != nil {
-			if ack != 0 || msg.Seq != 0 || msg.Payload != nil {
+			if msg.Ack != 0 || msg.Seq != 0 || msg.Payload != nil {
 				t.Fatal("invalid frame exposed message or ACK")
 			}
 			return

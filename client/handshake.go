@@ -42,13 +42,13 @@ func (c *Client) attempt(ctx context.Context, l *logicalSession) (err error) {
 }
 
 // response 读取指定应答或 REJECT。保留拒绝帧，供恢复流程区分对端拒绝和本地失败。
-func response(ctx context.Context, b *protocol.Binding, expected wire.Kind) (wire.Control, error) {
+func response(ctx context.Context, b *protocol.Binding, expected uint16) (wire.Packet, error) {
 	f, err := b.ReadCandidate(ctx, expected, wire.Reject)
 	if errors.Is(err, wire.ErrInvalidFrame) {
 		return f, session.ProtocolError
 	}
-	if err == nil && f.Kind == wire.Reject {
-		return f, f.Reason
+	if err == nil && f.MsgID == wire.Reject {
+		return f, f.Reason()
 	}
 	return f, err
 }

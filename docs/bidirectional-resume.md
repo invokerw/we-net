@@ -1,6 +1,6 @@
 # 双向会话恢复验收
 
-## we-net/10 握手内双向补发
+## we-net/11 握手内双向补发
 
 ```sh
 go test -race -count=1 -timeout=120s -run 'Test(Replay|Reserve|Resume|Commit|InitialReadyOK|CandidateDisconnects|BidirectionalResume|OfflineExpiry|TransportRecoveryMatrix)' ./internal/protocol ./client ./server
@@ -93,7 +93,7 @@ N=3 RESUME.rx=104 RESUME_OK.rx=42 C->S=[43 44 45] (3) S->C=[105] (1) new=[]/[] r
 
 三组拒绝均返回 `CursorMismatch`，双方恢复成功计数均为 0，两端接收水位停在 104/42。成功场景中每一方向的应用收包从原进度连续推进，重复交付为 0。
 
-另一个 TCP 用例直接在真实 `net.Conn.Write` 中写出 **56/113 字节**后关闭套接字。生产 TCP 读者读到一条不完整记录，恢复后应用收到上行 [1] 一次，上行补发计数为 1，下行为 0，沿用原会话 ID。切换到 18 字节公共帧头后，同一用例写出 54/109 字节。此用例以套接字写入量、应用实收和写者计数取证，未截取握手明文。[TCP 半写测试](../transport/tcp/resume_test.go)
+另一个 TCP 用例直接在真实 `net.Conn.Write` 中写出 **56/113 字节**后关闭套接字。生产 TCP 读者读到一条不完整记录，恢复后应用收到上行 [1] 一次，上行补发计数为 1，下行为 0，沿用原会话 ID。使用 18 字节公共帧头时，同一用例写出 54/109 字节。v11 的包头为 20 字节，写出 55/111 字节。此用例以套接字写入量、应用实收和写者计数取证，未截取握手明文。[TCP 半写测试](../transport/tcp/resume_test.go)
 
 ## 回归结果
 

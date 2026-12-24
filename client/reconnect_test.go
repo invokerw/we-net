@@ -156,21 +156,21 @@ func TestRetryTiming(t *testing.T) {
 					if n == 2 {
 						reason = session.Busy
 					}
-					_ = b.WriteControl(ctx, wire.Control{Kind: wire.Reject, Reason: reason})
+					_ = b.WritePacket(ctx, wire.NewRejectPacket(reason))
 					return
 				}
-				ok := wire.Control{Kind: wire.OpenOK, Epoch: uint64(n - 2), SID: session.ID{1}}
-				if req.Kind == wire.Resume {
-					ok.Kind = wire.ResumeOK
+				ok := wire.NewOpenOKPacket(session.ID{1}, [32]byte{})
+				if req.MsgID == wire.Resume {
+					ok = wire.NewResumeOKPacket(uint64(n-2), 0, 0, 0)
 				}
-				if b.WriteControl(ctx, ok) != nil {
+				if b.WritePacket(ctx, ok) != nil {
 					return
 				}
 				r, err := b.ReadCandidate(ctx, wire.Ready)
 				if err != nil {
 					return
 				}
-				if b.WriteControl(ctx, wire.Control{Kind: wire.ReadyOK, Epoch: r.Epoch}) != nil {
+				if b.WritePacket(ctx, wire.NewReadyOKPacket(r.Epoch(), 0)) != nil {
 					return
 				}
 				// 持续读取控制帧，让探测和正常关闭流程都能继续。
@@ -179,12 +179,12 @@ func TestRetryTiming(t *testing.T) {
 					if err != nil {
 						return
 					}
-					if f.Control.Kind == wire.Close {
-						_ = b.WriteControl(ctx, wire.Control{Kind: wire.CloseOK})
+					if f.MsgID == wire.Close {
+						_ = b.WritePacket(ctx, wire.NewCloseOKPacket(0))
 						return
 					}
-					if f.Control.Kind == wire.Ping {
-						if b.WriteControl(ctx, wire.Control{Kind: wire.Pong, PingID: f.Control.PingID}) != nil {
+					if f.MsgID == wire.Ping {
+						if b.WritePacket(ctx, wire.NewPongPacket(f.PingID(), 0)) != nil {
 							return
 						}
 					}
@@ -412,8 +412,13 @@ func TestInitialResumeGoneReopens(t *testing.T) {
 				}
 				if n == 2 {
 					req, err := b.ReadCandidate(ctx, wire.Resume)
-					if err != nil || req.SID != (session.ID{1}) || req.Token != ([32]byte{1}) {
-						t.Error("expected RESUME with the first OPEN_OK credentials", err)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					sid, token := req.Credentials()
+					if sid != (session.ID{1}) || token != ([32]byte{1}) {
+						t.Error("expected RESUME with the first OPEN_OK credentials")
 						return
 					}
 					b.Reject(ctx, session.SessionGone)
@@ -423,8 +428,8 @@ func TestInitialResumeGoneReopens(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				ok := wire.Control{Kind: wire.OpenOK, Epoch: 1, SID: session.ID{byte(n)}, Token: [32]byte{byte(n)}}
-				if err := b.WriteControl(ctx, ok); err != nil {
+				ok := wire.NewOpenOKPacket(session.ID{byte(n)}, [32]byte{byte(n)})
+				if err := b.WritePacket(ctx, ok); err != nil {
 					t.Error(err)
 					return
 				}
@@ -435,12 +440,12 @@ func TestInitialResumeGoneReopens(t *testing.T) {
 				if n == 1 {
 					return // 在首次 Connect 完成前丢弃 READY_OK。
 				}
-				if err := b.WriteControl(ctx, wire.Control{Kind: wire.ReadyOK, Epoch: 1}); err != nil {
+				if err := b.WritePacket(ctx, wire.NewReadyOKPacket(1, 0)); err != nil {
 					t.Error(err)
 					return
 				}
-				if f, err := b.ReadActive(ctx, nil); err == nil && f.Control.Kind == wire.Close {
-					_ = b.WriteControl(ctx, wire.Control{Kind: wire.CloseOK})
+				if f, err := b.ReadActive(ctx, nil); err == nil && f.MsgID == wire.Close {
+					_ = b.WritePacket(ctx, wire.NewCloseOKPacket(0))
 				}
 			}()
 			return local, nil
@@ -492,8 +497,8 @@ func TestLostReadyUsesOriginalGraceDeadline(t *testing.T) {
 						t.Error(err)
 						return
 					}
-					ok := wire.Control{Kind: wire.OpenOK, SID: session.ID{1}, Epoch: 1}
-					if err := b.WriteControl(ctx, ok); err != nil {
+					ok := wire.NewOpenOKPacket(session.ID{1}, [32]byte{})
+					if err := b.WritePacket(ctx, ok); err != nil {
 						t.Error(err)
 						return
 					}

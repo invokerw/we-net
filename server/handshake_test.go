@@ -48,9 +48,9 @@ func (l *handshakeLink) WriteRecord(ctx context.Context, p []byte) error {
 	}
 }
 
-func (l *handshakeLink) send(t *testing.T, f wire.Control) {
+func (l *handshakeLink) send(t *testing.T, f wire.Packet) {
 	t.Helper()
-	p, err := f.AppendFrame(nil)
+	p, err := f.Encode()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,17 +58,17 @@ func (l *handshakeLink) send(t *testing.T, f wire.Control) {
 	synctest.Wait()
 }
 
-func (l *handshakeLink) read(t *testing.T, kind wire.Kind) wire.Control {
+func (l *handshakeLink) read(t *testing.T, msgID uint16) wire.Packet {
 	t.Helper()
-	f, err := wire.DecodeControl(<-l.out)
-	if err != nil || f.Kind != kind {
-		t.Fatalf("got %x (%v), want %x", f.Kind, err, kind)
+	f, err := wire.DecodePacket(<-l.out)
+	if err != nil || f.Type != wire.TypeSession || f.MsgID != msgID {
+		t.Fatalf("got %x (%v), want %x", f.MsgID, err, msgID)
 	}
 	synctest.Wait()
 	return f
 }
 
-func sendRequest(t *testing.T, s *Server, req wire.Control) *handshakeLink {
+func sendRequest(t *testing.T, s *Server, req wire.Packet) *handshakeLink {
 	t.Helper()
 	l := &handshakeLink{in: make(chan []byte), out: make(chan []byte), closed: make(chan struct{})}
 	link := s.admission.take(l, s.limits)
@@ -79,14 +79,14 @@ func sendRequest(t *testing.T, s *Server, req wire.Control) *handshakeLink {
 	return l
 }
 
-func beginHandshake(t *testing.T, s *Server, req wire.Control) (*handshakeLink, wire.Control) {
+func beginHandshake(t *testing.T, s *Server, req wire.Packet) (*handshakeLink, wire.Packet) {
 	t.Helper()
 	l := sendRequest(t, s, req)
-	kind := wire.OpenOK
-	if req.Kind == wire.Resume {
-		kind = wire.ResumeOK
+	msgID := wire.OpenOK
+	if req.MsgID == wire.Resume {
+		msgID = wire.ResumeOK
 	}
-	return l, l.read(t, kind)
+	return l, l.read(t, msgID)
 }
 
 func newHandshakeServer(t *testing.T) (*Server, *testHandler) {
@@ -106,14 +106,15 @@ func newHandshakeServer(t *testing.T) (*Server, *testHandler) {
 func TestOpenRejectsResumeReady(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, h := newHandshakeServer(t)
-		link, opened := beginHandshake(t, s, wire.Control{Kind: wire.Open})
-		link.send(t, wire.Control{Kind: wire.Ready, Epoch: 2})
-		if reject := link.read(t, wire.Reject); reject.Reason != session.ProtocolError {
+		link, opened := beginHandshake(t, s, wire.NewOpenPacket())
+		link.send(t, wire.NewReadyPacket(2, 0))
+		if reject := link.read(t, wire.Reject); reject.Reason() != session.ProtocolError {
 			t.Fatal(reject)
 		}
 		link.Close()
 		synctest.Wait()
-		if st := s.Stats(); st.HandshakesInFlight != 0 || st.ResumeAttempts != 0 || len(h.sessions) != 0 || s.sessions.shard(opened.SID)[opened.SID] != nil {
+		sid, _ := opened.Credentials()
+		if st := s.Stats(); st.HandshakesInFlight != 0 || st.ResumeAttempts != 0 || len(h.sessions) != 0 || s.sessions.shard(sid)[sid] != nil {
 			t.Fatal("invalid READY left an OPEN registered or published", st)
 		}
 	})
@@ -122,14 +123,15 @@ func TestOpenRejectsResumeReady(t *testing.T) {
 func TestOpenReadyOKWriteFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, h := newHandshakeServer(t)
-		link, opened := beginHandshake(t, s, wire.Control{Kind: wire.Open})
-		link.send(t, wire.Control{Kind: wire.Ready, Epoch: opened.Epoch})
+		link, opened := beginHandshake(t, s, wire.NewOpenPacket())
+		link.send(t, wire.NewReadyPacket(opened.Epoch(), 0))
 		if st := s.Stats(); st.ActiveSessions != 0 || st.HandshakesInFlight != 1 || len(h.sessions) != 0 {
 			t.Fatal("published before READY_OK", st)
 		}
 		link.Close()
 		synctest.Wait()
-		if st := s.Stats(); st.HandshakesInFlight != 0 || len(h.sessions) != 0 || s.sessions.shard(opened.SID)[opened.SID] != nil {
+		sid, _ := opened.Credentials()
+		if st := s.Stats(); st.HandshakesInFlight != 0 || len(h.sessions) != 0 || s.sessions.shard(sid)[sid] != nil {
 			t.Fatal("failed OPEN still registered or published", st)
 		}
 	})
@@ -140,22 +142,22 @@ func TestOpenReadyOKWriteFailure(t *testing.T) {
 func TestResumeDuringOpen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, h := newHandshakeServer(t)
-		first, opened := beginHandshake(t, s, wire.Control{Kind: wire.Open})
-		reject := func(req wire.Control, want session.Reason) {
+		first, opened := beginHandshake(t, s, wire.NewOpenPacket())
+		reject := func(req wire.Packet, want session.Reason) {
 			t.Helper()
 			l := sendRequest(t, s, req)
-			if f := l.read(t, wire.Reject); f.Reason != want {
-				t.Fatal(f.Reason, want)
+			if f := l.read(t, wire.Reject); f.Reason() != want {
+				t.Fatal(f.Reason(), want)
 			}
 			l.Close()
 			synctest.Wait()
 		}
 		req := resumeRequest(opened)
-		wrong := req
-		wrong.Token[0] ^= 1
-		reject(wrong, session.AuthDenied)
+		sid, token := opened.Credentials()
+		token[0] ^= 1
+		reject(wire.NewResumePacket(sid, token, 0, 0, 0), session.AuthDenied)
 		reject(req, session.Busy)
-		first.send(t, wire.Control{Kind: wire.Ready, Epoch: 1})
+		first.send(t, wire.NewReadyPacket(1, 0))
 		reject(req, session.Busy)
 		if st := s.Stats(); st.HandshakesInFlight != 1 || st.ActiveSessions+st.DetachedSessions != 0 || len(h.sessions) != 0 {
 			t.Fatal(st)
@@ -173,12 +175,13 @@ func TestResumeDuringOpen(t *testing.T) {
 func TestOpenFreezeDuringReadyOK(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, h := newHandshakeServer(t)
-		link, opened := beginHandshake(t, s, wire.Control{Kind: wire.Open})
-		link.send(t, wire.Control{Kind: wire.Ready, Epoch: 1})
+		link, opened := beginHandshake(t, s, wire.NewOpenPacket())
+		link.send(t, wire.NewReadyPacket(1, 0))
 		// 已经开始写 READY_OK，停服后写成功也不能交付新会话。
 		s.sessions.freeze()
 		link.read(t, wire.ReadyOK)
-		if st := s.Stats(); st.HandshakesInFlight != 0 || len(h.sessions) != 0 || s.sessions.shard(opened.SID)[opened.SID] != nil {
+		sid, _ := opened.Credentials()
+		if st := s.Stats(); st.HandshakesInFlight != 0 || len(h.sessions) != 0 || s.sessions.shard(sid)[sid] != nil {
 			t.Fatal(st)
 		}
 	})
@@ -187,8 +190,8 @@ func TestOpenFreezeDuringReadyOK(t *testing.T) {
 func TestImmediateDisconnectAfterOpen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, h := newHandshakeServer(t)
-		link, opened := beginHandshake(t, s, wire.Control{Kind: wire.Open})
-		link.send(t, wire.Control{Kind: wire.Ready, Epoch: 1})
+		link, opened := beginHandshake(t, s, wire.NewOpenPacket())
+		link.send(t, wire.NewReadyPacket(1, 0))
 		<-link.out // READY_OK 一送达就断开，不等业务协程运行。
 		link.Close()
 		synctest.Wait()
@@ -196,17 +199,18 @@ func TestImmediateDisconnectAfterOpen(t *testing.T) {
 			t.Fatal(st)
 		}
 		time.Sleep(s.limits.GracePeriod)
-		if st := s.Stats(); st.DetachedSessions != 0 || s.sessions.shard(opened.SID)[opened.SID] != nil {
+		sid, _ := opened.Credentials()
+		if st := s.Stats(); st.DetachedSessions != 0 || s.sessions.shard(sid)[sid] != nil {
 			t.Fatal(st)
 		}
 	})
 }
 
 // 首次连接已发出两条 DATA，恢复请求只确认第一条。
-func detachedPeer(t *testing.T, s *Server, h *testHandler) (businessSession, wire.Control) {
+func detachedPeer(t *testing.T, s *Server, h *testHandler) (businessSession, wire.Packet) {
 	t.Helper()
-	old, opened := beginHandshake(t, s, wire.Control{Kind: wire.Open})
-	old.send(t, wire.Control{Kind: wire.Ready, Epoch: opened.Epoch})
+	old, opened := beginHandshake(t, s, wire.NewOpenPacket())
+	old.send(t, wire.NewReadyPacket(opened.Epoch(), 0))
 	old.read(t, wire.ReadyOK)
 	app := <-h.sessions
 	for i := byte(1); i <= 2; i++ {
@@ -224,9 +228,8 @@ func detachedPeer(t *testing.T, s *Server, h *testHandler) (businessSession, wir
 
 func (l *handshakeLink) readData(t *testing.T, seq uint64) {
 	t.Helper()
-	codec, _ := wire.NewDataCodec(wire.DefaultMaxPlain, wire.None)
-	msg, _, err := codec.Decode(<-l.out)
-	if err != nil || msg.Seq != seq || !bytes.Equal(msg.Payload, []byte{byte(seq)}) {
+	msg, err := wire.DecodePacket(<-l.out)
+	if err != nil || msg.Type != wire.TypeApp || msg.Flags != 0 || msg.Seq != seq || !bytes.Equal(msg.Payload, []byte{byte(seq)}) {
 		t.Fatal(msg, err)
 	}
 	synctest.Wait()
@@ -238,8 +241,8 @@ func TestResumeReadyMismatch(t *testing.T) {
 		app, req := detachedPeer(t, s, h)
 		next, reply := beginHandshake(t, s, req)
 		next.readData(t, 2)
-		next.send(t, wire.Control{Kind: wire.Ready, Ack: req.Ack, Epoch: reply.Epoch})
-		if reject := next.read(t, wire.Reject); reject.Reason != session.ProtocolError {
+		next.send(t, wire.NewReadyPacket(reply.Epoch(), req.Ack))
+		if reject := next.read(t, wire.Reject); reject.Reason() != session.ProtocolError {
 			t.Fatal(reject)
 		}
 		next.Close()
@@ -254,7 +257,8 @@ func TestResumeExpiryDuringReplay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, h := newHandshakeServer(t)
 		app, req := detachedPeer(t, s, h)
-		req.TxTried = 1
+		sid, token := req.Credentials()
+		req = wire.NewResumePacket(sid, token, req.Ack, 0, 1)
 		next, _ := beginHandshake(t, s, req)
 		// 不读下行补发，也不写上行补发。原宽限期到期必须打断双向等待。
 		time.Sleep(s.limits.GracePeriod)
@@ -275,19 +279,18 @@ func TestResumeOverflowRevokesSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, h := newHandshakeServer(t)
 		app, req := detachedPeer(t, s, h)
-		req.Ack, req.TxTried = 2, 2
+		sid, token := req.Credentials()
+		req = wire.NewResumePacket(sid, token, 2, 0, 2)
 		next, _ := beginHandshake(t, s, req)
 		// OnOpen 尚未返回，第二条上行补发无法入队。
-		codec, _ := wire.NewDataCodec(s.limits.MaxPlain, wire.None)
-		body, _ := codec.EncodeBody([]byte("replay"))
-		for seq := uint64(1); seq <= req.TxTried; seq++ {
-			frame, err := body.AppendFrame(nil, seq, req.Ack)
+		for seq := uint64(1); seq <= 2; seq++ {
+			frame, err := (wire.Packet{Type: wire.TypeApp, Seq: seq, Ack: req.Ack, Payload: []byte("replay")}).Encode()
 			if err != nil {
 				t.Fatal(err)
 			}
 			next.in <- frame
 		}
-		if reject := next.read(t, wire.Reject); reject.Reason != session.SessionGone {
+		if reject := next.read(t, wire.Reject); reject.Reason() != session.SessionGone {
 			t.Fatal(reject)
 		}
 		next.Close()
@@ -295,7 +298,7 @@ func TestResumeOverflowRevokesSession(t *testing.T) {
 		if st := app.Stats(); st.Received != 1 || st.Acked != 0 || st.CloseReason != session.ReceiveQueueFull {
 			t.Fatal(st)
 		}
-		if st := s.Stats(); st.ResumeFailures != 1 || st.ResumeSuccesses != 0 || s.sessions.shard(req.SID)[req.SID] != nil {
+		if st := s.Stats(); st.ResumeFailures != 1 || st.ResumeSuccesses != 0 || s.sessions.shard(sid)[sid] != nil {
 			t.Fatal(st)
 		}
 	})
@@ -307,7 +310,7 @@ func TestResumeReadyOKWriteFailure(t *testing.T) {
 		app, req := detachedPeer(t, s, h)
 		next, reply := beginHandshake(t, s, req)
 		next.readData(t, 2)
-		next.send(t, wire.Control{Kind: wire.Ready, Ack: reply.TxTried, Epoch: reply.Epoch})
+		next.send(t, readyPacket(reply))
 		next.Close()
 		synctest.Wait()
 		if st := s.Stats(); st.ResumeFailures != 1 || st.ResumeSuccesses != 0 || st.DetachedSessions != 1 || app.Stats().Acked != 0 {
@@ -316,7 +319,7 @@ func TestResumeReadyOKWriteFailure(t *testing.T) {
 		// 写失败不采纳候选确认，新候选仍可从序号 1 补发。
 		req.Ack = 0
 		retry, ok := beginHandshake(t, s, req)
-		if ok.TxAck != 0 || ok.TxTried != 2 || ok.Epoch <= reply.Epoch {
+		if ack, tried := ok.SendProgress(); ack != 0 || tried != 2 || ok.Epoch() <= reply.Epoch() {
 			t.Fatal(ok)
 		}
 		retry.Close()
@@ -331,7 +334,7 @@ func TestCommitAfterReadyOK(t *testing.T) {
 				app, req := detachedPeer(t, s, h)
 				next, reply := beginHandshake(t, s, req)
 				next.readData(t, 2)
-				next.send(t, wire.Control{Kind: wire.Ready, Ack: reply.TxTried, Epoch: reply.Epoch})
+				next.send(t, readyPacket(reply))
 				if st := app.Stats(); st.State != session.StateDetached || st.Acked != 0 {
 					t.Fatal("accepted peer cursor before READY_OK", st)
 				}
@@ -354,7 +357,7 @@ func TestCommitAfterReadyOK(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if ok := next.read(t, wire.ReadyOK); ok.Epoch != reply.Epoch || ok.Ack != req.TxTried {
+				if ok := next.read(t, wire.ReadyOK); ok.Epoch() != reply.Epoch() || ok.Ack != 0 {
 					t.Fatal(ok)
 				}
 				if st := s.Stats(); st.ResumeSuccesses != 1 || st.ActiveSessions != 1 || st.HandshakesInFlight+st.DetachedSessions != 0 {

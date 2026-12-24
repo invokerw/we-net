@@ -149,37 +149,37 @@ func (s *testServer) dial(t testing.TB) *protocol.Binding {
 	t.Cleanup(func() { b.Close() })
 	return b
 }
-func (s *testServer) send(t testing.TB, b *protocol.Binding, req wire.Control) {
+func (s *testServer) send(t testing.TB, b *protocol.Binding, req wire.Packet) {
 	t.Helper()
-	if err := b.WriteControl(s.ctx, req); err != nil {
+	if err := b.WritePacket(s.ctx, req); err != nil {
 		t.Fatal(err)
 	}
 }
-func (s *testServer) read(t testing.TB, b *protocol.Binding, kind wire.Kind) wire.Control {
+func (s *testServer) read(t testing.TB, b *protocol.Binding, msgID uint16) wire.Packet {
 	t.Helper()
-	f, err := b.ReadCandidate(s.ctx, kind)
+	f, err := b.ReadCandidate(s.ctx, msgID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return f
 }
-func (s *testServer) begin(t testing.TB) (*protocol.Binding, wire.Control) {
+func (s *testServer) begin(t testing.TB) (*protocol.Binding, wire.Packet) {
 	t.Helper()
 	b := s.dial(t)
-	s.send(t, b, wire.Control{Kind: wire.Open})
+	s.send(t, b, wire.NewOpenPacket())
 	ok := s.read(t, b, wire.OpenOK)
 	return b, ok
 }
-func (s *testServer) commit(t testing.TB, b *protocol.Binding, ok wire.Control, peerEnd uint64) wire.Control {
+func (s *testServer) commit(t testing.TB, b *protocol.Binding, ok wire.Packet, peerEnd uint64) wire.Packet {
 	t.Helper()
-	s.send(t, b, wire.Control{Kind: wire.Ready, Ack: ok.TxTried, Epoch: ok.Epoch})
+	s.send(t, b, readyPacket(ok))
 	f := s.read(t, b, wire.ReadyOK)
-	if f.Epoch != ok.Epoch || f.Ack != peerEnd {
+	if f.Epoch() != ok.Epoch() || f.Ack != peerEnd {
 		t.Fatal("READY_OK mismatch")
 	}
 	return f
 }
-func (s *testServer) openPeer(t testing.TB) (*protocol.Binding, wire.Control, businessSession) {
+func (s *testServer) openPeer(t testing.TB) (*protocol.Binding, wire.Packet, businessSession) {
 	t.Helper()
 	b, ok := s.begin(t)
 	if ready := s.commit(t, b, ok, 0); ready.Flags != 0 {
@@ -187,7 +187,7 @@ func (s *testServer) openPeer(t testing.TB) (*protocol.Binding, wire.Control, bu
 	}
 	select {
 	case app := <-s.h.sessions:
-		if app.ID() != ok.SID {
+		if sid, _ := ok.Credentials(); app.ID() != sid {
 			t.Fatal("handler got wrong ID")
 		}
 		return b, ok, app
@@ -196,15 +196,23 @@ func (s *testServer) openPeer(t testing.TB) (*protocol.Binding, wire.Control, bu
 		return nil, ok, businessSession{}
 	}
 }
-func resumeRequest(ok wire.Control) wire.Control {
-	return wire.Control{Kind: wire.Resume, SID: ok.SID, Token: ok.Token}
+func resumeRequest(ok wire.Packet) wire.Packet {
+	sid, token := ok.Credentials()
+	return wire.NewResumePacket(sid, token, 0, 0, 0)
 }
-func (s *testServer) reject(t testing.TB, req wire.Control, want session.Reason) {
+func readyPacket(ok wire.Packet) wire.Packet {
+	var ack uint64
+	if ok.MsgID == wire.ResumeOK {
+		_, ack = ok.SendProgress()
+	}
+	return wire.NewReadyPacket(ok.Epoch(), ack)
+}
+func (s *testServer) reject(t testing.TB, req wire.Packet, want session.Reason) {
 	t.Helper()
 	b := s.dial(t)
 	s.send(t, b, req)
-	if r := s.read(t, b, wire.Reject); r.Reason != want {
-		t.Fatalf("reject %v, want %v", r.Reason, want)
+	if r := s.read(t, b, wire.Reject); r.Reason() != want {
+		t.Fatalf("reject %v, want %v", r.Reason(), want)
 	}
 	b.Close()
 }
@@ -222,9 +230,9 @@ func until(t testing.TB, predicate func() bool) {
 func TestResumeChecksToken(t *testing.T) {
 	s := startServer(t)
 	_, ok, app := s.openPeer(t)
-	req := resumeRequest(ok)
-	req.Token[0] ^= 1
-	s.reject(t, req, session.AuthDenied)
+	sid, token := ok.Credentials()
+	token[0] ^= 1
+	s.reject(t, wire.NewResumePacket(sid, token, 0, 0, 0), session.AuthDenied)
 	if app.Stats().State != session.StateActive {
 		t.Fatal("invalid token disturbed the active session")
 	}
@@ -234,16 +242,12 @@ func TestResumeTakeover(t *testing.T) {
 	s := startServer(t)
 	old, ok, app := s.openPeer(t)
 	req := resumeRequest(ok)
-	wrong := req
-	wrong.Token[0] ^= 1
-	s.reject(t, wrong, session.AuthDenied)
-	wrong = req
-	wrong.Ack = 1
-	s.reject(t, wrong, session.CursorMismatch)
-	wrong = req
-	wrong.TxAck = 1
-	wrong.TxTried = 2
-	s.reject(t, wrong, session.CursorMismatch)
+	sid, token := ok.Credentials()
+	wrong := token
+	wrong[0] ^= 1
+	s.reject(t, wire.NewResumePacket(sid, wrong, 0, 0, 0), session.AuthDenied)
+	s.reject(t, wire.NewResumePacket(sid, token, 1, 0, 0), session.CursorMismatch)
+	s.reject(t, wire.NewResumePacket(sid, token, 0, 1, 2), session.CursorMismatch)
 	if app.Stats().State != session.StateActive {
 		t.Fatal("rejected candidate disturbed owner")
 	}
@@ -251,7 +255,7 @@ func TestResumeTakeover(t *testing.T) {
 	s.send(t, repl, req)
 	one := s.read(t, repl, wire.ResumeOK)
 	s.reject(t, req, session.Busy)
-	_ = old.WriteControl(s.ctx, wire.Control{Kind: wire.Close, Reason: session.Normal})
+	_ = old.WritePacket(s.ctx, wire.NewClosePacket(session.Normal, 0))
 	if app.Stats().State != session.StateDetached {
 		t.Fatal("stale close changed state")
 	}
@@ -266,7 +270,7 @@ func TestResumeTakeover(t *testing.T) {
 	repl = s.dial(t)
 	s.send(t, repl, req)
 	two := s.read(t, repl, wire.ResumeOK)
-	if two.Epoch <= one.Epoch || two.TxTried != 0 {
+	if _, tried := two.SendProgress(); two.Epoch() <= one.Epoch() || tried != 0 {
 		t.Fatal("epoch/cursor after abort")
 	}
 	s.commit(t, repl, two, 0)
@@ -276,14 +280,14 @@ func TestResumeTakeover(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if f.Control.Kind == wire.Data {
-			if !bytes.Equal(f.Message.Payload, []byte{9}) || f.Message.Seq != 1 {
-				t.Fatal(f.Message)
+		if f.Type == wire.TypeApp {
+			if !bytes.Equal(f.Payload, []byte{9}) || f.Seq != 1 {
+				t.Fatal(f)
 			}
 			break
 		}
 	}
-	s.send(t, repl, wire.Control{Kind: wire.Close, Ack: 1, Reason: session.Normal})
+	s.send(t, repl, wire.NewClosePacket(session.Normal, 1))
 	until(t, func() bool { return app.ctx.Err() != nil })
 	s.reject(t, req, session.SessionGone)
 	until(t, func() bool {
@@ -298,27 +302,21 @@ func TestResumeRejectsTruncatedReplay(t *testing.T) {
 	old.Close()
 	until(t, func() bool { return app.Stats().State == session.StateDetached })
 	link := s.dial(t)
-	req := resumeRequest(open)
-	req.TxTried = 3
-	s.send(t, link, req)
+	sid, token := open.Credentials()
+	s.send(t, link, wire.NewResumePacket(sid, token, 0, 0, 3))
 	reply := s.read(t, link, wire.ResumeOK)
-	codec, _ := wire.NewDataCodec(s.limits.MaxPlain, wire.None)
-	body, _ := codec.EncodeBody([]byte("first"))
-	if err := link.WriteData(s.ctx, body, 1, 0); err != nil {
-		t.Fatal(err)
-	}
+	s.send(t, link, wire.Packet{Type: wire.TypeApp, Seq: 1, Payload: []byte("first")})
 	if msg, err := app.receive(s.ctx); err != nil || string(msg) != "first" {
 		t.Fatal(msg, err)
 	}
 	// 收到第一条补发消息后，既不能提前 READY，也不能在重试时缩短补发区间。
-	s.send(t, link, wire.Control{Kind: wire.Ready, Epoch: reply.Epoch})
-	if reject := s.read(t, link, wire.Reject); reject.Reason != session.ProtocolError {
+	s.send(t, link, wire.NewReadyPacket(reply.Epoch(), 0))
+	if reject := s.read(t, link, wire.Reject); reject.Reason() != session.ProtocolError {
 		t.Fatal(reject)
 	}
 	link.Close()
 	until(t, func() bool { return s.Stats().HandshakesInFlight == 0 })
-	req.TxTried = 1
-	s.reject(t, req, session.CursorMismatch)
+	s.reject(t, wire.NewResumePacket(sid, token, 0, 0, 1), session.CursorMismatch)
 	if st := app.Stats(); st.State != session.StateDetached || st.Received != 1 {
 		t.Fatal(st)
 	}
@@ -339,7 +337,7 @@ func TestOfflineExpiryCompetesWithReady(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("grace not enforced during READY")
 	}
-	_ = candidate.WriteControl(s.ctx, wire.Control{Kind: wire.Ready, Epoch: off.Epoch})
+	_ = candidate.WritePacket(s.ctx, wire.NewReadyPacket(off.Epoch(), 0))
 	if _, err := candidate.ReadCandidate(s.ctx, wire.ReadyOK); err == nil {
 		t.Fatal("expired READY committed")
 	}
@@ -441,7 +439,7 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 				}
 				limitCtx, cancel := context.WithTimeout(s.ctx, time.Second)
 				defer cancel()
-				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 10, 1}) {
+				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 11, 1}) {
 					t.Fatal("missing SERVER_HELLO", err)
 				}
 				// 暂不发送 KEY_REQ，验证原握手截止时间仍然生效。
@@ -462,15 +460,15 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 		logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 		s := startServer(t, WithLogger(logger))
 		peer, ok, _ := s.openPeer(t)
-		req := resumeRequest(ok)
-		copy(req.Token[:], "private-token")
-		s.reject(t, req, session.AuthDenied)
+		sid, token := ok.Credentials()
+		copy(token[:], "private-token")
+		s.reject(t, wire.NewResumePacket(sid, token, 0, 0, 0), session.AuthDenied)
 		done := make(chan error, 1)
 		go func() { done <- s.Shutdown(s.ctx) }()
-		if f, err := peer.ReadActive(s.ctx, nil); err != nil || f.Control.Kind != wire.Close || f.Control.Reason != session.Shutdown {
+		if f, err := peer.ReadActive(s.ctx, nil); err != nil || f.MsgID != wire.Close || f.Reason() != session.Shutdown {
 			t.Fatal(f, err)
 		}
-		s.send(t, peer, wire.Control{Kind: wire.CloseOK})
+		s.send(t, peer, wire.NewCloseOKPacket(0))
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
@@ -488,7 +486,7 @@ func TestSendDuringPongBurst(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 1024 {
-		s.send(t, peer, wire.Control{Kind: wire.Pong, PingID: uint64(i + 1)})
+		s.send(t, peer, wire.NewPongPacket(uint64(i+1), 0))
 	}
 
 	codec, _ := wire.NewDataCodec(s.limits.MaxPlain, wire.None)
@@ -496,7 +494,7 @@ func TestSendDuringPongBurst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.Control.Kind != wire.Data || !bytes.Equal(f.Message.Payload, payload) {
+	if f.Type != wire.TypeApp || !bytes.Equal(f.Payload, payload) {
 		t.Fatalf("unexpected frame after PONG burst: %+v", f)
 	}
 }
@@ -535,14 +533,14 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 			s := startServer(t, WithLimits(limits))
 			old, ok, app := s.openPeer(t)
 			codec, _ := wire.NewDataCodec(limits.MaxPlain, wire.None)
-			body, _ := codec.EncodeBody([]byte{11})
+			packet, _ := codec.NewDataPacket(1, 0, []byte{11})
 			if err := app.Session.(session.BatchSender).SendBatch(s.ctx, [][]byte{{21}, {22}}); err != nil {
 				t.Fatal(err)
 			}
 			until(t, func() bool { return app.Stats().Inflight == 2 })
 			var peerRx uint64
 			if tc.delivered {
-				if err := old.WriteData(s.ctx, body, 1, 0); err != nil {
+				if err := old.WritePacket(s.ctx, packet); err != nil {
 					t.Fatal(err)
 				}
 				until(t, func() bool { return app.Stats().Received == 1 })
@@ -551,16 +549,16 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if f.Control.Kind == wire.Data {
-						peerRx = f.Message.Seq
-						if peerRx != 1 || !bytes.Equal(f.Message.Payload, []byte{21}) {
-							t.Fatal(f.Message)
+					if f.Type == wire.TypeApp {
+						peerRx = f.Seq
+						if peerRx != 1 || !bytes.Equal(f.Payload, []byte{21}) {
+							t.Fatal(f)
 						}
 					}
 				}
 			}
 			if tc.acked {
-				s.send(t, old, wire.Control{Kind: wire.Ping, PingID: 1, Ack: peerRx})
+				s.send(t, old, wire.NewPingPacket(1, peerRx))
 				until(t, func() bool { return app.Stats().Acked == 1 })
 			}
 			old.Close()
@@ -569,37 +567,34 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 				t.Fatal(err)
 			}
 			next := s.dial(t)
-			req := resumeRequest(ok)
-			req.Ack = peerRx
-			req.TxTried = 1
-			s.send(t, next, req)
+			sid, token := ok.Credentials()
+			s.send(t, next, wire.NewResumePacket(sid, token, peerRx, 0, 1))
 			reply := s.read(t, next, wire.ResumeOK)
-			if reply.Ack != peerRx || reply.TxTried != 2 {
+			_, serverEnd := reply.SendProgress()
+			if reply.Ack != peerRx || serverEnd != 2 {
 				t.Fatal("incorrect frozen watermarks")
 			}
 			if !tc.delivered {
-				if err := next.WriteData(s.ctx, body, 1, peerRx); err != nil {
-					t.Fatal(err)
-				}
+				packet.Ack = peerRx
+				s.send(t, next, packet)
 			}
 			first, err := app.receive(s.ctx)
 			if err != nil || !bytes.Equal(first, []byte{11}) {
 				t.Fatal(first, err)
 			}
 			for peerRx < 3 {
-				if peerRx == reply.TxTried {
+				if peerRx == serverEnd {
 					// 1、2 在握手中补发，3 在 READY_OK 之后首发。
-					s.commit(t, next, reply, req.TxTried)
+					s.commit(t, next, reply, 1)
 				}
 				frame, err := next.ReadActive(s.ctx, codec)
 				peerRx++
-				if err != nil || frame.Control.Kind != wire.Data || frame.Message.Seq != peerRx || !bytes.Equal(frame.Message.Payload, []byte{20 + byte(peerRx)}) {
-					t.Fatal("premature, duplicate or missing message", frame.Message, peerRx, err)
+				if err != nil || frame.Type != wire.TypeApp || frame.Seq != peerRx || !bytes.Equal(frame.Payload, []byte{20 + byte(peerRx)}) {
+					t.Fatal("premature, duplicate or missing message", frame, peerRx, err)
 				}
 			}
-			if err := next.WriteData(s.ctx, body, 2, peerRx); err != nil {
-				t.Fatal(err)
-			}
+			packet.Seq, packet.Ack = 2, peerRx
+			s.send(t, next, packet)
 			second, err := app.receive(s.ctx)
 			if err != nil || !bytes.Equal(second, []byte{11}) {
 				t.Fatal(second, err)
@@ -620,7 +615,7 @@ func TestShutdownDeadlineRejectsSendersAndRevokes(t *testing.T) {
 	// 消息在首次写出前就已离开待发队列，无需等待 ACK。
 	// 暂不回复 CLOSE_OK，让停服流程继续等待关闭握手。
 	codec, _ := wire.NewDataCodec(l.MaxPlain, wire.None)
-	if f, err := raw.ReadActive(s.ctx, codec); err != nil || f.Message.Seq != 1 {
+	if f, err := raw.ReadActive(s.ctx, codec); err != nil || f.Seq != 1 {
 		t.Fatal(f, err)
 	}
 	drain, cancel := context.WithCancel(s.ctx)
@@ -656,9 +651,9 @@ func TestShutdownDeadlineRejectsSendersAndRevokes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if f.Control.Kind == wire.Close {
-			if f.Control.Reason != session.Shutdown {
-				t.Fatal(f.Control.Reason)
+		if f.MsgID == wire.Close {
+			if f.Reason() != session.Shutdown {
+				t.Fatal(f.Reason())
 			}
 			break
 		}

@@ -14,19 +14,20 @@ func (c *Client) open(ctx context.Context, b *protocol.Binding, l *logicalSessio
 	if err != nil {
 		return err
 	}
-	if err := b.WriteControl(ctx, wire.Control{Kind: wire.Open}); err != nil {
+	if err := b.WritePacket(ctx, wire.NewOpenPacket()); err != nil {
 		return err
 	}
 	opened, err := response(ctx, b, wire.OpenOK)
 	if err != nil {
 		return err
 	}
-	e, err := protocol.NewEngine(opened.SID, c.limits, codec)
+	sid, token := opened.Credentials()
+	e, err := protocol.NewEngine(sid, c.limits, codec)
 	if err != nil {
 		return err
 	}
 	e.SetLogger(c.logger)
-	l.token, l.offer = opened.Token, b.Offer
+	l.token, l.offer = token, b.Offer
 	l.events = e.Subscribe(nil)
 	l.notified = l.events.Started()
 	c.mu.Lock()
@@ -38,14 +39,14 @@ func (c *Client) open(ctx context.Context, b *protocol.Binding, l *logicalSessio
 		}
 	}()
 
-	if err := b.WriteControl(ctx, wire.Control{Kind: wire.Ready, Epoch: 1}); err != nil {
+	if err := b.WritePacket(ctx, wire.NewReadyPacket(1, 0)); err != nil {
 		return err
 	}
 	ok, err := response(ctx, b, wire.ReadyOK)
 	if err != nil {
 		return err
 	}
-	if ok.Epoch != 1 || ok.Ack != 0 {
+	if ok.Epoch() != 1 || ok.Ack != 0 {
 		return session.ProtocolError
 	}
 	if err := ctx.Err(); err != nil {

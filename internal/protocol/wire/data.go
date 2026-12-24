@@ -1,25 +1,35 @@
-// Package wire 负责编码和校验 we-net 的明文协议帧。
 package wire
 
 import (
 	"encoding/binary"
 	"errors"
-	"slices"
 
 	"github.com/invokerw/we-net/session"
 )
 
-const (
-	headerSize      = 18
-	gcmTagSize      = 16
-	MaxPlain        = 65535 - gcmTagSize - headerSize
-	DefaultMaxPlain = 8 * 1024
+// Data 是 Session.Send 发送原始业务载荷时使用的 MsgID。
+const Data uint16 = 0
 
-	kindData             = 0x10
-	uncompressed         = 0x00
-	compressed           = 0x01
-	compressionThreshold = 512
-)
+const compressionThreshold = 512
+
+// NewAppPacket 构造未压缩的业务包，Payload 引用调用方的载荷。
+func NewAppPacket(seq, ack uint64, msgID uint16, payload []byte) Packet {
+	return Packet{Type: TypeApp, MsgID: msgID, Seq: seq, Ack: ack, Payload: payload}
+}
+
+func (p Packet) validAppPayload() bool {
+	if len(p.Payload) > MaxPlain {
+		return false
+	}
+	if p.Flags&FlagCompressed == 0 {
+		return true
+	}
+	if len(p.Payload) <= 2 {
+		return false
+	}
+	n := binary.BigEndian.Uint16(p.Payload)
+	return n > 0 && n <= MaxPlain
+}
 
 // Compression 指定会话允许的 DATA 压缩算法，每条消息是否压缩由编码器决定。
 type Compression uint8
@@ -28,8 +38,6 @@ const (
 	None Compression = iota
 	LZ4
 )
-
-var ErrInvalidFrame = errors.New("wire: invalid frame")
 
 // DataCodec 保存编解码参数，这些参数在整个逻辑会话期间保持不变。
 type DataCodec struct {
@@ -50,81 +58,49 @@ func NewDataCodec(maxPlain int, compression Compression) (*DataCodec, error) {
 
 func (c *DataCodec) MaxPlain() int { return c.maxPlain }
 
-// DataBody 是本次写入的 DATA 帧体，组帧时再填入序号和 ACK。
-type DataBody struct {
-	flags byte
-	body  []byte
-}
-
-// EncodeBody 只读访问原始载荷。未压缩时直接引用载荷，组帧前调用方须保持其内容不变。
-func (c *DataCodec) EncodeBody(payload []byte) (DataBody, error) {
-	if len(payload) > c.maxPlain {
-		return DataBody{}, session.ErrTooLarge
+// NewDataPacket 按本次写入的参数构造 DATA。未压缩时引用原载荷，调用方须保持其内容不变直到编码完成。
+func (c *DataCodec) NewDataPacket(seq, ack uint64, payload []byte) (Packet, error) {
+	if seq == 0 {
+		return Packet{}, ErrInvalidFrame
 	}
-	data := DataBody{flags: uncompressed, body: payload}
+	if len(payload) > c.maxPlain {
+		return Packet{}, session.ErrTooLarge
+	}
+	p := NewAppPacket(seq, ack, Data, payload)
 	if c.compression == LZ4 && len(payload) >= compressionThreshold {
 		body, err := compressLZ4(payload)
 		if err != nil {
-			return DataBody{}, err
+			return Packet{}, err
 		}
 		if body != nil {
-			data.flags, data.body = compressed, body
+			p.Flags, p.Payload = FlagCompressed, body
 		}
 	}
-	return data, nil
+	return p, nil
 }
 
-// AppendFrame 将帧头和帧体追加到 dst。
-func (d DataBody) AppendFrame(dst []byte, seq, ack uint64) ([]byte, error) {
-	if seq == 0 {
-		return dst, ErrInvalidFrame
+// DecodeData 按会话参数还原 DATA。成功时载荷由接收方独占，失败时不返回序号或 ACK。
+func (c *DataCodec) DecodeData(p Packet) (Packet, error) {
+	if p.Type != TypeApp || p.Validate() != nil {
+		return Packet{}, ErrInvalidFrame
 	}
-	dst = slices.Grow(dst, headerSize+len(d.body))
-	dst = appendHeader(dst, kindData, d.flags, seq, ack)
-	return append(dst, d.body...), nil
-}
-
-// Received 保存从 DATA 帧解码得到的消息序号和业务载荷。
-type Received struct {
-	Seq     uint64
-	Payload []byte
-}
-
-// Decode 校验解密后的完整 DATA 帧，通过后才返回其中的 ACK。
-// 返回的载荷归调用方所有，与 frame 不共享存储空间。
-func (c *DataCodec) Decode(frame []byte) (Received, uint64, error) {
-	if len(frame) < headerSize || len(frame) > headerSize+MaxPlain || frame[0] != kindData {
-		return Received{}, 0, ErrInvalidFrame
-	}
-	seq := binary.BigEndian.Uint64(frame[2:10])
-	if seq == 0 {
-		return Received{}, 0, ErrInvalidFrame
-	}
-
-	body := frame[headerSize:]
-	var payload []byte
-	switch frame[1] {
-	case uncompressed:
+	body := p.Payload
+	if p.Flags&FlagCompressed == 0 {
 		if len(body) > c.maxPlain {
-			return Received{}, 0, ErrInvalidFrame
+			return Packet{}, ErrInvalidFrame
 		}
-		payload = make([]byte, len(body))
-		copy(payload, body)
-	case compressed:
-		if c.compression != LZ4 || len(body) < 2 {
-			return Received{}, 0, ErrInvalidFrame
-		}
-		plainLen := int(binary.BigEndian.Uint16(body))
-		if plainLen == 0 || plainLen > c.maxPlain {
-			return Received{}, 0, ErrInvalidFrame
-		}
-		var err error
-		payload, err = decompressLZ4(body[2:], plainLen)
-		if err != nil {
-			return Received{}, 0, err
-		}
-	default:
-		return Received{}, 0, ErrInvalidFrame
+		p.Payload = make([]byte, len(body))
+		copy(p.Payload, body)
+		return p, nil
 	}
-	return Received{Seq: seq, Payload: payload}, binary.BigEndian.Uint64(frame[10:18]), nil
+	plainLen := int(binary.BigEndian.Uint16(body))
+	if c.compression != LZ4 || plainLen > c.maxPlain {
+		return Packet{}, ErrInvalidFrame
+	}
+	payload, err := decompressLZ4(body[2:], plainLen)
+	if err != nil {
+		return Packet{}, err
+	}
+	p.Flags, p.Payload = 0, payload
+	return p, nil
 }

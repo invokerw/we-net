@@ -869,7 +869,7 @@ func TestShutdownBeforeConnectReturns(t *testing.T) {
 	defer cancel()
 	atReady, sendReady := make(chan struct{}), make(chan struct{})
 	relay := startRelay(t, a.endpoints["tcp"], key, func(linkCtx context.Context, f traceFrame, _ []byte) bool {
-		if f.link == 1 && f.up && f.kind == wire.Ready {
+		if f.link == 1 && f.up && f.msgID == wire.Ready {
 			close(atReady)
 			select {
 			case <-sendReady:
@@ -933,12 +933,12 @@ func TestKCPDeliversCandidateRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = b.WriteControl(ctx, wire.Control{Kind: wire.Resume, SID: session.ID{1}}); err != nil {
+	if err = b.WritePacket(ctx, wire.NewResumePacket(session.ID{1}, [32]byte{}, 0, 0, 0)); err != nil {
 		t.Fatal(err)
 	}
 	reply, err := b.ReadCandidate(ctx, wire.Reject)
-	if err != nil || reply.Reason != session.SessionGone {
-		t.Fatal(reply.Reason, err)
+	if err != nil || reply.Reason() != session.SessionGone {
+		t.Fatal(reply, err)
 	}
 }
 
@@ -1170,14 +1170,14 @@ type crossedCloseLink struct {
 
 func (l *crossedCloseLink) ReadRecord(ctx context.Context) ([]byte, error) {
 	p, err := l.Link.ReadRecord(ctx)
-	if err == nil && len(p) != 0 && wire.Kind(p[0]) == wire.Close {
+	if err == nil && isCloseRecord(p) {
 		close(l.remote)
 	}
 	return p, err
 }
 
 func (l *crossedCloseLink) WriteRecord(ctx context.Context, p []byte) error {
-	if len(p) != 0 && wire.Kind(p[0]) == wire.Close {
+	if isCloseRecord(p) {
 		close(l.local)
 		select {
 		case <-l.remote:
@@ -1225,7 +1225,7 @@ func TestKCPSimultaneousClose(t *testing.T) {
 func TestLostCloseHandshake(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		drop wire.Kind
+		drop uint16
 		want error
 	}{{"CLOSE", wire.Close, nil}, {"CLOSE_OK", wire.CloseOK, session.SessionGone}} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1238,7 +1238,7 @@ func TestLostCloseHandshake(t *testing.T) {
 			svc := startKeyedService(t, key, tcp.New())
 			lost := make(chan struct{})
 			r := startRelay(t, svc.endpoints["tcp"], key, func(_ context.Context, f traceFrame, _ []byte) bool {
-				if f.link == 1 && f.kind == tc.drop {
+				if f.link == 1 && f.msgID == tc.drop {
 					close(lost)
 					return false
 				}
@@ -1346,12 +1346,12 @@ func TestServerControlsBothDirections(t *testing.T) {
 				}
 			}
 			for _, up := range []bool{true, false} {
-				kind := wire.CloseOK
+				msgID := wire.CloseOK
 				if up {
-					kind = wire.Close
+					msgID = wire.Close
 				}
-				if frames := relay.observed(1, up, kind); len(frames) != 1 || frames[0].ack != 1 {
-					t.Fatalf("unexpected closing frames %x: %+v", kind, frames)
+				if frames := relay.observed(1, up, msgID); len(frames) != 1 || frames[0].ack != 1 {
+					t.Fatalf("unexpected closing frames %x: %+v", msgID, frames)
 				}
 			}
 		})

@@ -1,6 +1,6 @@
 # OPEN 与 RESUME 握手实现
 
-**链路协商后只分流一次。** `open` 和 `resume` 各自完成请求应答、READY 交换、提交和失败清理。两条路径都遵循 [we-net/10](handshake-v10.md)。
+**链路协商后只分流一次。** `open` 和 `resume` 各自完成请求应答、READY 交换、提交和失败清理。在 [we-net/11](handshake-v11.md) 中，`ReadCandidate` 先校验 `TypeSession` 和允许的 `MsgID`，服务端再按 `req.MsgID` 选择 `Open` 或 `Resume`。
 
 ## 入口
 
