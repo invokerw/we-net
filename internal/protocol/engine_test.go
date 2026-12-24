@@ -140,26 +140,31 @@ func testEngine(t testing.TB, l session.Limits, compression wire.Compression) *E
 	}
 	return e
 }
-func startTap(t *testing.T, e *Engine, p *tapLink, peerRx uint64) wire.Control {
+
+func commitTestLink(t testing.TB, e *Engine, link ActiveLink, epoch uint64, peer Cursors) {
 	t.Helper()
-	local := e.Ready(wire.Ready, 1)
-	peer := wire.Control{Kind: wire.ReadyOK, Epoch: 1, Ack: peerRx}
-	if err := e.Commit(p, peer, local, time.Time{}); err != nil {
+	prepared, err := e.Prepare(epoch, peer)
+	if err != nil {
 		t.Fatal(err)
 	}
-	synctest.Wait()
-	return local
+	if err := e.Commit(link, prepared); err != nil {
+		t.Fatal(err)
+	}
 }
 
-func resumeTap(t *testing.T, e *Engine, p *tapLink, epoch, peerRx, peerEnd uint64) {
+func startTap(t *testing.T, e *Engine, p ActiveLink) {
 	t.Helper()
-	if _, err := e.Reserve(wire.Control{Ack: peerRx, TxTried: peerEnd}); err != nil {
+	commitTestLink(t, e, p, 1, Cursors{})
+	synctest.Wait()
+}
+
+func resumeTap(t *testing.T, e *Engine, p ActiveLink, epoch, peerRx, peerEnd uint64) {
+	t.Helper()
+	peer := Cursors{Rx: peerRx, TxTried: peerEnd}
+	if _, err := e.Reserve(peer); err != nil {
 		t.Fatal(err)
 	}
-	peer := wire.Control{Kind: wire.ReadyOK, Epoch: epoch, Ack: peerRx, ReplayEnd: peerEnd}
-	if err := e.Commit(p, peer, e.Ready(wire.Ready, epoch), time.Time{}); err != nil {
-		t.Fatal(err)
-	}
+	commitTestLink(t, e, p, epoch, peer)
 	synctest.Wait()
 }
 
@@ -204,15 +209,17 @@ func TestRecoveryEventsWaitForOnOpen(t *testing.T) {
 		events := e.Subscribe(nil)
 		h.openGate = ready
 		go events.Run(e.Session(), h)
-		startTap(t, e, newTap(), 0)
+		startTap(t, e, newTap())
 		e.Detach()
-		for range 3 {
-			if _, err := e.Reserve(wire.Control{}); err != nil {
+		for epoch := uint64(2); epoch < 5; epoch++ {
+			if _, err := e.Reserve(Cursors{}); err != nil {
 				t.Fatal(err)
 			}
-			e.Abandon(io.ErrUnexpectedEOF)
+			if _, err := e.Prepare(epoch, Cursors{}); err != nil {
+				t.Fatal(err)
+			}
 		}
-		resumeTap(t, e, newTap(), 2, 0, 0)
+		resumeTap(t, e, newTap(), 5, 0, 0)
 		e.Stop(session.Shutdown)
 		synctest.Wait()
 		if len(h.events) != 0 {
@@ -233,7 +240,7 @@ func TestContinuousWritesWithoutACK(t *testing.T) {
 		e := testEngine(t, l, wire.None)
 		defer e.Close(t.Context())
 		p := newTap()
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		for seq := uint64(1); seq <= 70; seq++ {
 			if first, err := e.TrySend([]byte{byte(seq)}); err != nil || first != seq {
 				t.Fatal(first, err)
@@ -273,7 +280,7 @@ func TestBlockedWritesDoNotBlockOtherSessions(t *testing.T) {
 			defer slow.Detach()
 			link := newTap()
 			link.gate = make(chan struct{})
-			startTap(t, slow, link, 0)
+			startTap(t, slow, link)
 			if _, err := slow.TrySend(nil); err != nil {
 				t.Fatal(err)
 			}
@@ -283,7 +290,7 @@ func TestBlockedWritesDoNotBlockOtherSessions(t *testing.T) {
 		e := testEngine(t, session.DefaultLimits(), wire.None)
 		defer e.Close(t.Context())
 		p := newTap()
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		if _, err := e.TrySend(nil); err != nil {
 			t.Fatal(err)
 		}
@@ -295,7 +302,7 @@ func TestBlockedWritesDoNotBlockOtherSessions(t *testing.T) {
 	})
 }
 
-func TestServerReadyOKPrecedesQueuedData(t *testing.T) {
+func TestOpenCommitStartsQueuedData(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := testEngine(t, session.DefaultLimits(), wire.None)
 		defer e.Close(t.Context())
@@ -303,17 +310,16 @@ func TestServerReadyOKPrecedesQueuedData(t *testing.T) {
 		if _, err := e.TrySend([]byte{1}); err != nil {
 			t.Fatal(err)
 		}
-		local := e.Ready(wire.ReadyOK, 1)
-		peer := wire.Control{Kind: wire.Ready, Epoch: 1}
-		if err := e.Commit(p, peer, local, time.Now().Add(time.Second)); err != nil {
+		prepared, err := e.Prepare(1, Cursors{})
+		if err != nil || e.State() != session.StateOpening || e.active != nil || e.running != 0 {
+			t.Fatal(err, e.Stats())
+		}
+		if err := e.Commit(p, prepared); err != nil {
 			t.Fatal(err)
 		}
-		// 不等调度，提交绑定后立刻追加 DATA。两条 DATA 都必须排在握手首帧之后。
+		// 提交绑定后立刻追加 DATA。引擎只写活动帧，按入队顺序发出两条消息。
 		if _, err := e.TrySend([]byte{2}); err != nil {
 			t.Fatal(err)
-		}
-		if f := p.want(t, wire.ReadyOK, 0, 0, 0); f.Control != local {
-			t.Fatal(f)
 		}
 		p.want(t, wire.Data, 1, 0, 0)
 		p.want(t, wire.Data, 2, 0, 0)
@@ -329,7 +335,7 @@ func TestWriteChannelPreservesDataAndControlOrder(t *testing.T) {
 		defer e.Close(t.Context())
 		p := newTap()
 		p.gate = make(chan struct{})
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		if _, err := e.TrySend([]byte{1}); err != nil {
 			t.Fatal(err)
 		}
@@ -366,7 +372,7 @@ func TestDataGapDiscardsWholeFrameAndResumes(t *testing.T) {
 			return nil
 		}})
 		p := newTap()
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		if _, err := e.TrySend(nil); err != nil {
 			t.Fatal(err)
 		}
@@ -404,7 +410,7 @@ func TestOrderedReceiveAndPiggybackACK(t *testing.T) {
 		e := testEngine(t, session.DefaultLimits(), wire.None)
 		defer e.Close(t.Context())
 		p := newTap()
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		for seq := uint64(1); seq <= 40; seq++ {
 			p.data(seq, nil)
 		}
@@ -419,8 +425,9 @@ func TestOrderedReceiveAndPiggybackACK(t *testing.T) {
 			t.Fatal(e.State(), e.Stats())
 		}
 		p = newTap()
-		if ready := startTap(t, e, p, 0); ready.Ack != 40 || ready.Flags != 0 {
-			t.Fatal(ready)
+		resumeTap(t, e, p, 2, 0, 43)
+		if cur := e.Cursors(); cur.Rx != 40 {
+			t.Fatal(cur)
 		}
 		for seq := uint64(41); seq <= 43; seq++ {
 			p.data(seq, nil)
@@ -440,21 +447,30 @@ func TestOrderedReceiveAndPiggybackACK(t *testing.T) {
 				t.Fatal(i, m)
 			}
 		}
-		// 双向 DATA 在下一次心跳前互相确认。
-		p.data(44, nil)
-		if _, err = e.Send(t.Context(), nil); err != nil {
+	})
+}
+
+// 双向 DATA 在下一次心跳前互相确认。
+func TestBidirectionalDataCarriesACK(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := testEngine(t, session.DefaultLimits(), wire.None)
+		defer e.Close(t.Context())
+		p := newTap()
+		startTap(t, e, p)
+		p.data(1, nil)
+		if _, err := e.Send(t.Context(), nil); err != nil {
 			t.Fatal(err)
 		}
-		p.want(t, wire.Data, 1, 44, 0)
-		p.in <- ActiveFrame{Control: wire.Control{Kind: wire.Data, Ack: 1}, Message: wire.Received{Seq: 45}}
+		p.want(t, wire.Data, 1, 1, 0)
+		p.in <- ActiveFrame{Control: wire.Control{Kind: wire.Data, Ack: 1}, Message: wire.Received{Seq: 2}}
 		synctest.Wait()
-		if s := e.Stats(); s.Acked != 1 || s.Received != 45 {
+		if s := e.Stats(); s.Acked != 1 || s.Received != 2 {
 			t.Fatal(s)
 		}
 		time.Sleep(probeInterval - time.Nanosecond)
 		p.quiet(t)
 		time.Sleep(time.Nanosecond)
-		p.replyToPing(t, 45, 1)
+		p.replyToPing(t, 2, 1)
 	})
 }
 
@@ -465,7 +481,7 @@ func TestReceiveWatermarksAndOwnership(t *testing.T) {
 		e := testEngine(t, l, wire.None)
 		defer e.Close(t.Context())
 		p := newTap()
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		sizes := []int{1, 1, 2, 1, 3}
 		for i, size := range sizes {
 			p.data(uint64(i+1), make([]byte, size))
@@ -513,7 +529,7 @@ func TestOneWayWritesDoNotPostponeProbe(t *testing.T) {
 		e := testEngine(t, session.DefaultLimits(), wire.None)
 		defer e.Close(t.Context())
 		p := newTap()
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		// 每半个心跳周期写一条，丢弃第一次心跳的应答。
 		for seq := uint64(1); seq <= 4; seq++ {
 			if _, err := e.TrySend([]byte{byte(seq)}); err != nil {
@@ -543,7 +559,7 @@ func TestStatsDoesNotTriggerPing(t *testing.T) {
 		e := testEngine(t, session.DefaultLimits(), wire.None)
 		defer e.Close(t.Context())
 		p := newTap()
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		if _, err := e.TrySend(nil); err != nil {
 			t.Fatal(err)
 		}
@@ -568,7 +584,7 @@ func TestHeartbeatTimeoutAndGenerationFence(t *testing.T) {
 		e := testEngine(t, session.DefaultLimits(), wire.None)
 		defer e.Close(t.Context())
 		p := newTap()
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		old := e.active
 		if _, err := e.Send(t.Context(), nil); err != nil {
 			t.Fatal(err)
@@ -591,12 +607,13 @@ func TestHeartbeatTimeoutAndGenerationFence(t *testing.T) {
 			t.Fatal(e.State(), e.Cursors())
 		}
 		p = newTap()
-		startTap(t, e, p, 0)
+		resumeTap(t, e, p, 2, 0, 0)
 		if e.acceptFrame(old, ActiveFrame{Control: wire.Control{Kind: wire.Pong, Ack: 1}}) || e.Stats().Acked != 0 {
 			t.Fatal("stale ACK committed")
 		}
 		e.disconnect(old, context.Canceled)
 		p.want(t, wire.Data, 1, 0, 0)
+		p.want(t, wire.ResumeDone, 0, 0, 0)
 		time.Sleep(probeInterval)
 		ping := p.want(t, wire.Ping, 0, 0, 0)
 		time.Sleep(30 * time.Millisecond)
@@ -604,6 +621,7 @@ func TestHeartbeatTimeoutAndGenerationFence(t *testing.T) {
 		if s := e.Stats(); s.RTT != 30*time.Millisecond || s.Acked != 1 {
 			t.Fatal(s)
 		}
+		p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2, Ack: 1})
 		p.quiet(t)
 		if _, err := e.Send(t.Context(), nil); err != nil {
 			t.Fatal(err)
@@ -626,8 +644,8 @@ func TestIndependentReceiveAndRebind(t *testing.T) {
 		b := testEngine(t, l, wire.None)
 		defer b.Close(t.Context())
 		pa, pb := newTap(), newTap()
-		startTap(t, a, pa, 0)
-		startTap(t, b, pb, 0)
+		startTap(t, a, pa)
+		startTap(t, b, pb)
 		pa.data(1, make([]byte, 4))
 		pa.quiet(t)
 		pb.data(1, make([]byte, 4))
@@ -639,8 +657,9 @@ func TestIndependentReceiveAndRebind(t *testing.T) {
 		pa.quiet(t)
 		a.Detach()
 		pa = newTap()
-		if ready := startTap(t, a, pa, 0); ready.Ack != 1 || ready.Flags != 0 {
-			t.Fatal(ready)
+		resumeTap(t, a, pa, 2, 0, 2)
+		if cur := a.Cursors(); cur.Rx != 1 {
+			t.Fatal(cur)
 		}
 		pa.quiet(t)
 		if _, err := a.Recv(t.Context()); err != nil {
@@ -659,7 +678,7 @@ func TestServerSelectedSendCompression(t *testing.T) {
 			e := testEngine(t, session.DefaultLimits(), compression)
 			defer e.Close(t.Context())
 			p := newTap()
-			startTap(t, e, p, 0)
+			startTap(t, e, p)
 			payload := bytes.Repeat([]byte{'a'}, 1024)
 			s := e.Session()
 			if err := s.Send(t.Context(), payload); err != nil {
@@ -714,7 +733,7 @@ func TestSendBufBytesWithCompressedReplay(t *testing.T) {
 			}
 		}
 		first := newTap()
-		startTap(t, e, first, 0)
+		startTap(t, e, first)
 		checkWrite(first, 0)
 		first.data(1, nil)
 		e.Detach()
@@ -778,7 +797,7 @@ func TestBatchTransactionsAndCloseWaiters(t *testing.T) {
 		}
 		p := newTap()
 		p.gate = make(chan struct{}, 2)
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		p.want(t, wire.Data, 1, 0, 0)
 		if seq, err := e.Send(ctx, nil); err != nil || seq != 2 {
 			t.Fatal(seq, err)
@@ -838,7 +857,7 @@ func TestFutureACKRejectsWholeFrame(t *testing.T) {
 			e := testEngine(t, session.DefaultLimits(), wire.None)
 			defer e.Close(t.Context())
 			p := newTap()
-			startTap(t, e, p, 0)
+			startTap(t, e, p)
 			if _, err := e.Send(t.Context(), nil); err != nil {
 				t.Fatal(err)
 			}
@@ -885,7 +904,7 @@ func TestReceiveCapacity(t *testing.T) {
 				e := testEngine(t, l, wire.None)
 				defer e.Close(t.Context())
 				p := newTap()
-				startTap(t, e, p, 0)
+				startTap(t, e, p)
 				for i, size := range tc.sizes {
 					p.data(uint64(i+1), make([]byte, size))
 				}
@@ -924,9 +943,7 @@ func TestFailedWriteAndOfflineQueue(t *testing.T) {
 		e := testEngine(t, session.DefaultLimits(), wire.None)
 		defer e.Close(t.Context())
 		p := failingWrite{newTap()}
-		if err := e.Activate(p, 0); err != nil {
-			t.Fatal(err)
-		}
+		startTap(t, e, p)
 		p.quiet(t)
 		if _, err := e.SendBatch(t.Context(), messages(2, 3)); err != nil {
 			t.Fatal(err)
@@ -939,7 +956,9 @@ func TestFailedWriteAndOfflineQueue(t *testing.T) {
 			t.Fatal(seq, err)
 		}
 		next := newTap()
-		startTap(t, e, next, 1)
+		resumeTap(t, e, next, 2, 1, 0)
+		next.want(t, wire.ResumeDone, 0, 0, 0)
+		next.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2, Ack: 1})
 		next.want(t, wire.Data, 2, 0, 0)
 		next.want(t, wire.Data, 3, 0, 0)
 		next.pong(3)
@@ -993,7 +1012,7 @@ func TestCloseInterruptsBlockedWrite(t *testing.T) {
 		e := testEngine(t, l, wire.None)
 		p := newTap()
 		p.gate = make(chan struct{})
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		if _, err := e.SendBatch(t.Context(), messages(2, 8)); err != nil {
 			t.Fatal(err)
 		}
@@ -1031,7 +1050,7 @@ func TestRollingReplayStorage(t *testing.T) {
 		e := testEngine(t, l, wire.None)
 		defer e.Close(t.Context())
 		p := newTap()
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		for seq := uint64(1); seq <= 7; seq++ {
 			payload := bytes.Repeat([]byte{byte(seq)}, 4)
 			if n, err := e.TrySend(payload); n != seq || err != nil {
@@ -1071,7 +1090,7 @@ func TestRollingReplayStorage(t *testing.T) {
 		if e.tx.floor != 10 || e.Stats().SendBufBytes != 5 || e.Stats().Acked != 7 {
 			t.Fatal(e.tx.floor, e.Stats())
 		}
-		if _, err := e.Reserve(wire.Control{Ack: 9}); err != session.CursorMismatch {
+		if _, err := e.Reserve(Cursors{Rx: 9}); err != session.CursorMismatch {
 			t.Fatal(err)
 		}
 		p = newTap()
@@ -1101,7 +1120,7 @@ func TestAckProgressAcrossHistoryOverwrite(t *testing.T) {
 		e := testEngine(t, l, wire.None)
 		defer e.Close(t.Context())
 		p := newTap()
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		if _, err := e.SendBatch(t.Context(), messages(4, 1)); err != nil {
 			t.Fatal(err)
 		}
@@ -1115,17 +1134,20 @@ func TestAckProgressAcrossHistoryOverwrite(t *testing.T) {
 			t.Fatal(s, e.tx.floor)
 		}
 		e.Detach()
-		if _, err := e.Reserve(wire.Control{Ack: 1}); err != session.CursorMismatch {
+		if _, err := e.Reserve(Cursors{Rx: 1}); err != session.CursorMismatch {
 			t.Fatal(err)
 		}
-		cur, err := e.Reserve(wire.Control{Ack: 3})
+		cur, err := e.Reserve(Cursors{Rx: 3})
 		if err != nil || cur.TxAck != 1 || e.Cursors() != cur {
 			t.Fatal(cur, err)
 		}
 		// 提交绑定才采纳新的对端游标。第 3 条仍在历史中，只补发第 4 条。
 		p = newTap()
-		peer := wire.Control{Kind: wire.ReadyOK, Epoch: 2, Ack: 3}
-		if err := e.Commit(p, peer, e.Ready(wire.Ready, 2), time.Time{}); err != nil {
+		prepared, err := e.Prepare(2, Cursors{Rx: 3})
+		if err != nil || e.Cursors() != cur {
+			t.Fatal(err, e.Cursors())
+		}
+		if err := e.Commit(p, prepared); err != nil {
 			t.Fatal(err)
 		}
 		p.want(t, wire.Data, 4, 0, 0)
@@ -1134,7 +1156,7 @@ func TestAckProgressAcrossHistoryOverwrite(t *testing.T) {
 			t.Fatal(s, e.Cursors())
 		}
 		// 即使历史完整，换链时对端的接收游标也不能低于已确认的序号。
-		if _, err := e.Reserve(wire.Control{Ack: 2}); err != session.CursorMismatch || e.State() != session.StateRecovering {
+		if _, err := e.Reserve(Cursors{Rx: 2}); err != session.CursorMismatch || e.State() != session.StateRecovering {
 			t.Fatal(err, e.State())
 		}
 		p.inject(wire.Control{Kind: wire.ResumeDone, Epoch: 2, Ack: 4})
@@ -1142,7 +1164,7 @@ func TestAckProgressAcrossHistoryOverwrite(t *testing.T) {
 			t.Fatal(s)
 		}
 		e.Detach()
-		if err := e.Activate(newTap(), 3); err != session.CursorMismatch {
+		if _, err := e.Prepare(3, Cursors{Rx: 3}); err != session.CursorMismatch {
 			t.Fatal(err)
 		}
 	})
@@ -1159,7 +1181,7 @@ func TestIndependentReplayCapacity(t *testing.T) {
 		if _, err := e.SendBatch(t.Context(), messages(tc.slots, 1)); err != nil {
 			t.Fatal(err)
 		}
-		e.Abandon(nil)
+		e.Detach()
 		if e.Stats().SendBufBytes != uint64(min(tc.history, tc.slots)) {
 			t.Fatal(tc, e.Stats())
 		}
@@ -1176,7 +1198,7 @@ func TestBlockedBatchLeavesHistoryUnchangedOnDetach(t *testing.T) {
 		for range 31 {
 			first.gate <- struct{}{}
 		}
-		startTap(t, e, first, 0)
+		startTap(t, e, first)
 		if _, err := e.SendBatch(t.Context(), messages(64, 1)); err != nil {
 			t.Fatal(err)
 		}
@@ -1222,19 +1244,20 @@ func TestOverflowRejectsOnlyNextInOrderDATA(t *testing.T) {
 			e := testEngine(t, l, wire.None)
 			defer e.Close(t.Context())
 			p := newTap()
-			startTap(t, e, p, 0)
+			startTap(t, e, p)
 			p.data(1, []byte{1})
 			p.data(1, nil)
 			p.quiet(t)
-			p.data(3, nil)
-			if e.State() != session.StateDetached || e.Stats().Duplicates != 1 {
+			if e.State() != session.StateActive || e.Stats().Duplicates != 1 {
 				t.Fatal(e.Stats())
 			}
-			p = newTap()
 			if replay {
+				p.data(3, nil)
+				if e.State() != session.StateDetached {
+					t.Fatal(e.Stats())
+				}
+				p = newTap()
 				resumeTap(t, e, p, 2, 0, 2)
-			} else {
-				startTap(t, e, p, 0)
 			}
 			p.data(2, []byte{2})
 			if f := p.want(t, wire.Close, 0, 1, 0); f.Reason != session.ReceiveQueueFull {
@@ -1246,7 +1269,7 @@ func TestOverflowRejectsOnlyNextInOrderDATA(t *testing.T) {
 			if _, err := e.Recv(t.Context()); err != session.ReceiveQueueFull {
 				t.Fatal(err)
 			}
-			if _, err := e.Reserve(wire.Control{TxTried: 2}); err != session.ReceiveQueueFull {
+			if _, err := e.Reserve(Cursors{TxTried: 2}); err != session.ReceiveQueueFull {
 				t.Fatal(err)
 			}
 		})
@@ -1257,7 +1280,7 @@ func TestShutdownCloseOKBeforeShortDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := testEngine(t, session.DefaultLimits(), wire.None)
 		p := newTap()
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		if _, err := e.TrySend(nil); err != nil {
 			t.Fatal(err)
 		}
@@ -1280,7 +1303,7 @@ func TestCloseFollowsLastWriteAndWaitsForCloseOK(t *testing.T) {
 		defer e.Close(t.Context())
 		p := newTap()
 		p.gate = make(chan struct{})
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		if _, err := e.SendBatch(t.Context(), messages(2, 3)); err != nil {
 			t.Fatal(err)
 		}
@@ -1317,7 +1340,7 @@ func TestSimultaneousClose(t *testing.T) {
 		defer e.Close(t.Context())
 		p := newTap()
 		p.gate = make(chan struct{})
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		p.data(1, []byte("peer"))
 		if _, err := e.SendBatch(t.Context(), messages(2, 3)); err != nil {
 			t.Fatal(err)
@@ -1360,7 +1383,7 @@ func TestDrainedDisconnectDoesNotResume(t *testing.T) {
 				e := testEngine(t, session.DefaultLimits(), wire.None)
 				defer e.Close(t.Context())
 				p := newTap()
-				startTap(t, e, p, 0)
+				startTap(t, e, p)
 				if _, err := e.TrySend(nil); err != nil {
 					t.Fatal(err)
 				}
@@ -1371,7 +1394,7 @@ func TestDrainedDisconnectDoesNotResume(t *testing.T) {
 				p.want(t, wire.Close, 0, 0, 0)
 				if name == "disconnect" {
 					e.Detach()
-				} else if _, err := e.Reserve(wire.Control{Ack: 1}); err != session.SessionGone {
+				} else if _, err := e.Reserve(Cursors{Rx: 1}); err != session.SessionGone {
 					t.Fatal(err)
 				}
 				if e.State() != session.StateClosed {
@@ -1392,7 +1415,7 @@ func TestCloseOKRequiresMatchingCloseAndFinalAck(t *testing.T) {
 				e := testEngine(t, session.DefaultLimits(), wire.None)
 				defer e.Close(t.Context())
 				p := newTap()
-				startTap(t, e, p, 0)
+				startTap(t, e, p)
 				if _, err := e.SendBatch(t.Context(), messages(2, 1)); err != nil {
 					t.Fatal(err)
 				}
@@ -1429,7 +1452,7 @@ func TestQueuedCloseRejectsEarlyCloseOK(t *testing.T) {
 		defer e.Close(t.Context())
 		p := newTap()
 		p.gate = make(chan struct{})
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		if _, err := e.TrySend(nil); err != nil {
 			t.Fatal(err)
 		}
@@ -1453,7 +1476,7 @@ func TestCloseOKDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := testEngine(t, session.DefaultLimits(), wire.None)
 		p := newTap()
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		done := make(chan error, 1)
@@ -1470,7 +1493,7 @@ func TestApplicationCloseDrainsAcrossResume(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := testEngine(t, session.DefaultLimits(), wire.None)
 		p := newTap()
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		s := e.Session()
 		if err := s.(session.BatchSender).SendBatch(t.Context(), [][]byte{{1}, {2}}); err != nil {
 			t.Fatal(err)
@@ -1516,7 +1539,7 @@ func TestApplicationCloseDeadline(t *testing.T) {
 		limits.SendMessages = 1
 		e := testEngine(t, limits, wire.None)
 		p := newTap()
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		s := e.Session()
 		p.gate = make(chan struct{})
 		if err := s.Send(t.Context(), nil); err != nil {
@@ -1553,7 +1576,7 @@ func TestEnqueueOverwritesHistoryWhileWriteBlocked(t *testing.T) {
 			defer e.Close(t.Context())
 			p := newTap()
 			p.gate = make(chan struct{})
-			startTap(t, e, p, 0)
+			startTap(t, e, p)
 			if _, err := e.TrySend([]byte{1}); err != nil {
 				t.Fatal(err)
 			}
@@ -1574,7 +1597,7 @@ func TestEnqueueOverwritesHistoryWhileWriteBlocked(t *testing.T) {
 			// 已被覆盖的 DATA 仍可确认。后续首发要捎带写出时的最新 ACK。
 			p.pong(1)
 			p.data(1, nil)
-			if _, err := e.Reserve(wire.Control{Ack: 1, TxTried: 1}); err != session.CursorMismatch || e.State() != session.StateActive {
+			if _, err := e.Reserve(Cursors{Rx: 1, TxTried: 1}); err != session.CursorMismatch || e.State() != session.StateActive {
 				t.Fatal(err, e.State())
 			}
 			if detach {
@@ -1582,7 +1605,7 @@ func TestEnqueueOverwritesHistoryWhileWriteBlocked(t *testing.T) {
 				if s := e.Stats(); s.SendBufBytes != 7 || s.Acked != 1 {
 					t.Fatal(s)
 				}
-				if err := e.Activate(newTap(), 1); err != session.CursorMismatch {
+				if _, err := e.Prepare(2, Cursors{Rx: 1, TxTried: 1}); err != session.CursorMismatch {
 					t.Fatal(err)
 				}
 				return
@@ -1615,7 +1638,7 @@ func TestPongBackpressureDoesNotBlockDrain(t *testing.T) {
 		defer e.Close(t.Context())
 		p := newTap()
 		p.gate = make(chan struct{})
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		if _, err := e.TrySend(nil); err != nil {
 			t.Fatal(err)
 		}
@@ -1650,7 +1673,7 @@ func TestWriteChannelReservesControlAndDataSlots(t *testing.T) {
 		defer e.Close(t.Context())
 		p := newTap()
 		p.gate = make(chan struct{})
-		startTap(t, e, p, 0)
+		startTap(t, e, p)
 		if _, err := e.TrySend(nil); err != nil {
 			t.Fatal(err)
 		}

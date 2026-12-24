@@ -252,14 +252,14 @@ func TestResumeTakeover(t *testing.T) {
 	one := s.read(t, repl, wire.ResumeOK)
 	s.reject(t, req, session.Busy)
 	_ = old.WriteControl(s.ctx, wire.Control{Kind: wire.Close, Reason: session.Normal})
-	if app.Stats().State != session.StateResuming {
+	if app.Stats().State != session.StateDetached {
 		t.Fatal("stale close changed state")
 	}
 	if err := app.Send(s.ctx, []byte{9}); err != nil {
 		t.Fatal(err)
 	}
 	repl.Close()
-	until(t, func() bool { return app.Stats().State == session.StateDetached })
+	until(t, func() bool { return s.Stats().HandshakesInFlight == 0 })
 	if app.ctx.Err() != nil {
 		t.Fatal("lost business context")
 	}
@@ -370,6 +370,7 @@ func TestOfflineGrowthKeepsOtherSessions(t *testing.T) {
 	repl := s.dial(t)
 	s.send(t, repl, resumeRequest(oa))
 	s.commit(t, repl, s.read(t, repl, wire.ResumeOK), 0, 0)
+	until(t, func() bool { return first.Stats().State == session.StateRecovering })
 	if v := s.Stats(); v.DetachedSessions != 1 || v.ActiveSessions != 1 || first.Stats().State != session.StateRecovering {
 		t.Fatal(v)
 	}

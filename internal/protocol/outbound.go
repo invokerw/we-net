@@ -1,9 +1,6 @@
 package protocol
 
 import (
-	"context"
-	"time"
-
 	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 )
@@ -30,6 +27,16 @@ func (b *activeBinding) queueRange(after, end uint64) {
 	for after < end {
 		after++
 		b.writeCh <- outbound{data: b.engine.tx.lookup(after)}
+	}
+}
+
+// queueReplay 接管握手保留的补发引用。握手期间被覆盖的条目只在写队列中计费。
+func (b *activeBinding) queueReplay(replay []*sendEntry) {
+	for _, item := range replay {
+		if item.seq <= b.engine.tx.floor {
+			b.queueOnlyBytes += uint64(len(item.payload))
+		}
+		b.writeCh <- outbound{data: item}
 	}
 }
 
@@ -74,7 +81,7 @@ func (b *activeBinding) writeData(item *sendEntry) error {
 }
 
 // 控制帧到达队首时通知 timerLoop。每个绑定只有一个写者，最多有一个请求等待答复。
-func (b *activeBinding) writeFrame(msg outbound, deadline time.Time) error {
+func (b *activeBinding) writeFrame(msg outbound) error {
 	if msg.data != nil {
 		return b.writeData(msg.data)
 	}
@@ -93,13 +100,7 @@ func (b *activeBinding) writeFrame(msg outbound, deadline time.Time) error {
 		return b.ctx.Err()
 	}
 
-	ctx := b.ctx
-	if f.Kind == wire.ReadyOK {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline)
-		defer cancel()
-	}
-	if err := b.link.WriteControl(ctx, *f); err != nil {
+	if err := b.link.WriteControl(b.ctx, *f); err != nil {
 		return err
 	}
 	if f.Kind == wire.ResumeDone {

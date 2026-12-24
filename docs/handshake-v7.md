@@ -45,7 +45,7 @@
 | `TrySend` 无可用槽位 | 立即返回 `session.ErrWouldBlock` |
 | `Active` 下 `Send` 或 `SendBatch` 缺少槽位 | 等待写协程取走消息、上下文结束、断线或会话关闭 |
 | 等待中的发送遇到断线 | 唤醒并返回 `session.ErrWouldBlock`，未入队的批次可在恢复后整批重试 |
-| `Detached`、`Resuming` 或 `Recovering` | 有空间可排队。空间不足立即返回 `session.ErrWouldBlock`，既不覆盖队首，也不等待回调自身推动恢复 |
+| 离线、恢复握手或补发期间 | 有空间可排队。空间不足立即返回 `session.ErrWouldBlock`，既不覆盖队首，也不等待回调自身推动恢复 |
 
 在 `OnMessage` 中需要保留回复时，可用 `TrySend`，将未入队的回复暂存到有上限的业务队列，稍后按序重试。处理好该消息后返回 `nil`。从 `OnMessage` 返回错误会结束会话。业务需要确认操作结果时，仍由游戏协议应答。
 
@@ -58,7 +58,7 @@
 | 当前状态 | 还有消息等待首次写出时的回调行为 |
 | --- | --- |
 | `Active` | 继续同步等待 ACK |
-| `Detached`、`Resuming` | 返回 `session.ErrWouldBlock`，后台继续排空 |
+| 离线或恢复握手期间 | 返回 `session.ErrWouldBlock`，后台继续排空 |
 | `Recovering` 且 `handled < peerReplayEnd` | 返回 `session.ErrWouldBlock`，让回调先完成 |
 | `Recovering` 且 `handled == peerReplayEnd` | 继续同步等待 ACK |
 

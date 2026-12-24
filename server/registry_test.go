@@ -27,10 +27,10 @@ func TestOfflineSendsAndExpiry(t *testing.T) {
 			}
 			defer e.Close(t.Context())
 			r.register(&entry{engine: e})
-			e.Abandon(nil)
+			e.Detach()
 			deadline := e.Status().Offline.Add(l.GracePeriod)
 			if phase == "resuming" {
-				if _, err := e.Reserve(wire.Control{}); err != nil {
+				if _, err := e.Reserve(protocol.Cursors{}); err != nil {
 					t.Fatal(err)
 				}
 			}

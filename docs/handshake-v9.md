@@ -35,7 +35,7 @@ CLOSE(Normal, ack=42) -----------------> 停止接收新发送
 
 `ReplayMessages` 决定发送历史保留最近入队的多少条 DATA。历史满后，新消息覆盖最早的条目。累计 ACK 只推进确认进度，已确认的消息仍计入 `SendBufBytes`，直到被覆盖或会话关闭。控制帧和 DATA 共用当前绑定的 FIFO 写队列。已交给写队列的 DATA 即使被历史覆盖，也会在这条链路上按序写出。
 
-换链时丢弃旧写队列。预留和提交绑定时均检查历史能否从对端的 `rx + 1` 连续覆盖到 `txLast`。本轮只补发到 `txTried`。双向 `RESUME_DONE` 完成后，若后续待首发消息已被覆盖，会话以 `CursorMismatch` 结束。见[发送状态机](design.md#61-发送)和[双向恢复验收](bidirectional-resume.md)。
+换链时丢弃旧写队列。客户端在发送 `READY` 前、服务端在发送 `READY_OK` 前，分别检查历史能否从对端的 `rx + 1` 连续覆盖到 `txLast`，并保留截至 `txTried` 的补发引用。服务端写出 `READY_OK`、客户端收到并校验该帧后，各自提交绑定，将补发引用交给新链路的写队列。双向 `RESUME_DONE` 完成后，若后续待首发消息已被覆盖，会话以 `CursorMismatch` 结束。见[发送状态机](design.md#61-发送)和[双向恢复验收](bidirectional-resume.md)。
 
 ## 普通收发与版本标识
 

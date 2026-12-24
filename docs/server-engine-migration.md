@@ -82,7 +82,7 @@ git diff --check
 | 静态检查 | `go vet ./...`、`python3 scripts/check_layers.py`、`git diff --check` 通过，`gofmt -l` 无输出 |
 | 跨平台构建 | `CGO_ENABLED=0` 的 linux/amd64、windows/amd64 均通过 `go build ./...`。运行时测试在 darwin/arm64 上执行 |
 
-新增[注册表回归测试](../server/registry_test.go)覆盖 OnOpen 前的名额释放，并在没有后台清理器的环境中检查 `Send`、`TrySend`、`SendBatch`。分别在 Detached 和等待 READY 的 Resuming 状态下触发淘汰，返回后直接断言离线计费、全局发送占用和关闭原因，避免 `Server.Stats()` 主动刷新掩盖遗漏。[变更集合测试](../internal/protocol/changes_test.go)覆盖通知合并、批次转移与淘汰清理。
+新增[注册表回归测试](../server/registry_test.go)覆盖 OnOpen 前的名额释放，并在没有后台清理器的环境中检查 `Send`、`TrySend`、`SendBatch`。分别在离线和等待 READY 期间触发淘汰，返回后直接断言离线计费、全局发送占用和关闭原因，避免 `Server.Stats()` 主动刷新掩盖遗漏。[变更集合测试](../internal/protocol/changes_test.go)覆盖通知合并、批次转移与淘汰清理。
 
 ### 离线内存对照
 

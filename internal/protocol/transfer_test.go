@@ -138,12 +138,8 @@ func TestEncryptedBidirectionalFaults(t *testing.T) {
 			t.Fatal(seq, err)
 		}
 	}
-	if err = a.Activate(ac, 0); err != nil {
-		t.Fatal(err)
-	}
-	if err = b.Activate(bc, 0); err != nil {
-		t.Fatal(err)
-	}
+	commitTestLink(t, a, ac, 1, Cursors{})
+	commitTestLink(t, b, bc, 1, Cursors{})
 	drained := make(chan error, 2)
 	for side, dst := range []*Engine{b, a} {
 		go func() {
@@ -217,12 +213,11 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 	for round := range 2 {
 		capture := make(chan []byte, 16)
 		local, peer := tcpBindings(t, ctx, key, capture)
-		if err := e.Activate(local, 2); !errors.Is(err, session.CursorMismatch) {
+		epoch := uint64(round + 1)
+		if _, err := e.Prepare(epoch, Cursors{Rx: 2}); !errors.Is(err, session.CursorMismatch) {
 			t.Fatal(err)
 		}
-		if err := e.Activate(local, 0); err != nil {
-			t.Fatal(err)
-		}
+		commitTestLink(t, e, local, epoch, Cursors{})
 		<-capture // 跳过握手时的 KEY_REQ
 		f, err := peer.ReadActive(ctx, e.codec)
 		if err != nil || f.Message.Seq != 1 || !bytes.Equal(payload, f.Message.Payload) {
@@ -241,6 +236,15 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 			ciphertexts = append(ciphertexts, record)
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
+		}
+		if round == 1 {
+			done, err := peer.ReadActive(ctx, e.codec)
+			if err != nil || done.Control.Kind != wire.ResumeDone || done.Control.Epoch != epoch {
+				t.Fatal(done.Control, err)
+			}
+			if err := peer.WriteControl(ctx, wire.Control{Kind: wire.ResumeDone, Epoch: epoch, Ack: 1}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		// 对端可能在 DATA 写协程更新统计之前就收到记录。
 		// 等观察到后续控制帧写出后，再解除绑定。

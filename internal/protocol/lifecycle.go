@@ -30,7 +30,7 @@ func (e *Engine) transition(to session.State, cause error) {
 		if from != session.StateRecovering {
 			l.activeSince, l.offline = time.Now(), time.Time{}
 		}
-	case session.StateDetached, session.StateResuming:
+	case session.StateDetached:
 		if l.offline.IsZero() {
 			l.offline = time.Now()
 		}
@@ -95,7 +95,7 @@ func (e *Engine) waitDrain(ctx context.Context, last uint64, mayYield bool) erro
 			return err
 		}
 		// 已尝试写出的消息可直接补发。首次写出可能依赖当前回调返回后才能交换 DONE。
-		if mayYield && last > e.tried && (e.state == session.StateDetached || e.state == session.StateResuming ||
+		if mayYield && last > e.tried && (e.state == session.StateDetached ||
 			(e.state == session.StateRecovering && e.rx.handled < e.committedPeerTried)) {
 			return session.ErrWouldBlock
 		}

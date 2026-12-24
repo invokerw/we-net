@@ -3,13 +3,14 @@
 ## 当前实现的滚动历史与 FIFO 写队列
 
 - [发送测试](../internal/protocol/engine_test.go)让 DATA 1 阻塞，继续提交 2、3、4。历史深度为 2 时只保留 3、4，原链路仍可发送 2。此时换链若需要 2，校验必须返回 `CursorMismatch`。另验证控制帧按入队顺序写出，满载时仍有独立的心跳和 DATA 名额。CLOSE 仅排队时收到的 CLOSE_OK 即使确认了全部 DATA，也按协议错误处理。
-- [双端回环](../client/bidirectional_resume_test.go)在 READY 交换期间继续发送。若历史仍覆盖缺口，先补发再首发。若服务端所需历史已被覆盖，提交绑定失败，双方不发送本轮 DATA。
+- [双端回环](../client/bidirectional_resume_test.go)在 READY 交换期间继续发送。客户端发出 READY 后即使历史被覆盖，仍能用握手保留的引用完成补发。服务端在收到 READY 时若已缺少所需历史，则拒绝握手，双方不发送本轮 DATA。
 - [恢复测试](../internal/protocol/recovery_test.go)验证 `SendMessages = 1` 时仍可连续补发 12 条 DATA。提交绑定后，已经交给 `writeCh` 的补发条目即使被历史覆盖，仍可完成本轮补发。若待首发条目被覆盖，则在双向 DONE 后以 `CursorMismatch` 关闭，不能跳号，也不触发恢复完成事件。
 - [缓冲统计](../server/memory_test.go)按默认容量在离线后再入队 64 条 8 KiB 消息。新消息覆盖旧历史，发送与接收各保留 512 KiB。
 
 ## 绑定状态机与控制帧
 
-- [写队列测试](../internal/protocol/engine_test.go)在服务端提交绑定前后各入队一条 DATA，验证 READY_OK 始终先写出。另让 DATA 写入阻塞并耗尽 PONG 名额，验证排空请求能立即放行读协程，已经排队的 PONG 仍先于 CLOSE 写出。
+- [握手测试](../server/handshake_test.go)阻塞 READY_OK 写入，验证服务端不会提前交付首次会话或采纳恢复游标。写入期间覆盖历史不影响本轮补发。跨过离线宽限期后，写成功仍能提交，写超时立即回收会话。
+- [写队列测试](../internal/protocol/engine_test.go)在提交绑定前后各入队一条 DATA，验证提交后按序写出。另让 DATA 写入阻塞并耗尽 PONG 名额，验证排空请求能立即放行读协程，已经排队的 PONG 仍先于 CLOSE 写出。
 - [双向完成测试](../internal/protocol/recovery_test.go)让对端在 DONE 后紧接着发来新 DATA 或 CLOSE。读协程等 `timerLoop` 提交恢复，首条新 DATA 只接收一次，`OnResumeComplete` 先于 `OnClose` 交付。本端 DONE 仍在队列中时，提前到达的新 DATA 会触发 `ProtocolError`。
 
 ## 发送确认和补发期间的关闭

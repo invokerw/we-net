@@ -23,8 +23,8 @@ func (s *Server) rejectCandidate(ctx context.Context, b *protocol.Binding, err e
 	b.Reject(ctx, reason)
 }
 
-// handshake 完成链路协商和 OPEN 或 RESUME 握手。收到匹配的 READY 后提交绑定，
-// 由引擎接管链路并写出 READY_OK。提交前失败则撤销预留、释放名额并关闭链路。
+// handshake 完成链路协商和 OPEN 或 RESUME 握手。写完 READY_OK 后才提交绑定。
+// 提交前失败则撤销预留、释放名额并关闭链路。
 func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link *admittedLink, scheme string) {
 	committed, resuming := false, false
 	defer func() {
@@ -64,10 +64,10 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 	}
 	defer func() {
 		if !committed {
-			s.sessions.abandon(cand, err)
+			s.sessions.abandon(cand)
 		}
 	}()
-	if err = b.WriteControl(ctx, reply); err != nil {
+	if err := b.WriteControl(ctx, reply); err != nil {
 		return
 	}
 	ready, err := b.ReadCandidate(ctx, wire.Ready, wire.Reject)
@@ -76,17 +76,20 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 		return
 	}
 	if resuming && ready.Kind == wire.Reject && ready.Reason == session.CursorMismatch {
-		err = ready.Reason
 		return
 	}
-	if ready.Kind != wire.Ready || ready.Epoch != reply.Epoch || ready.Ack != req.Ack || ready.ReplayEnd != req.TxTried {
-		err = session.ProtocolError
+	if ready.Kind != wire.Ready || ready.Epoch != reply.Epoch || ready.Ack != cand.peer.Rx || ready.ReplayEnd != cand.peer.TxTried {
+		s.rejectCandidate(ctx, b, session.ProtocolError)
+		return
+	}
+	if err := s.sessions.prepare(ctx, cand); err != nil {
 		s.rejectCandidate(ctx, b, err)
 		return
 	}
-	if err = s.sessions.commit(ctx, cand, b, ready, link.finishHandshake); err != nil {
-		s.rejectCandidate(ctx, b, err)
+	ok := wire.Control{Kind: wire.ReadyOK, Epoch: reply.Epoch, Ack: reply.Ack, ReplayEnd: reply.TxTried}
+	if err := b.WriteControl(ctx, ok); err != nil {
 		return
 	}
-	committed = true
+	// 对端可能已经开始收发活动帧，此后不能再发送 REJECT。
+	committed = s.sessions.commit(cand, b, link.finishHandshake) == nil
 }

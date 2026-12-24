@@ -35,7 +35,7 @@ func response(ctx context.Context, b *protocol.Binding, expected wire.Kind, resu
 }
 
 // attempt 执行一次拨号和握手，两阶段分别计时。校验 READY_OK 后才把链路交给引擎，
-// 提交前出错则关闭候选链路并撤销预留。
+// 提交前出错则关闭候选链路，保留原会话的收发进度。
 func (c *Client) attempt(ctx context.Context, l *logicalSession) (err error) {
 	resuming := l.engine != nil
 	c.mu.Lock()
@@ -51,8 +51,9 @@ func (c *Client) attempt(ctx context.Context, l *logicalSession) (err error) {
 	defer func() {
 		if err != nil {
 			link.Close()
-			if l.engine != nil {
-				l.engine.Abandon(err)
+			if !resuming && l.engine != nil {
+				// OPEN_OK 之后的失败可能已经在服务端生效，首次从这里计算宽限期。
+				l.engine.Detach()
 			}
 		}
 	}()
@@ -84,7 +85,15 @@ func (c *Client) attempt(ctx context.Context, l *logicalSession) (err error) {
 	if err != nil {
 		return err
 	}
-	ready := l.engine.Ready(wire.Ready, peer.Epoch)
+	remote := protocol.Cursors{Rx: peer.Ack, TxAck: peer.TxAck, TxTried: peer.TxTried}
+	prepared, err := l.engine.Prepare(peer.Epoch, remote)
+	if err != nil {
+		if resuming && errors.Is(err, session.CursorMismatch) {
+			b.Reject(handshake, session.CursorMismatch)
+		}
+		return err
+	}
+	ready := wire.Control{Kind: wire.Ready, Epoch: peer.Epoch, Ack: prepared.Local.Rx, ReplayEnd: prepared.Local.TxTried}
 	if err = b.WriteControl(handshake, ready); err != nil {
 		return err
 	}
@@ -102,7 +111,7 @@ func (c *Client) attempt(ctx context.Context, l *logicalSession) (err error) {
 	// 提交绑定、更新统计和 Stats 读取绑定快照共用同一把锁。
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	err = l.engine.Commit(b, ok, ready, time.Time{})
+	err = l.engine.Commit(b, prepared)
 	if resuming && err == nil {
 		c.totals.ResumeSuccesses++
 	}
@@ -137,8 +146,7 @@ func (c *Client) open(ctx context.Context, b *protocol.Binding, l *logicalSessio
 	return ok, nil
 }
 
-// resume 用本端游标请求恢复，核对服务端返回的绑定代次并预留补发区间。
-// 若本地历史不足，发送 REJECT 通知服务端放弃候选绑定。
+// resume 用本端游标请求恢复，核对服务端返回的绑定代次。
 func (l *logicalSession) resume(ctx context.Context, b *protocol.Binding) (wire.Control, error) {
 	cur := l.engine.Cursors()
 	req := wire.Control{Kind: wire.Resume, SID: l.engine.ID(), Token: l.token, Ack: cur.Rx, TxAck: cur.TxAck, TxTried: cur.TxTried}
@@ -153,9 +161,5 @@ func (l *logicalSession) resume(ctx context.Context, b *protocol.Binding) (wire.
 		return ok, session.ProtocolError
 	}
 	l.epoch = ok.Epoch
-	_, err = l.engine.Reserve(ok)
-	if errors.Is(err, session.CursorMismatch) {
-		b.Reject(ctx, session.CursorMismatch)
-	}
-	return ok, err
+	return ok, nil
 }

@@ -14,11 +14,7 @@ type State uint8
 // ▼                           │
 // Detached（离线）            │
 // │                           │
-// │ 预留新链路                │
-// ▼                           │
-// Resuming（等待提交）        │
-// │                           │
-// │ 提交绑定                  │
+// │ 恢复握手完成，提交绑定    │
 // ▼                           │
 // Recovering（补发中）────────┘
 //            双方完成补发
@@ -28,10 +24,8 @@ const (
 	StateOpening State = iota + 1
 	StateActive
 	StateDetached
-	StateResuming
+	StateRecovering // 链路已恢复，此时只能补发 DATA 和发送控制帧。
 	StateClosed
-	// StateRecovering 表示链路已恢复，此时只能补发 DATA 和发送控制帧。
-	StateRecovering
 )
 
 // Stats 是单个逻辑会话的统计快照。消息计数在重连后继续累加，RTT 只反映当前链路。

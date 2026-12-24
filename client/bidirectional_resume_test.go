@@ -173,7 +173,8 @@ func TestBidirectionalResume(t *testing.T) {
 	}{
 		{"both", 3, 1, 0, false}, {"client_only", 3, 0, 0, false}, {"server_only", 0, 1, 0, false}, {"caught_up", 0, 0, 0, false},
 		{"exact_capacity", 4, 3, 0, false}, {"client_evicted", 5, 1, 0, false}, {"server_evicted", 1, 4, 0, false},
-		{"new_during_ready", 3, 1, 1, false}, {"overwritten_during_ready", 1, 2, 2, false}, {"gap_at_server", 1, 0, 0, true}, {"gap_at_client", 0, 1, 0, true},
+		{"new_during_ready", 3, 1, 1, false}, {"overwritten_during_ready", 1, 2, 2, false}, {"client_overwrite_after_ready", 4, 1, 1, false},
+		{"gap_at_server", 1, 0, 0, true}, {"gap_at_client", 0, 1, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
@@ -230,7 +231,10 @@ func TestBidirectionalResume(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())
 				}
-				// 双方已各自预留补发区间。提交绑定时要再次检查旧历史是否已被覆盖。
+				// 客户端已保存补发引用，服务端还要在收到 READY 后检查历史。
+				if p.local.Stats().State != session.StateDetached || p.remote.Stats().State != session.StateDetached {
+					t.Fatal("premature commit", p.local.Stats(), p.remote.Stats())
+				}
 				sendRange(t, ctx, p.local, clientPrefix+tc.up, tc.newEach, 1)
 				sendRange(t, ctx, p.remote, serverPrefix+tc.down, tc.newEach, 2)
 				close(release)

@@ -117,7 +117,7 @@ srv, err := server.New(listen, handler, server.WithLimits(limits))
 
 补发期间在 `OnMessage` 中调用 `Close` 时，请使用回调上下文。没有待首发的消息时，可以直接排空已提交的补发消息并关闭。如果先提交了回复，发送回复可能需要等当前回调返回。这时 `Session.Close` 和 `Client.Close` 会停止接受新消息，返回 `session.ErrWouldBlock`，并在后台继续排空。请在回调内处理该错误并返回 `nil`，无需重发回复。排空期间断线也适用这一规则。取消传给 `Close` 的上下文会中断排空。详见[补发期间关闭](docs/handshake-v9.md#补发期间关闭)。
 
-首次连接和断线恢复都通过 `READY` 和 `READY_OK` 交换接收进度。两帧的 `Flags` 固定为 0。
+首次连接和断线恢复都通过 `READY` 和 `READY_OK` 交换接收进度。两帧的 `Flags` 固定为 0。服务端成功写出 `READY_OK`、客户端收到并校验 `READY_OK` 后，双方各自提交绑定。恢复握手期间，会话保持 `session.StateDetached`，提交后才进入 `session.StateRecovering`。
 
 首次握手在服务端提交前中断，服务端立即释放会话。启用恢复时，若客户端尝试发送 `READY` 后断线，未收到 `READY_OK`，会先用原令牌 `RESUME`。只有首次 `Connect` 中的 `RESUME` 收到 `REJECT(SessionGone)` 才会自动重新 `OPEN`。已交付的会话恢复失败后，由业务决定何时重新登录。详见[首次握手中断](docs/handshake-v7.md#首次握手中断)。
 

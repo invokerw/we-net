@@ -14,9 +14,12 @@ import (
 // candidate 从收到 OPEN 或 RESUME 起持有预留，直到提交、放弃或过期。
 // 只有会话注册表可以访问其 entry。
 type candidate struct {
-	entry  *entry
-	cancel context.CancelFunc // 会话过期或移除时中断尚未结束的握手
-	resume bool               // 区分恢复原会话和首次创建，决定放弃预留时是否保留会话
+	entry    *entry
+	cancel   context.CancelFunc        // 会话过期或移除时中断尚未结束的握手
+	resume   bool                      // 区分恢复原会话和首次创建，决定放弃预留时是否保留会话
+	peer     protocol.Cursors          // 对端在 RESUME 中承诺的游标
+	prepared *protocol.PreparedBinding // 校验 READY 后保留本轮补发数据，直到 READY_OK 写完
+	expired  bool                      // 写 READY_OK 时原离线宽限期已过，写失败时立即回收
 }
 
 // reserve 为 OPEN 创建临时会话，或在核对令牌、通信参数和游标后为 RESUME 预留新绑定。
@@ -48,7 +51,8 @@ func (r *sessionRegistry) reserve(ctx context.Context, cancel context.CancelFunc
 	if e.candidate != nil {
 		return nil, wire.Control{}, session.Busy
 	}
-	cur, err := e.engine.Reserve(req)
+	peer := protocol.Cursors{Rx: req.Ack, TxAck: req.TxAck, TxTried: req.TxTried}
+	cur, err := e.engine.Reserve(peer)
 	if err != nil {
 		// 从 reconcile 到 Reserve 之间，旧链路的接收队列可能溢出。
 		// 该关闭原因仅适用于旧链路，此时恢复令牌已经失效。
@@ -58,7 +62,7 @@ func (r *sessionRegistry) reserve(ctx context.Context, cancel context.CancelFunc
 		return nil, wire.Control{}, err
 	}
 	e.epoch++
-	cand := &candidate{entry: e, cancel: cancel, resume: true}
+	cand := &candidate{entry: e, cancel: cancel, resume: true, peer: peer}
 	e.candidate = cand
 	r.reconcile(time.Now()) // 接管活动链路时开始计算新的宽限期
 	if e.candidate != cand {
@@ -94,25 +98,22 @@ func (r *sessionRegistry) open(cancel context.CancelFunc, offer protocol.Offer) 
 }
 
 // abandon 只撤销仍属于该候选连接的预留，避免迟到的失败影响后续重连。
-func (r *sessionRegistry) abandon(c *candidate, cause error) {
+func (r *sessionRegistry) abandon(c *candidate) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if e := c.entry; e.candidate == c {
 		e.candidate = nil
-		if c.resume {
-			e.engine.Abandon(cause)
-		} else {
-			// 只有已提交 OPEN 的会话才能在断线后保留。
-			// 释放注册表锁之前，先注销临时 SID 和令牌。
+		if !c.resume || c.expired {
+			// 首次握手失败或原宽限期已过，立即注销 SID 和令牌。
 			e.engine.Stop(session.SessionGone)
 		}
 		r.reconcile(time.Now())
 	}
 }
 
-// commit 收到 READY 后重新检查会话和预留，再提交绑定并移除离线记录。
-// 网络交互期间不持有 r.mu，会话可能已在等待 READY 时过期。
-func (r *sessionRegistry) commit(ctx context.Context, c *candidate, link *protocol.Binding, ready wire.Control, finishHandshake func()) error {
+// prepare 在写 READY_OK 前复核到期时间、候选归属和发送历史。
+// 写应答期间仍由该候选独占会话，握手超时限制网络写入时间。
+func (r *sessionRegistry) prepare(ctx context.Context, c *candidate) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.reconcile(time.Now())
@@ -126,9 +127,26 @@ func (r *sessionRegistry) commit(ctx context.Context, c *candidate, link *protoc
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	first := e.engine.Ready(wire.ReadyOK, e.epoch)
-	deadline, _ := ctx.Deadline()
-	if err := e.engine.Commit(link, ready, first, deadline); err != nil {
+	prepared, err := e.engine.Prepare(e.epoch, c.peer)
+	if err != nil {
+		return err
+	}
+	c.prepared = prepared
+	return nil
+}
+
+// commit 在 READY_OK 写成功后接管链路，停服和业务关闭仍可终止会话。
+func (r *sessionRegistry) commit(c *candidate, link *protocol.Binding, finishHandshake func()) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e := c.entry
+	if r.stopping {
+		return session.Shutdown
+	}
+	if e.candidate != c {
+		return session.SessionGone
+	}
+	if err := e.engine.Commit(link, c.prepared); err != nil {
 		return err
 	}
 	e.candidate = nil

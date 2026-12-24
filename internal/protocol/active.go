@@ -36,10 +36,10 @@ type activeBinding struct {
 func newActiveBinding(e *Engine, link ActiveLink, peerRx, epoch uint64) *activeBinding {
 	ctx, cancel := context.WithCancel(context.Background())
 	// 所有生产者都持有 Engine.mu。首发和 PONG 各至多 sendLimit 条，
-	// 另为本轮补发及 READY_OK、RESUME_DONE、PING、CLOSE、CLOSE_OK 各留足空间。
-	capacity := 2*e.sendLimit + int(e.tried-peerRx) + 5
+	// 另为本轮补发及 RESUME_DONE、PING、CLOSE、CLOSE_OK 各留足空间。
+	capacity := 2*e.sendLimit + int(e.tried-peerRx) + 4
 	initial := bindingActive
-	if e.state == session.StateResuming {
+	if epoch > 1 {
 		initial = bindingReplaying
 	}
 	return &activeBinding{
@@ -58,11 +58,11 @@ func (b *activeBinding) stop() {
 }
 
 // run 等待读、写和定时器三个循环全部结束，最后一个退出的绑定负责通知 End。
-func (b *activeBinding) run(local wire.Control, deadline time.Time, started chan struct{}) {
+func (b *activeBinding) run() {
 	var loops sync.WaitGroup
 	loops.Go(b.readLoop)
-	loops.Go(func() { b.writeLoop(deadline) })
-	b.timerLoop(local, started)
+	loops.Go(b.writeLoop)
+	b.timerLoop()
 	loops.Wait()
 	e := b.engine
 	e.mu.Lock()
@@ -97,13 +97,13 @@ func (b *activeBinding) readLoop() {
 }
 
 // writeLoop 按入队顺序串行写出所有帧。CLOSE_OK 写完后仍由读协程或定时器结束绑定。
-func (b *activeBinding) writeLoop(deadline time.Time) {
+func (b *activeBinding) writeLoop() {
 	for {
 		select {
 		case <-b.ctx.Done():
 			return
 		case msg := <-b.writeCh:
-			if err := b.writeFrame(msg, deadline); err != nil {
+			if err := b.writeFrame(msg); err != nil {
 				b.engine.disconnect(b, err)
 				return
 			}

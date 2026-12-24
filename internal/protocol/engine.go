@@ -57,10 +57,9 @@ type Engine struct {
 	rx          recvBuffer   // 接收队列及本端入队、处理进度
 
 	// 断线恢复与统计
-	reservedRx, reservedPeerEnd uint64        // 对端在 READY 前承诺的接收游标和补发截止序号
-	committedPeerTried          uint64        // 最近一次提交的对端补发截止序号，换链后仍保留
-	replayPending               bool          // 补发中断后仍需保留原截止序号
-	stats                       session.Stats // 累计计数，生成快照时再补入当前队列和链路数据
+	committedPeerTried uint64        // 最近一次提交的对端补发截止序号，换链后仍保留
+	replayPending      bool          // 补发中断后仍需保留原截止序号
+	stats              session.Stats // 累计计数，生成快照时再补入当前队列和链路数据
 }
 
 // NewEngine 创建处于 StateOpening 的会话，按本端限制分配队列，待 Commit 后启动链路读写。
@@ -117,17 +116,15 @@ func (e *Engine) acknowledge(ack uint64) {
 	e.ack = max(e.ack, ack)
 }
 
-// Activate 假定收发两个方向均已就绪，跳过 READY 交换，直接绑定链路。
-func (e *Engine) Activate(link ActiveLink, peerRx uint64) error {
-	return e.Commit(link, wire.Control{Ack: peerRx}, wire.Control{}, time.Time{})
-}
-
 // Detach 先隔离当前绑定的读写协程和定时器，再中断 I/O。
+// 首次握手结果不确定时也进入离线状态。重复调用不会重置离线时间。
 func (e *Engine) Detach() {
 	e.mu.Lock()
 	b := e.active
 	if b != nil {
 		e.unbind(b, net.ErrClosed)
+	} else if e.state == session.StateOpening {
+		e.detach(net.ErrClosed)
 	}
 	e.mu.Unlock()
 	if b != nil {

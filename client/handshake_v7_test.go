@@ -310,7 +310,7 @@ func TestChangedHelloBeforeResumeToken(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer l.engine.Close(ctx)
-			l.engine.Abandon(nil)
+			l.engine.Detach()
 			before := l.engine.Status().Offline
 			next := original
 			switch field {

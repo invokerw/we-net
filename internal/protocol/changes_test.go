@@ -15,8 +15,8 @@ func TestChangesCoalesceAndTransfer(t *testing.T) {
 	defer b.Close(t.Context())
 	a.Subscribe(c)
 	b.Subscribe(c)
-	a.Abandon(nil)
-	b.Abandon(nil)
+	a.Detach()
+	b.Detach()
 	if _, err := a.TrySend([]byte("new storage")); err != nil {
 		t.Fatal(err)
 	}

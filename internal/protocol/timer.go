@@ -145,9 +145,6 @@ func (b *activeBinding) advanceClose() {
 // 队首通知是本端开始写控制帧的时点。此时才允许对应的应答，并取得最新 ACK。
 func (b *activeBinding) onWriteHead(f *wire.Control, now time.Time) bool {
 	e := b.engine
-	if f.Kind == wire.ReadyOK {
-		return true // 使用候选握手时冻结的 ACK
-	}
 	f.Ack = e.rx.received
 	if e.state == session.StateClosed {
 		if f.Kind == wire.Close && b.peerClose == 0 {
@@ -186,12 +183,7 @@ func (b *activeBinding) resumeTimeoutFields() []any {
 
 // timerLoop 统一处理写进度、对端探测、会话变化和截止时间。事件立即唤醒循环，
 // 只有定时心跳与超时依赖时钟。整个循环都不等待网络 I/O。
-func (b *activeBinding) timerLoop(local wire.Control, started chan struct{}) {
-	if local.Kind == wire.ReadyOK {
-		b.queueControl(local)
-	}
-	close(started)
-
+func (b *activeBinding) timerLoop() {
 	e := b.engine
 	nextPing := time.Now().Add(probeInterval)
 	t := time.NewTimer(probeInterval)
