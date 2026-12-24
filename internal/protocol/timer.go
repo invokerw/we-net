@@ -42,71 +42,22 @@ func (p *heartbeat) receive(id uint64, now time.Time) {
 	p.at = time.Time{}
 }
 
-// bindingState 描述本次绑定的写入进度。跨链路的排空请求由 Engine.drainReason 保存。
-type bindingState uint8
-
-const (
-	bindingActive bindingState = iota
-	bindingCloseQueued
-	bindingCloseSent
-)
-
-// wake 只通知重新检查会话。队列中已有事件时，下一次处理一定能看到这次变化。
+// 关闭或排空时立即重查状态。所有 Reset 都在 Engine.mu 下执行，避免覆盖唤醒。
 func (b *activeBinding) wake() {
-	select {
-	case b.events <- nil:
-	default:
-	}
+	b.timer.Reset(0)
 }
 
-// 所有控制帧都由 timerLoop 投递，与 DATA 共用一个 FIFO。
-func (b *activeBinding) queueControl(f wire.Control) {
-	b.writeCh <- outbound{control: &f}
-}
-
-// 队首通知是本端开始写控制帧的时点。此时才允许对应的应答，并取得最新 ACK。
-func (b *activeBinding) onWriteHead(f *wire.Control, now time.Time) bool {
-	e := b.engine
-	f.Ack = e.rx.received
-	if e.state == session.StateClosed {
-		if f.Kind == wire.Close && b.peerClose == 0 {
-			f.Reason = e.reason
-			return true
-		}
-		return f.Kind == wire.CloseOK
-	}
-	switch f.Kind {
-	case wire.Close:
-		f.Reason = e.drainReason
-		b.unbindAt = now.Add(idleTimeout)
-		b.state = bindingCloseSent
-	case wire.Ping:
-		f.PingID = b.probe.start(now)
-	}
-	return true
-}
-
-// timerLoop 统一处理写进度、对端探测、会话变化和截止时间。事件立即唤醒循环，
-// 只有定时心跳与超时依赖时钟。整个循环都不等待网络 I/O。
+// timerLoop 负责心跳、关闭帧入队和超时。每条链路最多排入一次 CLOSE 和 CLOSE_OK。
 func (b *activeBinding) timerLoop() {
 	e := b.engine
 	nextPing := time.Now().Add(probeInterval)
-	t := time.NewTimer(probeInterval)
-	defer t.Stop()
-	pings := b.pings
-	pongs, replied := 0, false
-	b.wake()
+	defer b.timer.Stop()
+	var closeQueued, replied bool
 	for {
-		var head *wire.Control
-		var ping bool
-		var id uint64
 		select {
 		case <-b.ctx.Done():
 			return
-		case <-t.C:
-		case head = <-b.events:
-		case id = <-pings:
-			ping = true
+		case <-b.timer.C:
 		}
 
 		e.mu.Lock()
@@ -115,24 +66,17 @@ func (b *activeBinding) timerLoop() {
 			return
 		}
 		now := time.Now()
-		if head != nil {
-			if head.Kind == wire.Pong {
-				pongs--
-			}
-			b.writeReady <- b.onWriteHead(head, now)
-		}
 		next := b.unbindAt
 		if !next.After(now) {
-			e.unbind(b, context.DeadlineExceeded)
+			e.unbind(context.DeadlineExceeded)
 			e.mu.Unlock()
 			b.stop()
 			return
 		}
-		pings = b.pings
 		if e.state == session.StateClosed || e.drainReason != 0 {
-			if b.state == bindingActive && (e.state != session.StateClosed || b.peerClose == 0) {
-				b.state = bindingCloseQueued
+			if !closeQueued && (e.state != session.StateClosed || b.peerClose == 0) {
 				b.queueControl(wire.Control{Kind: wire.Close})
+				closeQueued = true
 			}
 			// 同时关闭时，CLOSE_OK 排在本端 CLOSE 之后。
 			if !replied && b.peerClose != 0 {
@@ -140,13 +84,6 @@ func (b *activeBinding) timerLoop() {
 				replied = true
 			}
 		} else {
-			if ping {
-				b.queueControl(wire.Control{Kind: wire.Pong, PingID: id})
-				pongs++
-			}
-			if pongs == e.sendLimit {
-				pings = nil // 暂停接收探测，仍可处理写进度和关闭
-			}
 			if !nextPing.After(now) {
 				if !b.probe.queued {
 					b.probe.queued = true
@@ -158,7 +95,7 @@ func (b *activeBinding) timerLoop() {
 				next = nextPing
 			}
 		}
+		b.timer.Reset(time.Until(next))
 		e.mu.Unlock()
-		t.Reset(time.Until(next))
 	}
 }

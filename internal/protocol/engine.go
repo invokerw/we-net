@@ -55,7 +55,7 @@ type Engine struct {
 	tried       uint64       // 已尝试写出的最大序号，补发期间保持不变
 	ack         uint64       // 对端实际确认的最大序号，历史覆盖不推进确认
 	sendLimit   int          // 等待首次写出的消息数上限
-	sendChanged notification // 待发空位或绑定发生变化
+	sendChanged notification // DATA、PONG 待发空位或绑定发生变化
 	rx          recvBuffer   // 接收队列及本端入队进度
 
 	stats session.Stats // 累计计数，生成快照时再补入当前队列和链路数据
@@ -155,7 +155,7 @@ func (e *Engine) Detach() {
 	e.mu.Lock()
 	b := e.active
 	if b != nil {
-		e.unbind(b, net.ErrClosed)
+		e.unbind(net.ErrClosed)
 	} else if e.state == session.StateOpening {
 		e.detach(net.ErrClosed)
 	}
@@ -165,23 +165,25 @@ func (e *Engine) Detach() {
 	}
 }
 
-// unbind 在持有 e.mu 时解除当前绑定。旧链路迟到的错误不能使新链路下线。
-func (e *Engine) unbind(b *activeBinding, cause error) {
-	if e.active == b {
-		e.active = nil
-		// 全部消息已确认时无需为关闭而重连。停服期间即使有未确认消息也不恢复。
-		if e.drainReason == session.Shutdown || (e.drainReason == session.Normal && e.ack == e.tx.last) {
-			e.terminate(e.drainReason)
-		} else if e.state != session.StateClosed {
-			e.detach(cause)
-		}
+// unbind 在持有 e.mu 时解除当前绑定。只有解除绑定的调用方负责在锁外 stop。
+func (e *Engine) unbind(cause error) {
+	e.active = nil
+	// 全部消息已确认时无需为关闭而重连。停服期间即使有未确认消息也不恢复。
+	if e.drainReason == session.Shutdown || (e.drainReason == session.Normal && e.ack == e.tx.last) {
+		e.terminate(e.drainReason)
+	} else if e.state != session.StateClosed {
+		e.detach(cause)
 	}
 }
 
-// disconnect 先在锁内解除绑定，再在锁外取消读写并关闭底层链路。
+// 读写错误可能同时到达，也可能在换链后才返回。
 func (e *Engine) disconnect(b *activeBinding, cause error) {
 	e.mu.Lock()
-	e.unbind(b, cause)
+	if e.active != b {
+		e.mu.Unlock()
+		return
+	}
+	e.unbind(cause)
 	e.mu.Unlock()
 	b.stop()
 }

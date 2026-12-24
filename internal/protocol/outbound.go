@@ -1,6 +1,8 @@
 package protocol
 
 import (
+	"time"
+
 	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 )
@@ -61,25 +63,48 @@ func (b *activeBinding) writeData(item *sendEntry) error {
 	return nil
 }
 
-// 控制帧到达队首时通知 timerLoop。每个绑定只有一个写者，最多有一个请求等待答复。
+// 控制帧与 DATA 在同一把会话锁下入队，共用一个 FIFO。
+func (b *activeBinding) queueControl(f wire.Control) {
+	b.writeCh <- outbound{control: &f}
+}
+
 func (b *activeBinding) writeFrame(msg outbound) error {
 	if msg.data != nil {
 		return b.writeData(msg.data)
 	}
-	f := msg.control
-	select {
-	case b.events <- f:
-	case <-b.ctx.Done():
-		return b.ctx.Err()
+	e := b.engine
+	e.mu.Lock()
+	send := e.active == b && b.prepareControl(msg.control)
+	e.mu.Unlock()
+	if !send {
+		return nil
 	}
-	select {
-	case send := <-b.writeReady:
-		if !send {
-			return nil
-		}
-	case <-b.ctx.Done():
-		return b.ctx.Err()
-	}
+	return b.link.WriteControl(b.ctx, *msg.control)
+}
 
-	return b.link.WriteControl(b.ctx, *f)
+// 控制帧到达队首时才补入最新 ACK、开始计时并允许对应的应答。
+func (b *activeBinding) prepareControl(f *wire.Control) bool {
+	e := b.engine
+	f.Ack = e.rx.received
+	if e.state == session.StateClosed {
+		if f.Kind == wire.Close && b.peerClose == 0 {
+			f.Reason = e.reason
+			return true
+		}
+		return f.Kind == wire.CloseOK
+	}
+	switch f.Kind {
+	case wire.Close:
+		f.Reason = e.drainReason
+		b.unbindAt = time.Now().Add(idleTimeout)
+		b.closeSent = true
+	case wire.Ping:
+		f.PingID = b.probe.start(time.Now())
+	case wire.Pong:
+		if b.pongs == e.sendLimit {
+			e.sendChanged.wake()
+		}
+		b.pongs--
+	}
+	return true
 }

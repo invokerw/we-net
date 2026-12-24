@@ -109,7 +109,7 @@ we-net/
 │   ├── events.go           # 首次激活与恢复事件派发
 │   ├── changes.go          # 跨会话的状态变更集合
 │   ├── active.go           # 活动链路的读写循环
-│   ├── timer.go            # 绑定状态机、控制帧调度、心跳与超时
+│   ├── timer.go            # 心跳、关闭帧调度与超时
 │   ├── inbound.go          # 入站帧校验、接收与 ACK 处理
 │   ├── outbound.go         # DATA 排队、帧写出与进度报告
 │   ├── lifecycle.go        # 状态变化、快照与停服
@@ -323,9 +323,9 @@ OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。恢复握手中的 DATA 按序�
 
 握手直接读写候选链路。提交绑定后，活动控制帧和 DATA 通过当前绑定的 `writeCh` 交给同一个写协程，按 FIFO 顺序发出。`Active` 下，入队同时将 DATA 的引用投递到 `writeCh`。离线、恢复握手及补发期间，新消息只追加到历史。旧链路解绑后丢弃它的写队列，换链只依赖历史和游标。
 
-每条活动链路的 [`timerLoop`](../internal/protocol/timer.go) 负责心跳、超时和关闭，将控制帧投递到 `writeCh`。`Engine.drainReason` 记录跨链路的排空请求，一旦设置就拒绝新发送。
+每条活动链路的 [`timerLoop`](../internal/protocol/timer.go) 负责超时和 PING、CLOSE、CLOSE_OK 的调度。读协程收到 PING 后直接将 PONG 排入 `writeCh`。`Engine.drainReason` 记录跨链路的排空请求，一旦设置就拒绝新发送。
 
-[写协程](../internal/protocol/outbound.go) 取到控制帧时，先通知 `timerLoop`。`timerLoop` 复核绑定和会话状态，补入当前 ACK，决定是否写出。关闭时依次经过 `bindingActive → bindingCloseQueued → bindingCloseSent`。只有 CLOSE 开始写出后才接受 CLOSE_OK。双方同时关闭时，CLOSE_OK 排在本端 CLOSE 之后。
+[写协程](../internal/protocol/outbound.go) 取到控制帧时，在会话锁内复核绑定和会话状态，补入当前 ACK，决定是否写出。网络写入在锁外完成。
 
 | 事件 | 当前链路的动作 |
 | --- | --- |
@@ -334,7 +334,7 @@ OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。恢复握手中的 DATA 按序�
 | 请求排空 | 禁止新发送，最后一条 DATA 排入后再排入 CLOSE。只有开始写 CLOSE 才接受 CLOSE_OK。双方同时排空时，本端 CLOSE_OK 排在本端 CLOSE 后。 |
 | 强制关闭 | 释放历史，跳过积压的 DATA 和普通控制帧，在关闭期限内尽力完成关闭交换。 |
 
-写队列为首发 DATA 和 PONG 各留 `SendMessages` 个名额，另为 PING、CLOSE、CLOSE_OK 各留一个名额。PONG 名额耗尽时，`timerLoop` 暂停接收新的 PING 编号，读协程在会话锁外等待。写入进度、排空请求和超时仍可处理。排队的控制帧不会越过前面的 DATA。
+写队列为首发 DATA 和 PONG 各留 `SendMessages` 个名额，另为 PING、CLOSE、CLOSE_OK 各留一个名额。PONG 名额耗尽时，读协程在会话锁外等待。写协程取出 PONG、会话开始排空或绑定失效时都会唤醒读协程。排队的控制帧不会越过前面的 DATA。
 
 首发和补发都在锁外编码。写协程随后在锁内复核绑定、读取当前 `rx` 并更新本链路的 ACK 上限。首发在调用 `WriteData` 之前推进 `txTried`、释放名额并唤醒等待者。网络 I/O 在锁外执行。即使写入报错，对端也可能已经收到这条 DATA，是否补发由下次握手时对端报告的 `rx` 决定。
 
@@ -639,11 +639,11 @@ func (c *Client) Stats() Stats
 
 ## 10. 并发模型与关闭
 
-- 每条活动链路各有一个读循环、写循环和定时循环。`timerLoop` 负责绑定状态迁移和控制帧调度，`writeLoop` 独占链路写入。会话水位、缓冲和绑定由 `Engine.mu` 保护。
+- 每条活动链路各有一个读循环、写循环和定时循环。`writeLoop` 独占链路写入。会话水位、缓冲和绑定由 `Engine.mu` 保护。
 - 网络 I/O、压缩、解密和业务代码都在锁外运行。
 - 读协程解压后、写协程编码后，都在提交进度前核对链路归属。旧链路迟到的写入结果不会更新当前会话的统计。
 - 载荷入队后只读。旧链路和新链路的写协程可以同时读取同一份原文。新消息覆盖历史条目时，正在进行的写入仍持有原文。
-- 解绑时隔离旧代次、记录离线起点，随后取消 I/O 并回收旧循环。宽限期结束时关闭会话并撤销令牌。
+- 解绑时在会话锁内隔离旧链路、记录离线起点。只有成功解绑的一方在锁外取消 I/O 并关闭链路。宽限期结束时关闭会话并撤销令牌。
 - 应用调用 `Close(ctx)` 后，写者按序发送剩余 DATA 和 `CLOSE(Normal)`，由 `CLOSE_OK` 确认最终接收进度。`Shutdown` 按第 8.2 节保留活动写者直到排空或到期。会话终止会取消业务 ctx、唤醒等待者并释放发送历史。
 - 所有 goroutine 都有 ctx 或 done 通道出口；测试用 `goleak` 检查。
 

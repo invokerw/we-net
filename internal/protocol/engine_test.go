@@ -8,6 +8,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1671,6 +1672,46 @@ func TestPongBackpressureDoesNotBlockDrain(t *testing.T) {
 		}
 		p.replyToClose(t, session.Shutdown, 0, last)
 		p.quiet(t)
+	})
+}
+
+type closeCountingLink struct {
+	*tapLink
+	closes atomic.Int32
+}
+
+func (p *closeCountingLink) Close() error {
+	p.closes.Add(1)
+	return p.tapLink.Close()
+}
+
+func TestRebindWhilePongBlocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := session.DefaultLimits()
+		l.SendMessages = 1
+		e := testEngine(t, l, wire.None)
+		defer e.Close(t.Context())
+		old := &closeCountingLink{tapLink: newTap()}
+		old.gate = make(chan struct{})
+		startTap(t, e, old)
+		if _, err := e.TrySend(nil); err != nil {
+			t.Fatal(err)
+		}
+		old.want(t, wire.Data, 1, 0, 0)
+		old.inject(wire.Control{Kind: wire.Ping, PingID: 7})
+		old.inject(wire.Control{Kind: wire.Ping, PingID: 8})
+
+		// 读协程等待第二个 PONG 的名额，写协程阻塞在 DATA。换链后两者都应退出。
+		next := newTap()
+		resumeTap(t, e, next, 2, 1, 0)
+		if e.running != 1 || old.closes.Load() != 1 {
+			t.Fatalf("running bindings = %d, old link closes = %d", e.running, old.closes.Load())
+		}
+		next.inject(wire.Control{Kind: wire.Ping, PingID: 9})
+		if f := next.want(t, wire.Pong, 0, 0, 0); f.PingID != 9 {
+			t.Fatal(f.PingID)
+		}
+		next.quiet(t)
 	})
 }
 

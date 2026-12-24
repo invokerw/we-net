@@ -36,7 +36,7 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 		return false
 	}
 	// 在同一条有序链路上，CLOSE_OK 必须覆盖 CLOSE 之前的全部 DATA。
-	if (f.Kind == wire.CloseOK && (b.state != bindingCloseSent || f.Ack != e.tx.last)) ||
+	if (f.Kind == wire.CloseOK && (!b.closeSent || f.Ack != e.tx.last)) ||
 		(b.peerClose != 0 && f.Kind != wire.CloseOK) {
 		e.terminate(session.ProtocolError)
 		e.mu.Unlock()
@@ -45,7 +45,7 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 	// DATA 跳号时丢弃整帧及其捎带的 ACK，断开当前链路，保留收发进度供 RESUME 使用。
 	seq := frame.Message.Seq
 	if f.Kind == wire.Data && seq > e.rx.received && seq-e.rx.received > 1 {
-		e.unbind(b, session.CursorMismatch)
+		e.unbind(session.CursorMismatch)
 		e.mu.Unlock()
 		b.stop()
 		return false
@@ -61,7 +61,7 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 		return false
 	}
 	now := time.Now()
-	if b.state != bindingCloseSent {
+	if !b.closeSent {
 		b.unbindAt = now.Add(idleTimeout)
 	}
 	e.acknowledge(f.Ack)
@@ -73,31 +73,42 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 			e.rx.append(frame.Message)
 		}
 	case wire.Ping:
-		// 只在锁外等待 PONG 名额，排空和换链仍能及时唤醒读协程。
-		e.mu.Unlock()
-		select {
-		case b.pings <- f.PingID:
-			return true
-		case <-b.ctx.Done():
-			return false
-		}
+		b.queuePong(f.PingID)
 	case wire.Pong:
 		b.probe.receive(f.PingID, now)
 	case wire.Close:
 		b.peerClose = f.Reason
-		b.wake()
 		if e.drainReason == 0 || (f.Reason != session.Normal && f.Reason != session.Shutdown) {
 			e.finish(f.Reason, f.Reason == session.Normal)
+		} else {
+			b.wake()
 		}
 	case wire.CloseOK:
 		e.finish(e.drainReason, b.peerClose == session.Normal)
 		if b.peerClose == 0 {
-			e.unbind(b, e.reason)
+			e.unbind(e.reason)
 			e.mu.Unlock()
 			b.stop()
 			return false
 		}
 	}
+	active := e.active == b // 等待 PONG 名额时可能已换链
 	e.mu.Unlock()
-	return true
+	return active
+}
+
+// PONG 满时在锁外等待。写出、排空和解绑都会唤醒读协程。
+func (b *activeBinding) queuePong(id uint64) {
+	e := b.engine
+	for e.active == b && e.state == session.StateActive && e.drainReason == 0 {
+		if b.pongs < e.sendLimit {
+			b.pongs++
+			b.queueControl(wire.Control{Kind: wire.Pong, PingID: id})
+			return
+		}
+		changed := e.sendChanged.watch()
+		e.mu.Unlock()
+		<-changed
+		e.mu.Lock()
+	}
 }

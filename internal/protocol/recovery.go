@@ -62,7 +62,7 @@ func (e *Engine) ReserveResume(epoch uint64, peer Cursors) (*PreparedResume, err
 		return nil, session.CursorMismatch
 	}
 	if b := e.active; b != nil {
-		e.unbind(b, net.ErrClosed)
+		e.unbind(net.ErrClosed)
 		go b.stop()
 		if e.state == session.StateClosed {
 			// 解绑可能使已经排空的会话完成关闭，不再预留新绑定。
