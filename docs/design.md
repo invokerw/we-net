@@ -86,8 +86,9 @@ we-net/
 │   ├── server.go
 │   ├── serve.go            # 监听、接入与停服
 │   ├── admission.go        # 连接与握手名额管理
-│   ├── handshake.go        # 握手与身份校验
-│   ├── candidate.go        # OPEN / RESUME 预留、提交和放弃
+│   ├── handshake.go        # 链路协商和请求分流
+│   ├── open.go             # 分配会话、确认和首次提交
+│   ├── resume.go           # 身份验证、预留、双向补发和恢复提交
 │   ├── registry.go         # 会话索引、首次启动、冻结与排空
 │   ├── offline.go          # 离线状态跟踪与到期回收
 │   ├── expiry.go           # 到期时间索引
@@ -96,7 +97,9 @@ we-net/
 ├── client/
 │   ├── client.go
 │   ├── connect.go          # 建连、会话交付、后台恢复和关闭
-│   ├── handshake.go        # 拨号和 OPEN / RESUME 握手
+│   ├── handshake.go        # 拨号、链路协商和握手分流
+│   ├── open.go             # 首次握手与身份保存
+│   ├── resume.go           # 恢复参数核对、双向补发和恢复提交
 │   ├── reconnect.go        # 重试、退避和恢复截止时间
 │   └── options.go
 ├── internal/protocol/
@@ -110,7 +113,8 @@ we-net/
 │   ├── inbound.go          # 入站帧校验、接收与 ACK 处理
 │   ├── outbound.go         # DATA 排队、帧写出与进度报告
 │   ├── lifecycle.go        # 状态变化、快照与停服
-│   ├── recovery.go         # 游标、预留与绑定提交
+│   ├── recovery.go         # 游标、恢复预留与恢复提交
+│   ├── replay.go           # 握手期间双向补发
 │   ├── sendbuf.go          # DATA 入队与滚动历史
 │   ├── recvbuf.go          # 接收队列与处理进度
 │   ├── wire/
@@ -383,6 +387,8 @@ OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。恢复握手中的 DATA 按序�
 
 ### 7.1 状态
 
+服务端在发送 OPEN_OK 前登记新会话。首次握手尚未提交时，启用恢复且令牌和参数匹配的并发 RESUME 返回 `Busy`。服务端写完 READY_OK、客户端收到并校验 READY_OK 后各自调用 `CommitOpen`。两端的调用链和失败处理见 [OPEN 与 RESUME 握手实现](handshake-split.md)。
+
 服务端用随机 128 位 `SessionID` 索引内存会话。首次 OPEN 时服务端用 `crypto/rand` 生成 256 位恢复令牌，只保存摘要并恒时比较。
 
 | 状态 | 进入条件与对外行为 |
@@ -425,8 +431,8 @@ sequenceDiagram
     Note over C,S: 放行待首发 DATA，通知已交付的会话恢复成功
 ```
 
-1. 客户端发送 RESUME，头部 `ack = C.rx` 表示最后连续接收的下行序号。服务端验证令牌、保护方式和固定参数后调用 `Reserve`。通过后隔离旧链路，保留下行补发引用，用同一份游标快照回复 RESUME_OK。响应头部的 `ack = S.rx` 表示最后连续接收的上行序号。同一时刻只允许一个候选绑定，其他尝试返回 `Busy`。每次预留的新 `epoch` 必须大于上一次。
-2. 客户端收到 RESUME_OK 后也调用 `Reserve`。两端各自检查 `max(txAck, floor) ≤ 对端.rx ≤ txTried` 和 `对端.txAck ≤ 本地.rx ≤ 对端.txTried`。游标回退、超前或历史不足时发 `REJECT(CursorMismatch)`。预留时保留 `(对端.rx, txTried]` 的只读引用。握手期间新消息覆盖这段历史不影响本轮补发。
+1. 客户端发送 RESUME，头部 `ack = C.rx` 表示最后连续接收的下行序号。服务端验证令牌、保护方式和固定参数后调用 `ReserveResume`。通过后隔离旧链路，保留下行补发引用，用同一份游标快照回复 RESUME_OK。响应头部的 `ack = S.rx` 表示最后连续接收的上行序号。同一时刻只允许一个候选绑定，其他尝试返回 `Busy`。每次预留的新 `epoch` 必须大于上一次。
+2. 客户端收到 RESUME_OK 后也调用 `ReserveResume`。两端各自检查 `max(txAck, floor) ≤ 对端.rx ≤ txTried` 和 `对端.txAck ≤ 本地.rx ≤ 对端.txTried`。游标回退、超前或历史不足时发 `REJECT(CursorMismatch)`。预留时保留 `(对端.rx, txTried]` 的只读引用。握手期间新消息覆盖这段历史不影响本轮补发。
 3. [双向补发](../internal/protocol/replay.go)直接读写候选链路。上行和下行同时进行，只有一端缺包时仅传输对应方向的数据。每条 DATA 必须在补发区间内且序号恰为 `rx+1`，捎带的 ACK 不能超过本端在本次握手中已尝试发送的序号。双方收发结束后才交回候选链路的读写权。一个方向出错时取消另一个方向，超时沿用握手期限。
 4. 接收入队立即推进 `rx`。如果途中断线，下一次握手从各自最新的接收进度继续。已经收到部分补发消息时，对端不能在重试时缩短该区间的截止序号。发送方每成功写出一条补发消息，`Sent` 和 `Retransmits` 各加一。握手 DATA 不推进 `txTried` 或 `txAck`。
 5. 客户端写完上行且下行已入队到 `S.txTried` 后，发送 `READY(epoch, ack=S.txTried)`。服务端写完下行、收齐上行，核对 READY 的代次和确认进度后回复 `READY_OK(epoch, ack=C.txTried)`。即使两端都没有缺包也要交换这两帧。待首发区间 `(txTried, txLast]` 必须完整。发送 READY 或 READY_OK 前若发现 `floor > txTried`，回复 `REJECT(CursorMismatch)`。

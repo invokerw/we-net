@@ -153,29 +153,34 @@ type testLink interface {
 	replayLink
 }
 
-func commitTestLink(t testing.TB, e *Engine, link testLink, epoch uint64, peer Cursors) {
+func openTestLink(t testing.TB, e *Engine, link ActiveLink) {
+	t.Helper()
+	if err := e.CommitOpen(link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func resumeTestLink(t testing.TB, e *Engine, link testLink, epoch uint64, peer Cursors) {
 	t.Helper()
 	prepared := reserveTest(t, e, epoch, peer)
-	if epoch > 1 {
-		if err := prepared.Replay(t.Context(), link); err != nil {
-			t.Fatal(err)
-		}
+	if err := prepared.Replay(t.Context(), link); err != nil {
+		t.Fatal(err)
 	}
-	if err := e.Commit(link, prepared); err != nil {
+	if err := prepared.Commit(link); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func startTap(t *testing.T, e *Engine, p testLink) {
 	t.Helper()
-	commitTestLink(t, e, p, 1, Cursors{})
+	openTestLink(t, e, p)
 	synctest.Wait()
 }
 
 func resumeTap(t *testing.T, e *Engine, p testLink, epoch, peerRx, peerEnd uint64) {
 	t.Helper()
 	peer := Cursors{Rx: peerRx, TxTried: peerEnd}
-	commitTestLink(t, e, p, epoch, peer)
+	resumeTestLink(t, e, p, epoch, peer)
 	synctest.Wait()
 }
 
@@ -223,7 +228,7 @@ func TestRecoveryEventsWaitForOnOpen(t *testing.T) {
 		startTap(t, e, newTap())
 		e.Detach()
 		for epoch := uint64(2); epoch < 5; epoch++ {
-			if _, err := e.Reserve(epoch, Cursors{}); err != nil {
+			if _, err := e.ReserveResume(epoch, Cursors{}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -318,13 +323,10 @@ func TestOpenCommitStartsQueuedData(t *testing.T) {
 		if _, err := e.TrySend([]byte{1}); err != nil {
 			t.Fatal(err)
 		}
-		prepared, err := e.Reserve(1, Cursors{})
-		if err != nil || e.State() != session.StateOpening || e.active != nil || e.running != 0 {
-			t.Fatal(err, e.Stats())
+		if e.State() != session.StateOpening || e.active != nil || e.running != 0 {
+			t.Fatal(e.Stats())
 		}
-		if err := e.Commit(p, prepared); err != nil {
-			t.Fatal(err)
-		}
+		openTestLink(t, e, p)
 		// 提交绑定后立刻追加 DATA。引擎只写活动帧，按入队顺序发出两条消息。
 		if _, err := e.TrySend([]byte{2}); err != nil {
 			t.Fatal(err)
@@ -407,7 +409,7 @@ func TestDataGapDiscardsWholeFrameAndResumes(t *testing.T) {
 		if err := <-finished; err != nil {
 			t.Fatal(err)
 		}
-		if err := e.Commit(p, prepared); err != nil {
+		if err := prepared.Commit(p); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -770,7 +772,7 @@ func TestSendBufBytesWithCompressedReplay(t *testing.T) {
 			t.Fatal(err)
 		}
 		next.quiet(t)
-		if err := e.Commit(next, prepared); err != nil {
+		if err := prepared.Commit(next); err != nil {
 			t.Fatal(err)
 		}
 		next.want(t, wire.Data, 2, 1, 0)
@@ -1103,7 +1105,7 @@ func TestRollingReplayStorage(t *testing.T) {
 		if e.tx.floor != 10 || e.Stats().SendBufBytes != 5 || e.Stats().Acked != 7 {
 			t.Fatal(e.tx.floor, e.Stats())
 		}
-		if _, err := e.Reserve(2, Cursors{Rx: 9}); err != session.CursorMismatch {
+		if _, err := e.ReserveResume(2, Cursors{Rx: 9}); err != session.CursorMismatch {
 			t.Fatal(err)
 		}
 		p = newTap()
@@ -1144,10 +1146,10 @@ func TestAckProgressAcrossHistoryOverwrite(t *testing.T) {
 			t.Fatal(s, e.tx.floor)
 		}
 		e.Detach()
-		if _, err := e.Reserve(2, Cursors{Rx: 1}); err != session.CursorMismatch {
+		if _, err := e.ReserveResume(2, Cursors{Rx: 1}); err != session.CursorMismatch {
 			t.Fatal(err)
 		}
-		prepared, err := e.Reserve(2, Cursors{Rx: 3})
+		prepared, err := e.ReserveResume(2, Cursors{Rx: 3})
 		if err != nil || prepared.Local.TxAck != 1 || e.Cursors() != prepared.Local {
 			t.Fatal(prepared, err)
 		}
@@ -1160,17 +1162,17 @@ func TestAckProgressAcrossHistoryOverwrite(t *testing.T) {
 		if s := e.Stats(); s.Acked != 1 || s.Inflight != 3 || s.SendBufBytes != 2 || e.tx.lookup(3) == nil {
 			t.Fatal(s, e.Cursors())
 		}
-		if err := e.Commit(p, prepared); err != nil {
+		if err := prepared.Commit(p); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := e.Reserve(3, Cursors{Rx: 2}); err != session.CursorMismatch || e.State() != session.StateActive {
+		if _, err := e.ReserveResume(3, Cursors{Rx: 2}); err != session.CursorMismatch || e.State() != session.StateActive {
 			t.Fatal(err, e.State())
 		}
 		if s := e.Stats(); s.State != session.StateActive || s.Acked != 4 || s.SendBufBytes != 2 {
 			t.Fatal(s)
 		}
 		e.Detach()
-		if _, err := e.Reserve(3, Cursors{Rx: 3}); err != session.CursorMismatch {
+		if _, err := e.ReserveResume(3, Cursors{Rx: 3}); err != session.CursorMismatch {
 			t.Fatal(err)
 		}
 	})
@@ -1277,7 +1279,7 @@ func TestOverflowRejectsOnlyNextInOrderDATA(t *testing.T) {
 			if _, err := e.Recv(t.Context()); err != session.ReceiveQueueFull {
 				t.Fatal(err)
 			}
-			if _, err := e.Reserve(3, Cursors{TxTried: 2}); err != session.ReceiveQueueFull {
+			if _, err := e.ReserveResume(3, Cursors{TxTried: 2}); err != session.ReceiveQueueFull {
 				t.Fatal(err)
 			}
 		})
@@ -1402,7 +1404,7 @@ func TestDrainedDisconnectDoesNotResume(t *testing.T) {
 				p.want(t, wire.Close, 0, 0, 0)
 				if name == "disconnect" {
 					e.Detach()
-				} else if _, err := e.Reserve(2, Cursors{Rx: 1}); err != session.SessionGone {
+				} else if _, err := e.ReserveResume(2, Cursors{Rx: 1}); err != session.SessionGone {
 					t.Fatal(err)
 				}
 				if e.State() != session.StateClosed {
@@ -1604,7 +1606,7 @@ func TestEnqueueOverwritesHistoryWhileWriteBlocked(t *testing.T) {
 			// 已被覆盖的 DATA 仍可确认。后续首发要捎带写出时的最新 ACK。
 			p.pong(1)
 			p.data(1, nil)
-			if _, err := e.Reserve(2, Cursors{Rx: 1, TxTried: 1}); err != session.CursorMismatch || e.State() != session.StateActive {
+			if _, err := e.ReserveResume(2, Cursors{Rx: 1, TxTried: 1}); err != session.CursorMismatch || e.State() != session.StateActive {
 				t.Fatal(err, e.State())
 			}
 			if detach {
@@ -1612,7 +1614,7 @@ func TestEnqueueOverwritesHistoryWhileWriteBlocked(t *testing.T) {
 				if s := e.Stats(); s.SendBufBytes != 7 || s.Acked != 1 {
 					t.Fatal(s)
 				}
-				if _, err := e.Reserve(2, Cursors{Rx: 1, TxTried: 1}); err != session.CursorMismatch {
+				if _, err := e.ReserveResume(2, Cursors{Rx: 1, TxTried: 1}); err != session.CursorMismatch {
 					t.Fatal(err)
 				}
 				return

@@ -28,17 +28,13 @@ func (s *Server) rejectCandidate(ctx context.Context, b *protocol.Binding, err e
 	b.Reject(ctx, reason)
 }
 
-// handshake 完成链路协商和 OPEN 或 RESUME 握手。写完 READY_OK 后才提交绑定。
-// 提交前失败则撤销预留、释放名额并关闭链路。
+// handshake 完成链路协商。读取首帧后，所选流程负责应答、提交和撤销预留。
 func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link *admittedLink, scheme string) {
-	committed, resuming := false, false
+	committed := false
 	defer func() {
 		if !committed {
 			link.finishHandshake()
 			link.Close()
-			if resuming {
-				s.sessions.resumeFailed()
-			}
 		}
 	}()
 	compression := wire.None
@@ -58,52 +54,10 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 		s.rejectCandidate(ctx, b, err)
 		return
 	}
-	resuming = req.Kind == wire.Resume
-	if resuming {
-		s.sessions.resumeAttempted()
+	switch req.Kind {
+	case wire.Open:
+		committed = s.open(ctx, b, link.finishHandshake)
+	case wire.Resume:
+		committed = s.resume(ctx, cancel, b, req, link.finishHandshake)
 	}
-	cand, reply, err := s.sessions.reserve(ctx, cancel, b.Offer, req)
-	if err != nil {
-		s.rejectCandidate(ctx, b, err)
-		return
-	}
-	defer func() {
-		if !committed {
-			s.sessions.abandon(cand)
-		}
-	}()
-	if err := b.WriteControl(ctx, reply); err != nil {
-		return
-	}
-	if resuming {
-		if err := cand.prepared.Replay(ctx, b); err != nil {
-			// 客户端收到 RESUME_OK 后可能发现上行历史不足，直接结束本轮握手。
-			if err != session.CursorMismatch {
-				s.rejectCandidate(ctx, b, err)
-			}
-			return
-		}
-	}
-	ready, err := b.ReadCandidate(ctx, wire.Ready, wire.Reject)
-	if err != nil {
-		s.rejectCandidate(ctx, b, err)
-		return
-	}
-	if resuming && ready.Kind == wire.Reject && ready.Reason == session.CursorMismatch {
-		return
-	}
-	if ready.Kind != wire.Ready || ready.Epoch != reply.Epoch || ready.Ack != reply.TxTried {
-		s.rejectCandidate(ctx, b, session.ProtocolError)
-		return
-	}
-	if err := s.sessions.beginReadyOK(ctx, cand); err != nil {
-		s.rejectCandidate(ctx, b, err)
-		return
-	}
-	ok := wire.Control{Kind: wire.ReadyOK, Epoch: reply.Epoch, Ack: req.TxTried}
-	if err := b.WriteControl(ctx, ok); err != nil {
-		return
-	}
-	// 对端可能已经开始收发活动帧，此后不能再发送 REJECT。
-	committed = s.sessions.commit(cand, b, link.finishHandshake) == nil
 }

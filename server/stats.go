@@ -30,18 +30,6 @@ func (s *Server) Stats() Stats {
 	return st
 }
 
-func (r *sessionRegistry) resumeAttempted() {
-	r.mu.Lock()
-	r.totals.ResumeAttempts++
-	r.mu.Unlock()
-}
-
-func (r *sessionRegistry) resumeFailed() {
-	r.mu.Lock()
-	r.totals.ResumeFailures++
-	r.mu.Unlock()
-}
-
 // stats 先回收过期会话，再将已移除会话的累计计数与在册会话的实时数据合并。
 func (r *sessionRegistry) stats() Stats {
 	r.mu.Lock()

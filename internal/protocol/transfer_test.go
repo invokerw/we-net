@@ -138,8 +138,8 @@ func TestEncryptedBidirectionalFaults(t *testing.T) {
 			t.Fatal(seq, err)
 		}
 	}
-	commitTestLink(t, a, ac, 1, Cursors{})
-	commitTestLink(t, b, bc, 1, Cursors{})
+	openTestLink(t, a, ac)
+	openTestLink(t, b, bc)
 	drained := make(chan error, 2)
 	for side, dst := range []*Engine{b, a} {
 		go func() {
@@ -213,11 +213,14 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 	for round := range 2 {
 		capture := make(chan []byte, 16)
 		local, peer := tcpBindings(t, ctx, key, capture)
-		epoch := uint64(round + 1)
-		if _, err := e.Reserve(epoch, Cursors{Rx: 2}); !errors.Is(err, session.CursorMismatch) {
-			t.Fatal(err)
+		if round == 0 {
+			openTestLink(t, e, local)
+		} else {
+			if _, err := e.ReserveResume(2, Cursors{Rx: 2}); !errors.Is(err, session.CursorMismatch) {
+				t.Fatal(err)
+			}
+			resumeTestLink(t, e, local, 2, Cursors{})
 		}
-		commitTestLink(t, e, local, epoch, Cursors{})
 		<-capture // 跳过握手时的 KEY_REQ
 		f, err := peer.ReadActive(ctx, e.codec)
 		if err != nil || f.Message.Seq != 1 || !bytes.Equal(payload, f.Message.Payload) {

@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"sync"
@@ -60,7 +61,7 @@ type Engine struct {
 	stats session.Stats // 累计计数，生成快照时再补入当前队列和链路数据
 }
 
-// NewEngine 创建处于 StateOpening 的会话，按本端限制分配队列，待 Commit 后启动链路读写。
+// NewEngine 创建处于 StateOpening 的会话，按本端限制分配队列，首次绑定提交后启动链路读写。
 func NewEngine(id session.ID, limits session.Limits, codec *wire.DataCodec) (*Engine, error) {
 	if err := limits.Validate(); err != nil {
 		return nil, err
@@ -73,6 +74,40 @@ func NewEngine(id session.ID, limits session.Limits, codec *wire.DataCodec) (*En
 		tx: newSendBuffer(limits), sendLimit: limits.SendMessages,
 		rx: newRecvBuffer(limits),
 	}, nil
+}
+
+var errNilActiveLink = errors.New("protocol: nil active link")
+
+// CommitOpen 只接受尚未离线的新会话。首次 READY 交换的代次固定为 1。
+func (e *Engine) CommitOpen(link ActiveLink) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if link == nil {
+		return errNilActiveLink
+	}
+	if e.state == session.StateClosed {
+		return e.reason
+	}
+	if e.state != session.StateOpening {
+		return session.ProtocolError
+	}
+	// 引擎允许绑定前排队，但不能跳过已被覆盖的待首发消息。
+	if e.tx.floor != 0 {
+		return session.CursorMismatch
+	}
+	e.epoch = 1
+	e.activateLocked(link)
+	return nil
+}
+
+// activateLocked 只安装已通过校验的链路，在持有 e.mu 时交付待首发消息。
+func (e *Engine) activateLocked(link ActiveLink) {
+	b := newActiveBinding(e, link)
+	e.active = b
+	e.running++
+	b.queueRange(e.tried, e.tx.last)
+	e.transition(session.StateActive, nil)
+	go b.run()
 }
 
 // SetLogger 在首次绑定链路前设置本端的诊断日志记录器。

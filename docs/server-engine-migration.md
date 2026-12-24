@@ -32,7 +32,7 @@ flowchart TD
     Events --> Handler[EventHandler]
 ```
 
-- [握手](../server/handshake.go) 通过[候选链路](../server/candidate.go)操作[注册表](../server/registry.go)。两端共用[恢复逻辑](../internal/protocol/recovery.go)。
+- 当前[握手入口](../server/handshake.go)将[首次握手](../server/open.go)和[恢复握手](../server/resume.go)分开，两者共用[注册表](../server/registry.go)。两端共用[恢复逻辑](../internal/protocol/recovery.go)。
 - v4 发送经服务端句柄或通用句柄进入发送缓冲。v6 两端统一通过[通用句柄](../internal/protocol/session.go)进入[发送缓冲](../internal/protocol/sendbuf.go)。[写循环](../internal/protocol/active.go)通过[出站调度](../internal/protocol/outbound.go)选择下一帧，旧写者归还自己持有的条目。
 - 读循环将帧交给[入站处理](../internal/protocol/inbound.go)。[接收缓冲](../internal/protocol/recvbuf.go)入队后推进接收水位，[消息消费](../internal/protocol/handler.go)成功后推进业务处理水位。
 - [Dispatcher](../internal/protocol/events.go) 保留业务事件的顺序。[Changes](../internal/protocol/changes.go) 为[离线检查](../server/offline.go)合并状态和存储变化，允许一次读取最终状态。

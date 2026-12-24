@@ -11,17 +11,16 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// entry 在会话存续期间保留同一个引擎，候选连接和离线索引随链路状态更新。
+// entry 在会话存续期间保留同一个引擎，恢复预留和离线索引随链路状态更新。
 type entry struct {
-	engine  *protocol.Engine
-	pending *protocol.Dispatcher // 等待首次握手成功后启动的事件分派器
-	digest  secure.TokenDigest   // 恢复令牌摘要，用于验证重连请求
-	offer   protocol.Offer       // 握手时固定的链路与通信参数
+	engine *protocol.Engine
+	digest secure.TokenDigest // 恢复令牌摘要，用于验证重连请求
+	offer  protocol.Offer     // 握手时固定的链路与通信参数
 
-	candidate  *candidate // 当前正在握手、尚未提交的候选连接预留
-	epoch      uint64     // 连接代次，首次为 1，每次成功预留重连时递增
-	detachedAt time.Time  // 离线时间
-	index      int        // 在离线最小堆中的位置，`-1` 表示不在堆中
+	resuming   *resumeAttempt // 当前尚未提交的恢复握手
+	epoch      uint64         // 连接代次，首次为 1，每次成功预留重连时递增
+	detachedAt time.Time      // 离线时间
+	index      int            // 在离线最小堆中的位置，`-1` 表示不在堆中
 }
 
 // mu 让预留、READY 处理、过期回收和冻结操作串行执行。
@@ -57,16 +56,10 @@ func (r *sessionRegistry) register(e *entry) {
 	e.index = -1
 	id := e.engine.ID()
 	r.shard(id)[id] = e
-	e.pending = e.engine.Subscribe(r.changes)
 }
 
-// 首次 OPEN 提交后启动业务协程。后续 RESUME 复用同一个协程和会话对象。
-func (r *sessionRegistry) startHandler(e *entry) {
-	events := e.pending
-	if events == nil {
-		return
-	}
-	e.pending = nil
+// startHandler 只在 OPEN 提交后调用一次。历次恢复沿用原会话的业务协程。
+func (r *sessionRegistry) startHandler(e *entry, events *protocol.Dispatcher) {
 	r.handlers.Go(func() {
 		events.Run(e.engine.Session(), r.handler)
 		// 在服务端调用 OnShutdown 前，等待旧链路的写协程退出。
@@ -81,13 +74,9 @@ func (r *sessionRegistry) retire(e *entry) {
 	delete(r.shard(id), id)
 	r.removeOffline(e)
 	e.digest = secure.TokenDigest{}
-	if e.candidate != nil {
-		e.candidate.cancel()
-		e.candidate = nil
-	}
-	if e.pending != nil {
-		e.pending.Discard()
-		e.pending = nil
+	if e.resuming != nil {
+		e.resuming.cancel()
+		e.resuming = nil
 	}
 	r.changes.Forget(e.engine)
 	stats := e.engine.Stats()

@@ -18,9 +18,9 @@ type replayHandler struct {
 	message func(context.Context, session.Session) error
 }
 
-func reserveTest(t testing.TB, e *Engine, epoch uint64, peer Cursors) *PreparedBinding {
+func reserveTest(t testing.TB, e *Engine, epoch uint64, peer Cursors) *PreparedResume {
 	t.Helper()
-	p, err := e.Reserve(epoch, peer)
+	p, err := e.ReserveResume(epoch, peer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,24 +43,49 @@ func observeReplay(e *Engine, h *replayHandler) {
 func TestBindingRequiresHandshakeEpoch(t *testing.T) {
 	e := testEngine(t, session.DefaultLimits(), wire.None)
 	defer e.Close(t.Context())
-	for _, epoch := range []uint64{0, 2} {
-		if _, err := e.Reserve(epoch, Cursors{}); err != session.ProtocolError {
-			t.Fatalf("OPEN epoch %d: %v", epoch, err)
+	for _, epoch := range []uint64{0, 1, 2} {
+		if _, err := e.ReserveResume(epoch, Cursors{}); err != session.ProtocolError {
+			t.Fatalf("RESUME during OPEN epoch %d: %v", epoch, err)
 		}
 	}
-	initial, err := e.Reserve(1, Cursors{})
-	if err != nil {
-		t.Fatal(err)
-	}
 	e.Detach()
-	if err := e.Commit(newTap(), initial); err != session.ProtocolError {
+	if err := e.CommitOpen(newTap()); err != session.ProtocolError {
 		t.Fatal("accepted abandoned OPEN", err)
 	}
 	for _, epoch := range []uint64{0, 1} {
-		if _, err := e.Reserve(epoch, Cursors{}); err != session.ProtocolError {
+		if _, err := e.ReserveResume(epoch, Cursors{}); err != session.ProtocolError {
 			t.Fatalf("RESUME epoch %d: %v", epoch, err)
 		}
 	}
+}
+
+func TestOpenRejectsPendingGap(t *testing.T) {
+	limits := session.DefaultLimits()
+	limits.ReplayMessages = 1
+	e := testEngine(t, limits, wire.None)
+	defer e.Close(t.Context())
+	if _, err := e.SendBatch(t.Context(), messages(2, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.CommitOpen(newTap()); err != session.CursorMismatch || e.State() != session.StateOpening {
+		t.Fatal(err, e.Stats())
+	}
+}
+
+func TestOpenCannotReplaceBinding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := testEngine(t, session.DefaultLimits(), wire.None)
+		defer e.Close(t.Context())
+		first := newTap()
+		startTap(t, e, first)
+		if err := e.CommitOpen(newTap()); err != session.ProtocolError {
+			t.Fatal(err)
+		}
+		if _, err := e.TrySend(nil); err != nil {
+			t.Fatal(err)
+		}
+		first.want(t, wire.Data, 1, 0, 0)
+	})
 }
 
 // 预留绑定后取出队列中的消息，不改变已承诺的游标，也不触发额外的 ACK。
@@ -77,7 +102,7 @@ func TestResumeReadyUsesAttemptedBoundary(t *testing.T) {
 		if _, err := e.TrySend(nil); err != nil {
 			t.Fatal(err)
 		}
-		prepared, err := e.Reserve(2, Cursors{TxTried: 1})
+		prepared, err := e.ReserveResume(2, Cursors{TxTried: 1})
 		if err != nil || prepared.Local != (Cursors{Rx: 1, TxLast: 1}) || e.State() != session.StateDetached {
 			t.Fatal(prepared, err, e.State())
 		}
@@ -85,7 +110,7 @@ func TestResumeReadyUsesAttemptedBoundary(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := newTap()
-		if err := e.Commit(p, prepared); err != nil {
+		if err := prepared.Commit(p); err != nil {
 			t.Fatal(err)
 		}
 		p.want(t, wire.Data, 1, 1, 0)
@@ -123,7 +148,7 @@ func TestReplayWakesBlockedHandlerAndRejectsFailure(t *testing.T) {
 		}
 		// 接管旧链路会在新绑定提交前唤醒阻塞的回调。
 		// 如果回调将错误返回给上层，恢复就会中止。
-		prepared, err := e.Reserve(2, Cursors{TxTried: 1})
+		prepared, err := e.ReserveResume(2, Cursors{TxTried: 1})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -132,7 +157,7 @@ func TestReplayWakesBlockedHandlerAndRejectsFailure(t *testing.T) {
 		if e.State() != session.StateClosed || !errors.Is(h.closed, session.ErrWouldBlock) || slices.Contains(h.events, "complete") {
 			t.Fatal(h.events, h.closed, e.Stats())
 		}
-		if err := e.Commit(newTap(), prepared); err != session.Normal {
+		if err := prepared.Commit(newTap()); err != session.Normal {
 			t.Fatal(err)
 		}
 	})
@@ -153,7 +178,7 @@ func TestReserveKeepsReplayOnlyForCurrentHandshake(t *testing.T) {
 		old.want(t, wire.Data, 2, 0, 0)
 		second := e.tx.lookup(2)
 		peer := Cursors{Rx: 1}
-		p, err := e.Reserve(2, peer)
+		p, err := e.ReserveResume(2, peer)
 		if err != nil || len(p.replay) != 1 || p.replay[0] != second {
 			t.Fatal("missing original replay entry", p, err)
 		}
@@ -169,7 +194,7 @@ func TestReserveKeepsReplayOnlyForCurrentHandshake(t *testing.T) {
 			t.Fatal(err, e.Stats())
 		}
 		// 本轮握手未提交。下轮必须按当前历史重新校验，不能借用上轮的引用。
-		if _, err := e.Reserve(3, peer); err != session.CursorMismatch {
+		if _, err := e.ReserveResume(3, peer); err != session.CursorMismatch {
 			t.Fatal(err)
 		}
 	})
@@ -189,7 +214,7 @@ func TestReplayQueueAcrossFailedReadyAndPartialAck(t *testing.T) {
 		old.want(t, wire.Data, 1, 0, 0)
 		old.want(t, wire.Data, 2, 0, 0)
 		e.Detach()
-		if _, err := e.Reserve(2, Cursors{}); err != nil {
+		if _, err := e.ReserveResume(2, Cursors{}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := e.SendBatch(t.Context(), [][]byte{{3}, {4}}); err != nil {
@@ -213,7 +238,7 @@ func TestReplayQueueAcrossFailedReadyAndPartialAck(t *testing.T) {
 		// 应答丢失。下一轮对端只报告收到 1，必须重发 2，并拒绝上轮的迟到提交。
 		p = newTap()
 		current := reserveTest(t, e, 4, Cursors{Rx: 1})
-		if err := e.Commit(newTap(), failed); err != session.ProtocolError {
+		if err := failed.Commit(newTap()); err != session.ProtocolError {
 			t.Fatal(err)
 		}
 		if err := current.Replay(t.Context(), p); err != nil {
@@ -221,7 +246,7 @@ func TestReplayQueueAcrossFailedReadyAndPartialAck(t *testing.T) {
 		}
 		p.want(t, wire.Data, 2, 0, 0)
 		p.quiet(t)
-		if err := e.Commit(p, current); err != nil {
+		if err := current.Commit(p); err != nil {
 			t.Fatal(err)
 		}
 		for seq := uint64(3); seq <= 5; seq++ {
@@ -290,7 +315,7 @@ func TestReplayDoesNotWaitForHandler(t *testing.T) {
 		if s := e.Stats(); s.State != session.StateDetached || s.Received != 1 || s.Enqueued != 1 || s.Sent != 0 {
 			t.Fatal(s)
 		}
-		if err := e.Commit(link, p); err != nil {
+		if err := p.Commit(link); err != nil {
 			t.Fatal(err)
 		}
 		link.want(t, wire.Data, 1, 1, 0)
@@ -314,7 +339,7 @@ func TestReplayInterruptedReceiveKeepsProgress(t *testing.T) {
 		if err := p.Replay(ctx, first); err != context.DeadlineExceeded {
 			t.Fatal(err)
 		}
-		if err := e.Commit(first, p); err != session.ProtocolError {
+		if err := p.Commit(first); err != session.ProtocolError {
 			t.Fatal(err)
 		}
 		if cur := e.Cursors(); cur.Rx != 1 || e.State() != session.StateDetached {
@@ -329,7 +354,7 @@ func TestReplayInterruptedReceiveKeepsProgress(t *testing.T) {
 				t.Fatal(m, err)
 			}
 		}
-		if _, err := e.Reserve(4, Cursors{TxTried: 2}); err != session.CursorMismatch || e.State() != session.StateActive {
+		if _, err := e.ReserveResume(4, Cursors{TxTried: 2}); err != session.CursorMismatch || e.State() != session.StateActive {
 			t.Fatal(err, e.State())
 		}
 	})
@@ -451,7 +476,7 @@ func TestReplayWriteFailureCancelsRead(t *testing.T) {
 		if err := p.Replay(t.Context(), failingWrite{newTap()}); err != io.ErrUnexpectedEOF {
 			t.Fatal(err)
 		}
-		if err := e.Commit(newTap(), p); err != session.ProtocolError {
+		if err := p.Commit(newTap()); err != session.ProtocolError {
 			t.Fatal(err)
 		}
 		if s := e.Stats(); s.State != session.StateDetached || s.Retransmits != 0 || s.Acked != 0 {
@@ -474,7 +499,7 @@ func TestCommitRechecksPendingAfterReady(t *testing.T) {
 		if _, err := e.SendBatch(t.Context(), messages(2, 1)); err != nil {
 			t.Fatal(err)
 		}
-		if err := e.Commit(newTap(), p); err != session.CursorMismatch || e.State() != session.StateDetached {
+		if err := p.Commit(newTap()); err != session.CursorMismatch || e.State() != session.StateDetached {
 			t.Fatal(err, e.Stats())
 		}
 	})

@@ -14,7 +14,7 @@ type replayLink interface {
 
 // Replay 在 RESUME_OK 和 READY 之间交换缺失的 DATA。双向都有缺口时并发读写，
 // 避免双方都填满发送缓冲后等待对端读取。返回前收回读写权，握手才可继续。
-func (p *PreparedBinding) Replay(ctx context.Context, link replayLink) error {
+func (p *PreparedResume) Replay(ctx context.Context, link replayLink) error {
 	if len(p.replay) == 0 {
 		return p.receiveReplay(ctx, link)
 	}
@@ -38,7 +38,7 @@ func (p *PreparedBinding) Replay(ctx context.Context, link replayLink) error {
 }
 
 // 补发使用预留时保留的原文和原序号，不占首发名额，也不推进 tried。
-func (p *PreparedBinding) sendReplay(ctx context.Context, link replayLink) error {
+func (p *PreparedResume) sendReplay(ctx context.Context, link replayLink) error {
 	e := p.engine
 	for _, item := range p.replay {
 		body, err := e.codec.EncodeBody(item.payload)
@@ -73,7 +73,7 @@ func (p *PreparedBinding) sendReplay(ctx context.Context, link replayLink) error
 
 // 每条 DATA 入队就保存接收进度。若握手中断，下一轮从新的 received 之后续传。
 // 对端捎带的 ACK 只做越界检查，成功提交绑定时再采纳 READY 的最终确认。
-func (p *PreparedBinding) receiveReplay(ctx context.Context, link replayLink) error {
+func (p *PreparedResume) receiveReplay(ctx context.Context, link replayLink) error {
 	e := p.engine
 	for received := p.Local.Rx; received < p.peerEnd; received++ {
 		msg, ack, err := link.readReplay(ctx, e.codec)

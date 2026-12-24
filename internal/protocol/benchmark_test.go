@@ -35,8 +35,8 @@ func BenchmarkOrderedSession(b *testing.B) {
 			sender, receiver := testEngine(b, l, tc.compression), testEngine(b, l, tc.compression)
 			defer sender.Close(ctx)
 			defer receiver.Close(ctx)
-			commitTestLink(b, sender, client, 1, Cursors{})
-			commitTestLink(b, receiver, server, 1, Cursors{})
+			openTestLink(b, sender, client)
+			openTestLink(b, receiver, server)
 			const count = 16
 			msgs := make([][]byte, count)
 			for i := range msgs {

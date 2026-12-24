@@ -68,7 +68,7 @@ func (l *handshakeLink) read(t *testing.T, kind wire.Kind) wire.Control {
 	return f
 }
 
-func beginHandshake(t *testing.T, s *Server, req wire.Control) (*handshakeLink, wire.Control) {
+func sendRequest(t *testing.T, s *Server, req wire.Control) *handshakeLink {
 	t.Helper()
 	l := &handshakeLink{in: make(chan []byte), out: make(chan []byte), closed: make(chan struct{})}
 	link := s.admission.take(l, s.limits)
@@ -76,6 +76,12 @@ func beginHandshake(t *testing.T, s *Server, req wire.Control) (*handshakeLink, 
 	go func() { defer cancel(); s.handshake(ctx, cancel, link, transport.SchemeTCP) }()
 	<-l.out // SERVER_HELLO
 	l.send(t, req)
+	return l
+}
+
+func beginHandshake(t *testing.T, s *Server, req wire.Control) (*handshakeLink, wire.Control) {
+	t.Helper()
+	l := sendRequest(t, s, req)
 	kind := wire.OpenOK
 	if req.Kind == wire.Resume {
 		kind = wire.ResumeOK
@@ -97,6 +103,22 @@ func newHandshakeServer(t *testing.T) (*Server, *testHandler) {
 	return s, h
 }
 
+func TestOpenRejectsResumeReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, h := newHandshakeServer(t)
+		link, opened := beginHandshake(t, s, wire.Control{Kind: wire.Open})
+		link.send(t, wire.Control{Kind: wire.Ready, Epoch: 2})
+		if reject := link.read(t, wire.Reject); reject.Reason != session.ProtocolError {
+			t.Fatal(reject)
+		}
+		link.Close()
+		synctest.Wait()
+		if st := s.Stats(); st.HandshakesInFlight != 0 || st.ResumeAttempts != 0 || len(h.sessions) != 0 || s.sessions.shard(opened.SID)[opened.SID] != nil {
+			t.Fatal("invalid READY left an OPEN registered or published", st)
+		}
+	})
+}
+
 func TestOpenReadyOKWriteFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, h := newHandshakeServer(t)
@@ -109,6 +131,73 @@ func TestOpenReadyOKWriteFailure(t *testing.T) {
 		synctest.Wait()
 		if st := s.Stats(); st.HandshakesInFlight != 0 || len(h.sessions) != 0 || s.sessions.shard(opened.SID)[opened.SID] != nil {
 			t.Fatal("failed OPEN still registered or published", st)
+		}
+	})
+}
+
+// OPEN_OK 送达后，原连接可能仍在等 READY 或正在写 READY_OK。
+// 此时报告 SessionGone 会使首次 Connect 放弃原身份并创建第二个会话。
+func TestResumeDuringOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, h := newHandshakeServer(t)
+		first, opened := beginHandshake(t, s, wire.Control{Kind: wire.Open})
+		reject := func(req wire.Control, want session.Reason) {
+			t.Helper()
+			l := sendRequest(t, s, req)
+			if f := l.read(t, wire.Reject); f.Reason != want {
+				t.Fatal(f.Reason, want)
+			}
+			l.Close()
+			synctest.Wait()
+		}
+		req := resumeRequest(opened)
+		wrong := req
+		wrong.Token[0] ^= 1
+		reject(wrong, session.AuthDenied)
+		reject(req, session.Busy)
+		first.send(t, wire.Control{Kind: wire.Ready, Epoch: 1})
+		reject(req, session.Busy)
+		if st := s.Stats(); st.HandshakesInFlight != 1 || st.ActiveSessions+st.DetachedSessions != 0 || len(h.sessions) != 0 {
+			t.Fatal(st)
+		}
+		first.Close()
+		synctest.Wait()
+		reject(req, session.SessionGone)
+		st := s.Stats()
+		if st.HandshakesInFlight+st.ActiveSessions+st.DetachedSessions != 0 || len(h.sessions) != 0 || st.ResumeFailures != 4 || st.ResumeAttempts != 4 {
+			t.Fatal(st)
+		}
+	})
+}
+
+func TestOpenFreezeDuringReadyOK(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, h := newHandshakeServer(t)
+		link, opened := beginHandshake(t, s, wire.Control{Kind: wire.Open})
+		link.send(t, wire.Control{Kind: wire.Ready, Epoch: 1})
+		// 已经开始写 READY_OK，停服后写成功也不能交付新会话。
+		s.sessions.freeze()
+		link.read(t, wire.ReadyOK)
+		if st := s.Stats(); st.HandshakesInFlight != 0 || len(h.sessions) != 0 || s.sessions.shard(opened.SID)[opened.SID] != nil {
+			t.Fatal(st)
+		}
+	})
+}
+
+func TestImmediateDisconnectAfterOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, h := newHandshakeServer(t)
+		link, opened := beginHandshake(t, s, wire.Control{Kind: wire.Open})
+		link.send(t, wire.Control{Kind: wire.Ready, Epoch: 1})
+		<-link.out // READY_OK 一送达就断开，不等业务协程运行。
+		link.Close()
+		synctest.Wait()
+		if st := s.Stats(); st.DetachedSessions != 1 || st.ResumeAttempts != 0 || len(h.sessions) != 1 {
+			t.Fatal(st)
+		}
+		time.Sleep(s.limits.GracePeriod)
+		if st := s.Stats(); st.DetachedSessions != 0 || s.sessions.shard(opened.SID)[opened.SID] != nil {
+			t.Fatal(st)
 		}
 	})
 }

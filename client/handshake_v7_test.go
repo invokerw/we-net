@@ -23,7 +23,7 @@ import (
 )
 
 func TestOpenRejectsInvalidReply(t *testing.T) {
-	for _, field := range []string{"legacy fields", "truncated", "epoch"} {
+	for _, field := range []string{"legacy fields", "truncated", "epoch", "READY_OK epoch"} {
 		t.Run(field, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
@@ -56,12 +56,26 @@ func TestOpenRejectsInvalidReply(t *testing.T) {
 				reply = reply[:len(reply)-1]
 			case "epoch":
 				reply[25] = 2
+			case "READY_OK epoch":
+				if err := remote.WriteRecord(ctx, reply); err != nil {
+					t.Fatal(err)
+				}
+				ready, err := b.ReadCandidate(ctx, wire.Ready)
+				if err != nil || ready.Epoch != 1 || ready.Ack != 0 {
+					t.Fatal(ready, err)
+				}
+				// 帧本身合法，但恢复代次不能用于首次绑定。
+				reply, err = (wire.Control{Kind: wire.ReadyOK, Epoch: 2}).AppendFrame(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := remote.WriteRecord(ctx, reply); err != nil {
 				t.Fatal(err)
 			}
-			if err := <-done; !errors.Is(err, session.ProtocolError) || c.Stats().DialAttempts != 1 {
-				t.Fatal("accepted inconsistent OPEN_OK", err)
+			err = <-done
+			if st := c.Stats(); !errors.Is(err, session.ProtocolError) || st.DialAttempts != 1 || st.ResumeAttempts != 0 {
+				t.Fatal("accepted or retried invalid OPEN handshake", err, st)
 			}
 		})
 	}

@@ -29,13 +29,14 @@ func TestOfflineSendsAndExpiry(t *testing.T) {
 			defer e.Close(t.Context())
 			token, digest := secure.NewToken()
 			r.register(&entry{engine: e, epoch: 1, digest: digest})
+			e.Subscribe(r.changes)
 			e.Detach()
 			deadline := e.Status().Offline.Add(l.GracePeriod)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			if phase == "resuming" {
 				req := wire.Control{Kind: wire.Resume, SID: e.ID(), Token: token}
-				if _, _, err := r.reserve(ctx, cancel, protocol.Offer{}, req); err != nil {
+				if _, _, err := r.reserveResume(ctx, cancel, protocol.Offer{}, req); err != nil {
 					t.Fatal(err)
 				}
 			}
