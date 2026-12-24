@@ -214,7 +214,7 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 		capture := make(chan []byte, 16)
 		local, peer := tcpBindings(t, ctx, key, capture)
 		epoch := uint64(round + 1)
-		if _, err := e.Prepare(epoch, Cursors{Rx: 2}); !errors.Is(err, session.CursorMismatch) {
+		if _, err := e.Reserve(epoch, Cursors{Rx: 2}); !errors.Is(err, session.CursorMismatch) {
 			t.Fatal(err)
 		}
 		commitTestLink(t, e, local, epoch, Cursors{})
@@ -236,15 +236,6 @@ func TestEncryptedRetryAndRebind(t *testing.T) {
 			ciphertexts = append(ciphertexts, record)
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
-		}
-		if round == 1 {
-			done, err := peer.ReadActive(ctx, e.codec)
-			if err != nil || done.Control.Kind != wire.ResumeDone || done.Control.Epoch != epoch {
-				t.Fatal(done.Control, err)
-			}
-			if err := peer.WriteControl(ctx, wire.Control{Kind: wire.ResumeDone, Epoch: epoch, Ack: 1}); err != nil {
-				t.Fatal(err)
-			}
 		}
 		// 对端可能在 DATA 写协程更新统计之前就收到记录。
 		// 等观察到后续控制帧写出后，再解除绑定。

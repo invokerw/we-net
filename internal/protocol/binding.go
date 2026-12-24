@@ -121,6 +121,22 @@ func (b *Binding) ReadCandidate(ctx context.Context, expected ...wire.Kind) (wir
 	return wire.Control{}, wire.ErrInvalidFrame
 }
 
+// readReplay 只接受本轮缺失的 DATA 或对端的明确拒绝。最后一条 DATA 后交回握手读取 READY。
+func (b *Binding) readReplay(ctx context.Context, codec *wire.DataCodec) (wire.Received, uint64, error) {
+	record, err := b.channel.ReadRecord(ctx)
+	if err != nil {
+		return wire.Received{}, 0, err
+	}
+	if len(record) > 0 && wire.Kind(record[0]) == wire.Reject {
+		f, err := wire.DecodeControl(record)
+		if err != nil {
+			return wire.Received{}, 0, err
+		}
+		return wire.Received{}, 0, f.Reason
+	}
+	return codec.Decode(record)
+}
+
 // ActiveFrame 的所有帧都使用 Control.Kind 和 Control.Ack，DATA 帧还包含 Message。
 type ActiveFrame struct {
 	Control wire.Control
@@ -151,7 +167,7 @@ func (b *Binding) ReadActive(ctx context.Context, c *wire.DataCodec) (ActiveFram
 		return ActiveFrame{}, err
 	}
 	switch f.Kind {
-	case wire.Ping, wire.Pong, wire.Close, wire.CloseOK, wire.ResumeDone:
+	case wire.Ping, wire.Pong, wire.Close, wire.CloseOK:
 		return ActiveFrame{Control: f}, nil
 	default:
 		return ActiveFrame{}, wire.ErrInvalidFrame

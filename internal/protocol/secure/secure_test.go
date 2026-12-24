@@ -28,7 +28,7 @@ type vector struct {
 
 func fixture(t *testing.T) vector {
 	t.Helper()
-	return readVector(t, "testdata/handshake-v9.json")
+	return readVector(t, "testdata/handshake-v10.json")
 }
 
 func readVector(t *testing.T, path string) vector {
@@ -203,7 +203,7 @@ func TestToken(t *testing.T) {
 }
 
 func TestRejectLegacyBeforeKeyExchange(t *testing.T) {
-	for _, file := range []string{"testdata/handshake-v4.json", "testdata/handshake-v5.json", "testdata/handshake-v6.json", "testdata/handshake-v7.json", "testdata/handshake-v8.json"} {
+	for _, file := range []string{"testdata/handshake-v4.json", "testdata/handshake-v5.json", "testdata/handshake-v6.json", "testdata/handshake-v7.json", "testdata/handshake-v8.json", "testdata/handshake-v9.json"} {
 		v := readVector(t, file)
 		s := &script{reads: [][]byte{unhex(t, v.Hello)}}
 		policy := ClientPolicy{Pinned: unhex(t, v.Pinned)}
@@ -327,7 +327,7 @@ func TestKCPStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := s.writes[0]
-	if len(b) != 576 || !bytes.Equal(b[:4], []byte{'W', 'N', 9, 4}) || !bytes.Equal(b[4:], make([]byte, 572)) {
+	if len(b) != 576 || !bytes.Equal(b[:4], []byte{'W', 'N', 10, 4}) || !bytes.Equal(b[4:], make([]byte, 572)) {
 		t.Fatal("invalid START")
 	}
 	for _, i := range []int{0, 2, 3, 4, 575} {
@@ -357,7 +357,7 @@ func TestLostKeyAckDoesNotPermitPlaintextRetry(t *testing.T) {
 }
 
 func TestRejectLegacyHandshakeRecords(t *testing.T) {
-	for _, file := range []string{"testdata/handshake-v5.json", "testdata/handshake-v6.json", "testdata/handshake-v7.json", "testdata/handshake-v8.json"} {
+	for _, file := range []string{"testdata/handshake-v5.json", "testdata/handshake-v6.json", "testdata/handshake-v7.json", "testdata/handshake-v8.json", "testdata/handshake-v9.json"} {
 		v := readVector(t, file)
 		serverHelloRecord := unhex(t, v.Hello)
 		keyRequestRecord := unhex(t, v.Req)

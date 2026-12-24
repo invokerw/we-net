@@ -10,19 +10,18 @@ import (
 type Kind byte
 
 const (
-	Open       Kind = 0x01
-	OpenOK     Kind = 0x02
-	Resume     Kind = 0x03
-	ResumeOK   Kind = 0x04
-	Ready      Kind = 0x05
-	ReadyOK    Kind = 0x06
-	Reject     Kind = 0x07
-	Close      Kind = 0x0f
-	Data       Kind = kindData
-	Ping       Kind = 0x12
-	Pong       Kind = 0x13
-	ResumeDone Kind = 0x14
-	CloseOK    Kind = 0x15
+	Open     Kind = 0x01
+	OpenOK   Kind = 0x02
+	Resume   Kind = 0x03
+	ResumeOK Kind = 0x04
+	Ready    Kind = 0x05
+	ReadyOK  Kind = 0x06
+	Reject   Kind = 0x07
+	Close    Kind = 0x0f
+	Data     Kind = kindData
+	Ping     Kind = 0x12
+	Pong     Kind = 0x13
+	CloseOK  Kind = 0x15
 )
 
 const maxControlBody = 4096
@@ -34,7 +33,6 @@ type Control struct {
 	Flags          byte           // 控制帧的标志位必须为 0
 	Ack            uint64         // 累计确认序号，报告发帧方已连续接收入队的进度
 	Epoch          uint64         // 服务端分配的绑定代次，首次为 1，每次预留恢复绑定时递增
-	ReplayEnd      uint64         // 恢复时 READY 和 READY_OK 携带的补发截止序号，取预留时的 txTried
 	SID            session.ID     // OPEN_OK 分配的逻辑会话标识，RESUME 时沿用
 	Token          [32]byte       // OPEN_OK 下发、RESUME 时由客户端提交的恢复令牌
 	TxAck, TxTried uint64         // 发帧方发出的消息中，已获确认和已尝试写出的最大序号
@@ -57,9 +55,7 @@ func (f Control) valid() bool {
 	case ResumeOK:
 		return f.Epoch > 1 && f.TxAck <= f.TxTried
 	case Ready, ReadyOK:
-		return f.Epoch > 1 || (f.Epoch == 1 && f.ReplayEnd == 0)
-	case ResumeDone:
-		return f.Epoch > 1
+		return f.Epoch > 1 || (f.Epoch == 1 && f.Ack == 0)
 	case Reject:
 		return f.Ack == 0 && f.Reason.Valid() && f.Reason != session.ReceiveQueueFull
 	case Close:
@@ -93,11 +89,6 @@ func (f Control) AppendFrame(dst []byte) ([]byte, error) {
 		dst = be.AppendUint64(dst, f.TxAck)
 		dst = be.AppendUint64(dst, f.TxTried)
 	case Ready, ReadyOK:
-		dst = be.AppendUint64(dst, f.Epoch)
-		if f.Epoch > 1 {
-			dst = be.AppendUint64(dst, f.ReplayEnd)
-		}
-	case ResumeDone:
 		dst = be.AppendUint64(dst, f.Epoch)
 	case Reject, Close:
 		dst = be.AppendUint16(dst, uint16(f.Reason))
@@ -144,19 +135,11 @@ func DecodeControl(frame []byte) (Control, error) {
 		f.Epoch = be.Uint64(b)
 		f.TxAck = be.Uint64(b[8:16])
 		f.TxTried = be.Uint64(b[16:24])
-	case Ready, ReadyOK, ResumeDone:
-		if len(b) < 8 {
+	case Ready, ReadyOK:
+		if len(b) != 8 {
 			return Control{}, ErrInvalidFrame
 		}
 		f.Epoch = be.Uint64(b)
-		if f.Kind != ResumeDone && f.Epoch > 1 {
-			if len(b) != 16 {
-				return Control{}, ErrInvalidFrame
-			}
-			f.ReplayEnd = be.Uint64(b[8:])
-		} else if len(b) != 8 {
-			return Control{}, ErrInvalidFrame
-		}
 	case Reject, Close:
 		if len(b) != 2 {
 			return Control{}, ErrInvalidFrame

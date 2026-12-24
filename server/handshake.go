@@ -19,6 +19,11 @@ func (s *Server) rejectCandidate(ctx context.Context, b *protocol.Binding, err e
 	} else if !errors.As(err, &reason) {
 		return
 	}
+	// 旧链路或握手补发期间发生接收溢出都会使恢复令牌失效。
+	// ReceiveQueueFull 只能用于活动链路上的 CLOSE。
+	if reason == session.ReceiveQueueFull {
+		reason = session.SessionGone
+	}
 	s.logger.DebugContext(ctx, "candidate rejected", "reason", reason.Error())
 	b.Reject(ctx, reason)
 }
@@ -70,6 +75,15 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 	if err := b.WriteControl(ctx, reply); err != nil {
 		return
 	}
+	if resuming {
+		if err := cand.prepared.Replay(ctx, b); err != nil {
+			// 客户端收到 RESUME_OK 后可能发现上行历史不足，直接结束本轮握手。
+			if err != session.CursorMismatch {
+				s.rejectCandidate(ctx, b, err)
+			}
+			return
+		}
+	}
 	ready, err := b.ReadCandidate(ctx, wire.Ready, wire.Reject)
 	if err != nil {
 		s.rejectCandidate(ctx, b, err)
@@ -78,15 +92,15 @@ func (s *Server) handshake(ctx context.Context, cancel context.CancelFunc, link 
 	if resuming && ready.Kind == wire.Reject && ready.Reason == session.CursorMismatch {
 		return
 	}
-	if ready.Kind != wire.Ready || ready.Epoch != reply.Epoch || ready.Ack != cand.peer.Rx || ready.ReplayEnd != cand.peer.TxTried {
+	if ready.Kind != wire.Ready || ready.Epoch != reply.Epoch || ready.Ack != reply.TxTried {
 		s.rejectCandidate(ctx, b, session.ProtocolError)
 		return
 	}
-	if err := s.sessions.prepare(ctx, cand); err != nil {
+	if err := s.sessions.beginReadyOK(ctx, cand); err != nil {
 		s.rejectCandidate(ctx, b, err)
 		return
 	}
-	ok := wire.Control{Kind: wire.ReadyOK, Epoch: reply.Epoch, Ack: reply.Ack, ReplayEnd: reply.TxTried}
+	ok := wire.Control{Kind: wire.ReadyOK, Epoch: reply.Epoch, Ack: req.TxTried}
 	if err := b.WriteControl(ctx, ok); err != nil {
 		return
 	}

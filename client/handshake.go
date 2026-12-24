@@ -86,14 +86,28 @@ func (c *Client) attempt(ctx context.Context, l *logicalSession) (err error) {
 		return err
 	}
 	remote := protocol.Cursors{Rx: peer.Ack, TxAck: peer.TxAck, TxTried: peer.TxTried}
-	prepared, err := l.engine.Prepare(peer.Epoch, remote)
+	prepared, err := l.engine.Reserve(peer.Epoch, remote)
 	if err != nil {
 		if resuming && errors.Is(err, session.CursorMismatch) {
 			b.Reject(handshake, session.CursorMismatch)
 		}
 		return err
 	}
-	ready := wire.Control{Kind: wire.Ready, Epoch: peer.Epoch, Ack: prepared.Local.Rx, ReplayEnd: prepared.Local.TxTried}
+	if resuming {
+		if err = prepared.Replay(handshake, b); err != nil {
+			if errors.Is(err, wire.ErrInvalidFrame) {
+				return session.ProtocolError
+			}
+			return err
+		}
+	}
+	if err = prepared.CheckReady(); err != nil {
+		if err == session.CursorMismatch {
+			b.Reject(handshake, session.CursorMismatch)
+		}
+		return err
+	}
+	ready := wire.Control{Kind: wire.Ready, Epoch: peer.Epoch, Ack: peer.TxTried}
 	if err = b.WriteControl(handshake, ready); err != nil {
 		return err
 	}
@@ -101,7 +115,7 @@ func (c *Client) attempt(ctx context.Context, l *logicalSession) (err error) {
 	if err != nil {
 		return err
 	}
-	if ok.Epoch != peer.Epoch || ok.Ack != peer.Ack || ok.ReplayEnd != peer.TxTried {
+	if ok.Epoch != peer.Epoch || ok.Ack != prepared.Local.TxTried {
 		return session.ProtocolError
 	}
 	if err = handshake.Err(); err != nil {
@@ -136,7 +150,7 @@ func (c *Client) open(ctx context.Context, b *protocol.Binding, l *logicalSessio
 		return ok, err
 	}
 	e.SetLogger(c.logger)
-	l.token, l.epoch = ok.Token, ok.Epoch
+	l.token = ok.Token
 	l.offer = b.Offer
 	l.events = e.Subscribe(nil)
 	l.notified = l.events.Started()
@@ -146,20 +160,12 @@ func (c *Client) open(ctx context.Context, b *protocol.Binding, l *logicalSessio
 	return ok, nil
 }
 
-// resume 用本端游标请求恢复，核对服务端返回的绑定代次。
+// resume 用本端游标请求恢复。Reserve 统一校验对端游标和绑定代次。
 func (l *logicalSession) resume(ctx context.Context, b *protocol.Binding) (wire.Control, error) {
 	cur := l.engine.Cursors()
 	req := wire.Control{Kind: wire.Resume, SID: l.engine.ID(), Token: l.token, Ack: cur.Rx, TxAck: cur.TxAck, TxTried: cur.TxTried}
 	if err := b.WriteControl(ctx, req); err != nil {
 		return wire.Control{}, err
 	}
-	ok, err := response(ctx, b, wire.ResumeOK, true)
-	if err != nil {
-		return ok, err
-	}
-	if ok.Epoch <= l.epoch {
-		return ok, session.ProtocolError
-	}
-	l.epoch = ok.Epoch
-	return ok, nil
+	return response(ctx, b, wire.ResumeOK, true)
 }

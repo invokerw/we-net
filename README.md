@@ -2,9 +2,9 @@
 
 we-net 是面向多人游戏的 Go 长连接网络库，提供客户端和服务端，支持 TCP、WebSocket（WS/WSS）和 KCP。每个玩家通过自己的 `session.Session` 收发操作指令、战斗事件和状态更新。游戏自行定义消息 ID 和载荷格式。
 
-每个 `Client` 只连接一个端点。玩家掉线后，客户端自动重拨原地址。重拨回到同一个服务进程、服务端仍保留会话且两端缓存都能补齐时，游戏逻辑沿用原来的会话对象。双方从对端最后连续接收的下一包开始补发。**等两端都处理完补发消息，再发送新消息。** 会话过期、缓存不足或进程重启后，由游戏重新登录并同步状态。
+每个 `Client` 只连接一个端点。玩家掉线后，客户端自动重拨原地址。重拨回到同一个服务进程、服务端仍保留会话且两端缓存都能补齐时，游戏逻辑沿用原来的会话对象。双方从对端最后连续接收的下一包开始补发。**双方收齐补发消息并完成握手后，才发送新消息。** 会话过期、缓存不足或进程重启后，由游戏重新登录并同步状态。
 
-**当前协议为 `we-net/9`**。明文和加密连接都需要客户端与服务端配套升级并建立新会话。玩家认证由游戏协议处理。详见 [v9 升级与关闭握手](docs/handshake-v9.md)和[会话恢复规则](docs/design.md#72-双向续传握手)。
+**当前协议为 `we-net/10`**。明文和加密连接都需要客户端与服务端配套升级并建立新会话。玩家认证由游戏协议处理。详见 [v10 握手与补发](docs/handshake-v10.md)和[会话恢复规则](docs/design.md#72-双向续传握手)。
 
 ## 快速体验
 
@@ -88,7 +88,7 @@ srv, err := server.New(listen, handler, server.WithLimits(limits))
 
 - 玩家输入或技能释放可以在生成后立即调用 `Send`。同一逻辑帧内，发给同一玩家的多条更新都已就绪时，可通过可选接口 `session.BatchSender` 调用 `SendBatch` 整批入队。
 - `OnOpen` 在每个逻辑会话开始时调用一次。`OnMessage` 按发送顺序收到完整、已解压的 `[]byte`，业务可以保留或修改它。
-- 断线时两端各自调用 `OnDisconnect(s, cause)`，同一段离线期只通知一次。新链路建立后调用 `OnReconnect(s)`，双方处理完补发消息后调用 `OnResumeComplete(s)`。正常关闭或最终恢复失败时调用 `OnClose(s, cause)`。
+- 断线时两端各自调用 `OnDisconnect(s, cause)`，同一段离线期只通知一次。双向补发完成并提交新链路后依次调用 `OnReconnect(s)` 和 `OnResumeComplete(s)`。正常关闭或最终恢复失败时调用 `OnClose(s, cause)`。
 - 临时网络故障、`Busy` 和 `Incompatible` 会触发退避重试。收到明确的 `Shutdown` 时停止重试。首次建连通过 `Connect` 返回原因，已交付的会话通过 `OnClose` 通知业务。会话结束后可在原客户端上再次 `Connect`，调用过 `Client.Close` 的客户端则已永久关闭。
 - `Send(ctx, payload)` 成功表示本地已入队。`Close(ctx)` 写完最后一条 DATA 后发送 `CLOSE`，通过对端的 `CLOSE_OK` 确认消息已入队。若等待超时，返回 `ctx.Err()` 并结束会话。技能是否命中等业务结果由游戏另发消息返回。
 - DATA 和心跳都捎带累计 ACK。双方每 5 秒安排一次 PING，收到后回复同编号的 PONG。控制帧和 DATA 共用当前链路的 FIFO 写队列。纯单向发送时，确认可能要等到下一次心跳。关闭握手独立于心跳。连续 30 秒没有有效入站帧才判定心跳超时，ACK 停滞不会触发断链。详见[补发与探测](docs/design.md#63-补发与探测)。
@@ -99,25 +99,15 @@ srv, err := server.New(listen, handler, server.WithLimits(limits))
 
 ### 断线后何时恢复玩家操作
 
-客户端和服务端使用同一套回调。建议在 `OnDisconnect` 时暂停玩家操作，在 `OnReconnect` 时继续显示同步进度，在 `OnResumeComplete` 时恢复操作。首次建立会话只调用 `OnOpen`。补发期间再次掉线，本端未完成的那一轮不会收到完成通知。
+`OnDisconnect` 后会话保持 `session.StateDetached`。重连时，双方在 `RESUME` 和 `RESUME_OK` 中交换接收进度和已尝试发送的最大序号 `txTried`，并发补齐两个方向缺失的消息。客户端和服务端分别用 `READY` 和 `READY_OK` 确认最终接收进度。服务端写成功、客户端校验成功后各自提交绑定，直接进入 `session.StateActive`。
 
-| 时机 | 收发行为 |
-| --- | --- |
-| `OnReconnect`，进入 `session.StateRecovering` | 两端已经固定补发的截止序号。`Send`、`TrySend`、`SendBatch` 可追加消息，写协程只发送截止序号以内的 DATA 和控制帧。 |
-| `OnMessage` 处理补发消息 | 允许将回复入队。两端都要等截止序号以内的 `OnMessage` 成功返回，包括掉线前已经入队的消息。若回调另起异步任务，网络库只能观察到回调返回。 |
-| `OnResumeComplete`，回到 `session.StateActive` | 两端已交换 `RESUME_DONE`，写协程可按序发送积压的新消息。即使双方都没有缺包，也会完成这次确认。 |
+恢复后可在 `OnReconnect` 中继续发送操作。紧随其后的 `OnResumeComplete` 表示双方的补发消息都已按序入队。`OnMessage` 可能在握手期间开始执行，也可能在恢复通知之后才返回。游戏若依赖特定消息处理完成，应在业务层确认进度。首次绑定只调用 `OnOpen`。
 
-每个方向只补发预留时已尝试写出的消息，截止序号为 `txTried`。再次重连时，对端报告的截止序号低于此前已提交的值会触发 `CursorMismatch`。离线和恢复期间的新消息只写入滚动历史。双方完成 `RESUME_DONE` 后，若待首发区间完整，就按序交给新链路。若区间已被覆盖，会话以 `CursorMismatch` 结束，应用需要重新登录并同步状态。
-
-每次进入 `Recovering` 后，双方有 **10 秒**完成补发、相关回调和双向确认。心跳不会延长期限。超时后会话以 `SessionGone` 结束，游戏需要重新登录并同步状态。这个期限与离线重连的 `GracePeriod` 分开计算。
+每轮补发只使用预留时保留的消息引用。握手中断后，已入队的进度会保留，下次从尚未收到的第一条继续。离线和握手期间的新消息等提交后才首发。待首发消息被覆盖时会触发 `CursorMismatch`。双向补发计入握手超时，默认 5 秒，重试沿用原离线宽限期。
 
 待发空间不足时，`TrySend` 立即返回 `session.ErrWouldBlock`。`Send` 和 `SendBatch` 只在 `Active` 状态下等待空间，等待中断链时返回 `session.ErrWouldBlock`。离线、恢复握手或补发期间空间不足时直接返回该错误，整批都没有入队。需要稍后重试的消息请由业务暂存。
 
-掉线和恢复通知按顺序交付，可以与 `OnMessage` 并发。写协程无需等待 `OnResumeComplete` 回调返回。**请勿在补发的 `OnMessage` 中等待新回复的 ACK、对端业务响应或完成通知**，这些都依赖回调先返回。
-
-补发期间在 `OnMessage` 中调用 `Close` 时，请使用回调上下文。没有待首发的消息时，可以直接排空已提交的补发消息并关闭。如果先提交了回复，发送回复可能需要等当前回调返回。这时 `Session.Close` 和 `Client.Close` 会停止接受新消息，返回 `session.ErrWouldBlock`，并在后台继续排空。请在回调内处理该错误并返回 `nil`，无需重发回复。排空期间断线也适用这一规则。取消传给 `Close` 的上下文会中断排空。详见[补发期间关闭](docs/handshake-v9.md#补发期间关闭)。
-
-首次连接和断线恢复都通过 `READY` 和 `READY_OK` 交换接收进度。两帧的 `Flags` 固定为 0。服务端成功写出 `READY_OK`、客户端收到并校验 `READY_OK` 后，双方各自提交绑定。恢复握手期间，会话保持 `session.StateDetached`，提交后才进入 `session.StateRecovering`。
+`OnMessage` 可以发送回复并调用 `Close(ctx)` 等待排空。握手不等待业务回调返回。建议为关闭设置截止时间，避免在网络中断时长时间等待重连。
 
 首次握手在服务端提交前中断，服务端立即释放会话。启用恢复时，若客户端尝试发送 `READY` 后断线，未收到 `READY_OK`，会先用原令牌 `RESUME`。只有首次 `Connect` 中的 `RESUME` 收到 `REJECT(SessionGone)` 才会自动重新 `OPEN`。已交付的会话恢复失败后，由业务决定何时重新登录。详见[首次握手中断](docs/handshake-v7.md#首次握手中断)。
 

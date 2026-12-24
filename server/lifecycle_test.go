@@ -170,11 +170,11 @@ func (s *testServer) begin(t testing.TB) (*protocol.Binding, wire.Control) {
 	ok := s.read(t, b, wire.OpenOK)
 	return b, ok
 }
-func (s *testServer) commit(t testing.TB, b *protocol.Binding, ok wire.Control, ack, replayEnd uint64) wire.Control {
+func (s *testServer) commit(t testing.TB, b *protocol.Binding, ok wire.Control, peerEnd uint64) wire.Control {
 	t.Helper()
-	s.send(t, b, wire.Control{Kind: wire.Ready, Ack: ack, Epoch: ok.Epoch, ReplayEnd: replayEnd})
+	s.send(t, b, wire.Control{Kind: wire.Ready, Ack: ok.TxTried, Epoch: ok.Epoch})
 	f := s.read(t, b, wire.ReadyOK)
-	if f.Epoch != ok.Epoch || f.Ack != ok.Ack {
+	if f.Epoch != ok.Epoch || f.Ack != peerEnd {
 		t.Fatal("READY_OK mismatch")
 	}
 	return f
@@ -182,7 +182,7 @@ func (s *testServer) commit(t testing.TB, b *protocol.Binding, ok wire.Control, 
 func (s *testServer) openPeer(t testing.TB) (*protocol.Binding, wire.Control, businessSession) {
 	t.Helper()
 	b, ok := s.begin(t)
-	if ready := s.commit(t, b, ok, 0, 0); ready.Flags != 0 {
+	if ready := s.commit(t, b, ok, 0); ready.Flags != 0 {
 		t.Fatal("unexpected READY_OK flags")
 	}
 	select {
@@ -269,10 +269,7 @@ func TestResumeTakeover(t *testing.T) {
 	if two.Epoch <= one.Epoch || two.TxTried != 0 {
 		t.Fatal("epoch/cursor after abort")
 	}
-	if ready := s.commit(t, repl, two, 0, 0); ready.ReplayEnd != 0 {
-		t.Fatal("send during the failed candidate moved the replay boundary", ready)
-	}
-	s.send(t, repl, wire.Control{Kind: wire.ResumeDone, Epoch: two.Epoch})
+	s.commit(t, repl, two, 0)
 	codec, _ := wire.NewDataCodec(s.limits.MaxPlain, wire.None)
 	for {
 		f, err := repl.ReadActive(s.ctx, codec)
@@ -304,7 +301,7 @@ func TestResumeRejectsTruncatedReplay(t *testing.T) {
 	req := resumeRequest(open)
 	req.TxTried = 3
 	s.send(t, link, req)
-	s.commit(t, link, s.read(t, link, wire.ResumeOK), 0, req.TxTried)
+	reply := s.read(t, link, wire.ResumeOK)
 	codec, _ := wire.NewDataCodec(s.limits.MaxPlain, wire.None)
 	body, _ := codec.EncodeBody([]byte("first"))
 	if err := link.WriteData(s.ctx, body, 1, 0); err != nil {
@@ -313,8 +310,13 @@ func TestResumeRejectsTruncatedReplay(t *testing.T) {
 	if msg, err := app.receive(s.ctx); err != nil || string(msg) != "first" {
 		t.Fatal(msg, err)
 	}
+	// 收到第一条补发消息后，既不能提前 READY，也不能在重试时缩短补发区间。
+	s.send(t, link, wire.Control{Kind: wire.Ready, Epoch: reply.Epoch})
+	if reject := s.read(t, link, wire.Reject); reject.Reason != session.ProtocolError {
+		t.Fatal(reject)
+	}
 	link.Close()
-	until(t, func() bool { return app.Stats().State == session.StateDetached })
+	until(t, func() bool { return s.Stats().HandshakesInFlight == 0 })
 	req.TxTried = 1
 	s.reject(t, req, session.CursorMismatch)
 	if st := app.Stats(); st.State != session.StateDetached || st.Received != 1 {
@@ -369,9 +371,9 @@ func TestOfflineGrowthKeepsOtherSessions(t *testing.T) {
 	}
 	repl := s.dial(t)
 	s.send(t, repl, resumeRequest(oa))
-	s.commit(t, repl, s.read(t, repl, wire.ResumeOK), 0, 0)
-	until(t, func() bool { return first.Stats().State == session.StateRecovering })
-	if v := s.Stats(); v.DetachedSessions != 1 || v.ActiveSessions != 1 || first.Stats().State != session.StateRecovering {
+	s.commit(t, repl, s.read(t, repl, wire.ResumeOK), 0)
+	until(t, func() bool { return first.Stats().State == session.StateActive })
+	if v := s.Stats(); v.DetachedSessions != 1 || v.ActiveSessions != 1 || first.Stats().State != session.StateActive {
 		t.Fatal(v)
 	}
 }
@@ -439,7 +441,7 @@ func TestAdmissionTimeoutAndRelease(t *testing.T) {
 				}
 				limitCtx, cancel := context.WithTimeout(s.ctx, time.Second)
 				defer cancel()
-				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 9, 1}) {
+				if hello, err := held.ReadRecord(limitCtx); err != nil || !bytes.HasPrefix(hello, []byte{'W', 'N', 10, 1}) {
 					t.Fatal("missing SERVER_HELLO", err)
 				}
 				// 暂不发送 KEY_REQ，验证原握手截止时间仍然生效。
@@ -575,13 +577,6 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 			if reply.Ack != peerRx || reply.TxTried != 2 {
 				t.Fatal("incorrect frozen watermarks")
 			}
-			ready := s.commit(t, next, reply, peerRx, 1)
-			if ready.ReplayEnd != 2 {
-				t.Fatalf("server replay end = %d", ready.ReplayEnd)
-			}
-			if ready.Flags != 0 {
-				t.Fatal("incorrect READY_OK flags", ready.Flags)
-			}
 			if !tc.delivered {
 				if err := next.WriteData(s.ctx, body, 1, peerRx); err != nil {
 					t.Fatal(err)
@@ -591,24 +586,15 @@ func TestResumeAcrossDataAndAckCuts(t *testing.T) {
 			if err != nil || !bytes.Equal(first, []byte{11}) {
 				t.Fatal(first, err)
 			}
-			done := false
 			for peerRx < 3 {
-				frame, err := next.ReadActive(s.ctx, codec)
-				if err != nil {
-					t.Fatal(err)
+				if peerRx == reply.TxTried {
+					// 1、2 在握手中补发，3 在 READY_OK 之后首发。
+					s.commit(t, next, reply, req.TxTried)
 				}
-				switch frame.Control.Kind {
-				case wire.ResumeDone:
-					if done || peerRx != 2 || frame.Control.Ack != 1 || frame.Control.Epoch != reply.Epoch {
-						t.Fatal("invalid RESUME_DONE")
-					}
-					done = true
-					s.send(t, next, wire.Control{Kind: wire.ResumeDone, Ack: peerRx, Epoch: reply.Epoch})
-				case wire.Data:
-					peerRx++
-					if (peerRx == 3 && !done) || frame.Message.Seq != peerRx || !bytes.Equal(frame.Message.Payload, []byte{20 + byte(peerRx)}) {
-						t.Fatal("premature, duplicate or missing message", frame.Message, peerRx)
-					}
+				frame, err := next.ReadActive(s.ctx, codec)
+				peerRx++
+				if err != nil || frame.Control.Kind != wire.Data || frame.Message.Seq != peerRx || !bytes.Equal(frame.Message.Payload, []byte{20 + byte(peerRx)}) {
+					t.Fatal("premature, duplicate or missing message", frame.Message, peerRx, err)
 				}
 			}
 			if err := next.WriteData(s.ctx, body, 2, peerRx); err != nil {

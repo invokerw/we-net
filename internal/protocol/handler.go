@@ -20,15 +20,11 @@ func IsNilHandler(h session.EventHandler) bool {
 	return false
 }
 
-// 通过回调上下文及其子上下文，判断排空队列时是否可能等待当前 OnMessage 自身返回。
-// 更换链路后继续使用同一个上下文。
-type handlerSessionKey struct{}
-
 // Run 从首次绑定链路起负责消费业务接收队列，直到逻辑会话结束。
 func (d *Dispatcher) Run(s session.Session, h session.EventHandler) {
 	e := d.engine
 	<-d.started
-	ctx := context.WithValue(e.Lifetime(), handlerSessionKey{}, e)
+	ctx := e.Lifetime()
 	h.OnOpen(ctx, s)
 	d.session, d.handler = s, h
 	close(d.handlerReady)
@@ -43,9 +39,8 @@ func (d *Dispatcher) Run(s session.Session, h session.EventHandler) {
 			}
 			break
 		}
-		err = h.OnMessage(ctx, s, msg.Payload)
-		e.mu.Lock()
-		if err != nil {
+		if err := h.OnMessage(ctx, s, msg.Payload); err != nil {
+			e.mu.Lock()
 			if e.state != session.StateClosed {
 				e.terminate(session.Normal)
 				cause = err
@@ -57,13 +52,6 @@ func (d *Dispatcher) Run(s session.Session, h session.EventHandler) {
 			e.mu.Unlock()
 			break
 		}
-		// 更换链路时，已入队的消息可能仍在处理。
-		// 因此要在整个逻辑会话内持续记录已成功处理到的序号。
-		e.rx.handled = msg.Seq
-		if e.state == session.StateRecovering && e.rx.handled == e.committedPeerTried {
-			e.active.wake()
-		}
-		e.mu.Unlock()
 	}
 	e.ReleaseReceived()
 	<-d.notificationsDone

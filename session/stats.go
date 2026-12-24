@@ -5,27 +5,11 @@ import "time"
 // State 表示逻辑会话的当前阶段。链路断开后，会话仍可在宽限期内恢复。
 type State uint8
 
-// Opening       创建会话
-// │
-// ▼
-// Active（在线）◄─────────────┐
-// │                           │
-// │ 断线                      │
-// ▼                           │
-// Detached（离线）            │
-// │                           │
-// │ 恢复握手完成，提交绑定    │
-// ▼                           │
-// Recovering（补发中）────────┘
-//            双方完成补发
-// Closed        最终关闭
-
 const (
-	StateOpening State = iota + 1
-	StateActive
-	StateDetached
-	StateRecovering // 链路已恢复，此时只能补发 DATA 和发送控制帧。
-	StateClosed
+	StateOpening  State = iota + 1 // 首次握手
+	StateActive                    // 握手已提交，允许正常收发
+	StateDetached                  // 断线后等待恢复，包括握手期间的双向补发
+	StateClosed                    // 逻辑会话已结束
 )
 
 // Stats 是单个逻辑会话的统计快照。消息计数在重连后继续累加，RTT 只反映当前链路。

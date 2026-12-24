@@ -385,7 +385,7 @@ func TestApplicationMessageEvents(t *testing.T) {
 
 func TestReplayCallbackClientClose(t *testing.T) {
 	t.Run("detached", func(t *testing.T) { testReplayCallbackClientClose(t, true) })
-	t.Run("recovering", func(t *testing.T) { testReplayCallbackClientClose(t, false) })
+	t.Run("active", func(t *testing.T) { testReplayCallbackClientClose(t, false) })
 }
 
 func testReplayCallbackClientClose(t *testing.T, detached bool) {
@@ -408,7 +408,7 @@ func testReplayCallbackClientClose(t *testing.T, detached bool) {
 		}
 	}, nil, tcp.New())
 	d := &dialDriver{Driver: tcp.New()}
-	// 让第二次拨号等到 Close 返回，确保覆盖首次 RESUME 前的这段时间，
+	// 让第二次拨号等到回复已入队，确保覆盖首次 RESUME 前的这段时间，
 	// 不受客户端重试退避时长的影响。
 	resume := make(chan struct{})
 	if detached {
@@ -458,17 +458,18 @@ func testReplayCallbackClientClose(t *testing.T, detached bool) {
 		waitEvent(t, ctx, events, "OnReconnect")
 	}
 	close(release)
+	if detached {
+		waitTrace(t, ctx, "offline reply", func() bool { return observed.get(s).Stats().Enqueued == 1 })
+		close(resume)
+		waitEvent(t, ctx, events, "OnReconnect")
+	}
 	select {
 	case err := <-returned:
-		if err != session.ErrWouldBlock {
+		if err != nil {
 			t.Fatalf("unexpected close result %v", err)
 		}
 	case <-ctx.Done():
 		t.Fatal("client joined its own callback", ctx.Err())
-	}
-	if detached {
-		close(resume)
-		waitEvent(t, ctx, events, "OnReconnect")
 	}
 	waitEvent(t, ctx, events, "OnResumeComplete")
 	if msg, err := peer.receive(ctx); err != nil || string(msg) != "last reply" {
@@ -640,8 +641,8 @@ func testTransportRecovery(t *testing.T, svc *service, ds []transport.Driver, en
 }
 
 // 在一条 TCP 连接的指定位置丢弃一条加密记录。
-// 读取顺序为 HELLO、KEY_ACK、OPEN_OK 或 RESUME_OK、READY_OK。
-// 写入顺序为 KEY_REQ、OPEN 或 RESUME、READY。
+// 读取顺序为 HELLO、KEY_ACK、OPEN_OK 或 RESUME_OK、下行补发、READY_OK。
+// 写入顺序为 KEY_REQ、OPEN 或 RESUME、上行补发、READY。
 type cutRecord struct {
 	transport.Link
 	read, write int
@@ -711,6 +712,13 @@ func TestCandidateDisconnects(t *testing.T) {
 					}
 					exchange(t, ctx, s, peer, 1)
 					exchange(t, ctx, peer, observed.get(s), 1)
+					// 补发消息可以在 READY_OK 之前交付，统计成功次数前要等绑定提交。
+					waitEvent(t, ctx, events, "OnOpen")
+					if !opening {
+						waitEvent(t, ctx, events, "OnDisconnect")
+						waitEvent(t, ctx, events, "OnReconnect")
+						waitEvent(t, ctx, events, "OnResumeComplete")
+					}
 					st := c.Stats()
 					minDials := uint64(2)
 					if !opening {
@@ -737,12 +745,6 @@ func TestCandidateDisconnects(t *testing.T) {
 					}
 					if err := s.Close(ctx); err != nil {
 						t.Fatal(err)
-					}
-					waitEvent(t, ctx, events, "OnOpen")
-					if !opening {
-						waitEvent(t, ctx, events, "OnDisconnect")
-						waitEvent(t, ctx, events, "OnReconnect")
-						waitEvent(t, ctx, events, "OnResumeComplete")
 					}
 					waitEvent(t, ctx, events, "OnClose")
 				})

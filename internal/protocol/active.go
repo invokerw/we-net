@@ -20,32 +20,24 @@ type activeBinding struct {
 	stopOnce sync.Once     // 读写和超时可同时触发断链，底层链路只关闭一次
 	writeCh  chan outbound // 单写者，绑定失效时整条队列随之废弃
 
-	epoch, sent    uint64 // 当前代次、当前链路已尝试发送的最大序号
 	queueOnlyBytes uint64 // 已被历史覆盖、仍等待本链路写出的载荷字节数
 	state          bindingState
-	peerDone       bool
 	peerClose      session.Reason
 
-	events     chan bindingEvent // 回调、关闭请求和写进度唤醒 timerLoop
-	pings      chan uint64       // 暂停接收 PING 时仍要处理其他事件
-	writeReady chan bool         // 只有写协程会等待队首控制帧的处理结果
+	events     chan *wire.Control // 队首控制帧或唤醒通知（nil）
+	pings      chan uint64        // 暂停接收 PING 时仍要处理其他事件
+	writeReady chan bool          // 只有写协程会等待队首控制帧的处理结果
 	probe      heartbeat
 	unbindAt   time.Time // 失联或关闭期限
 }
 
-func newActiveBinding(e *Engine, link ActiveLink, peerRx, epoch uint64) *activeBinding {
+func newActiveBinding(e *Engine, link ActiveLink) *activeBinding {
 	ctx, cancel := context.WithCancel(context.Background())
-	// 所有生产者都持有 Engine.mu。首发和 PONG 各至多 sendLimit 条，
-	// 另为本轮补发及 RESUME_DONE、PING、CLOSE、CLOSE_OK 各留足空间。
-	capacity := 2*e.sendLimit + int(e.tried-peerRx) + 4
-	initial := bindingActive
-	if epoch > 1 {
-		initial = bindingReplaying
-	}
+	// 首发和 PONG 各至多 sendLimit 条，另为 PING、CLOSE、CLOSE_OK 各留一个位置。
 	return &activeBinding{
-		engine: e, link: link, ctx: ctx, cancel: cancel, state: initial,
-		writeCh: make(chan outbound, capacity), epoch: epoch, sent: peerRx,
-		events: make(chan bindingEvent, 1), pings: make(chan uint64), writeReady: make(chan bool, 1),
+		engine: e, link: link, ctx: ctx, cancel: cancel,
+		writeCh: make(chan outbound, 2*e.sendLimit+3),
+		events:  make(chan *wire.Control, 1), pings: make(chan uint64), writeReady: make(chan bool, 1),
 		unbindAt: time.Now().Add(idleTimeout),
 	}
 }

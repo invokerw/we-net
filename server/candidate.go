@@ -14,12 +14,12 @@ import (
 // candidate 从收到 OPEN 或 RESUME 起持有预留，直到提交、放弃或过期。
 // 只有会话注册表可以访问其 entry。
 type candidate struct {
-	entry    *entry
-	cancel   context.CancelFunc        // 会话过期或移除时中断尚未结束的握手
-	resume   bool                      // 区分恢复原会话和首次创建，决定放弃预留时是否保留会话
-	peer     protocol.Cursors          // 对端在 RESUME 中承诺的游标
-	prepared *protocol.PreparedBinding // 校验 READY 后保留本轮补发数据，直到 READY_OK 写完
-	expired  bool                      // 写 READY_OK 时原离线宽限期已过，写失败时立即回收
+	entry          *entry
+	cancel         context.CancelFunc        // 会话过期或移除时中断尚未结束的握手
+	resume         bool                      // 区分恢复原会话和首次创建，决定放弃预留时是否保留会话
+	prepared       *protocol.PreparedBinding // 预留时取得握手游标和补发引用
+	writingReadyOK bool                      // 开始写 READY_OK 后，宽限期到期也要等待写入结果
+	expired        bool                      // 写 READY_OK 时原离线宽限期已过，写失败时立即回收
 }
 
 // reserve 为 OPEN 创建临时会话，或在核对令牌、通信参数和游标后为 RESUME 预留新绑定。
@@ -52,23 +52,20 @@ func (r *sessionRegistry) reserve(ctx context.Context, cancel context.CancelFunc
 		return nil, wire.Control{}, session.Busy
 	}
 	peer := protocol.Cursors{Rx: req.Ack, TxAck: req.TxAck, TxTried: req.TxTried}
-	cur, err := e.engine.Reserve(peer)
+	epoch := e.epoch + 1
+	prepared, err := e.engine.Reserve(epoch, peer)
 	if err != nil {
-		// 从 reconcile 到 Reserve 之间，旧链路的接收队列可能溢出。
-		// 该关闭原因仅适用于旧链路，此时恢复令牌已经失效。
-		if err == session.ReceiveQueueFull {
-			err = session.SessionGone
-		}
 		return nil, wire.Control{}, err
 	}
-	e.epoch++
-	cand := &candidate{entry: e, cancel: cancel, resume: true, peer: peer}
+	e.epoch = epoch
+	cand := &candidate{entry: e, cancel: cancel, resume: true, prepared: prepared}
 	e.candidate = cand
 	r.reconcile(time.Now()) // 接管活动链路时开始计算新的宽限期
 	if e.candidate != cand {
 		return nil, wire.Control{}, session.SessionGone
 	}
-	return cand, wire.Control{Kind: wire.ResumeOK, Epoch: e.epoch, Ack: cur.Rx, TxAck: cur.TxAck, TxTried: cur.TxTried}, nil
+	cur := prepared.Local
+	return cand, wire.Control{Kind: wire.ResumeOK, Epoch: epoch, Ack: cur.Rx, TxAck: cur.TxAck, TxTried: cur.TxTried}, nil
 }
 
 // open 在注册表锁内分配会话 ID 和恢复令牌。令牌通过 OPEN_OK 交给客户端，表中只留摘要。
@@ -91,8 +88,12 @@ func (r *sessionRegistry) open(cancel context.CancelFunc, offer protocol.Offer) 
 		return nil, wire.Control{}, err
 	}
 	eng.SetLogger(r.logger)
-	e := &entry{engine: eng, digest: digest, epoch: 1, offer: offer}
-	e.candidate = &candidate{entry: e, cancel: cancel}
+	prepared, err := eng.Reserve(ok.Epoch, protocol.Cursors{})
+	if err != nil {
+		return nil, wire.Control{}, err
+	}
+	e := &entry{engine: eng, digest: digest, epoch: ok.Epoch, offer: offer}
+	e.candidate = &candidate{entry: e, cancel: cancel, prepared: prepared}
 	r.register(e)
 	return e.candidate, ok, nil
 }
@@ -111,9 +112,9 @@ func (r *sessionRegistry) abandon(c *candidate) {
 	}
 }
 
-// prepare 在写 READY_OK 前复核到期时间、候选归属和发送历史。
+// beginReadyOK 在写 READY_OK 前复核到期时间、候选归属和待首发消息。
 // 写应答期间仍由该候选独占会话，握手超时限制网络写入时间。
-func (r *sessionRegistry) prepare(ctx context.Context, c *candidate) error {
+func (r *sessionRegistry) beginReadyOK(ctx context.Context, c *candidate) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.reconcile(time.Now())
@@ -127,11 +128,10 @@ func (r *sessionRegistry) prepare(ctx context.Context, c *candidate) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	prepared, err := e.engine.Prepare(e.epoch, c.peer)
-	if err != nil {
+	if err := c.prepared.CheckReady(); err != nil {
 		return err
 	}
-	c.prepared = prepared
+	c.writingReadyOK = true
 	return nil
 }
 

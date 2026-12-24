@@ -7,14 +7,14 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// recvBuffer 在更换链路时保留两个水位。消息入队即推进 received，
-// 只有 OnMessage 成功返回才推进 handled。所有可变字段均由 Engine.mu 保护。
+// recvBuffer 在换链时保留已入队的消息和接收进度。所有字段均由 Engine.mu 保护。
 type recvBuffer struct {
-	ring              []wire.Received // 按消息序号循环使用的接收槽位
-	received, handled uint64          // 分别决定累计 ACK 和 RESUME_DONE 的发送进度
-	queued            int             // 尚未出队的消息数，不含正在执行回调的消息
-	bytes             uint64          // 队列中各载荷切片的容量之和，单位为字节
-	changed           notification    // 新消息入队或会话关闭时唤醒读取方
+	replayEnd uint64          // 已开始接收的补发区间上界，断线重试时不能截短
+	ring      []wire.Received // 按消息序号循环使用的接收槽位
+	received  uint64          // 最后连续入队的序号，决定累计 ACK
+	queued    int             // 尚未出队的消息数，不含正在执行回调的消息
+	bytes     uint64          // 队列中各载荷切片的容量之和，单位为字节
+	changed   notification    // 新消息入队或会话关闭时唤醒读取方
 }
 
 func newRecvBuffer(l session.Limits) recvBuffer {
@@ -31,7 +31,7 @@ func (rx *recvBuffer) append(m wire.Received) {
 	rx.changed.wake()
 }
 
-// pop 从最早未出队的序号开始填充 dst。出队即释放槽位，处理进度由回调更新。
+// pop 从最早未出队的序号开始填充 dst。出队即释放槽位。
 func (rx *recvBuffer) pop(dst []wire.Received) int {
 	n := min(len(dst), rx.queued)
 	for i := range n {

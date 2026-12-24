@@ -24,11 +24,10 @@ type EventHandler interface {
 	// OnDisconnect 在已建立的链路断开时触发，每段离线期只通知一次。
 	// 会话及其业务上下文会保留，供恢复时继续使用。
 	OnDisconnect(s Session, cause error)
-	// OnReconnect 表示原会话已绑定新链路，此时可能仍在补发。
-	// 新消息排在已确定的补发区间之后。
+	// OnReconnect 表示原会话已提交新链路，可以正常收发。
 	OnReconnect(s Session)
-	// OnResumeComplete 在 OnReconnect 之后触发，表示双方都已成功处理完补发消息。
-	// 此时待发消息才能首次写出。恢复中断时不触发完成通知。首次绑定只调用 OnOpen。
+	// OnResumeComplete 紧随 OnReconnect，表示双方缺失的消息已按序入队。
+	// OnMessage 可能仍在处理这些消息。首次绑定只调用 OnOpen。
 	OnResumeComplete(s Session)
 	// OnClose 在已打开的会话结束时调用一次，包括恢复失败的情况。
 	// 正常关闭时 cause 为 nil。
@@ -48,7 +47,7 @@ func (BuiltinHandler) OnResumeComplete(Session)                         {}
 var (
 	// ErrTooLarge 表示单条载荷超限，或整批消息条数超过 SendMessages。
 	ErrTooLarge = errors.New("session: message or batch exceeds capacity")
-	// ErrWouldBlock 表示发送无法立即入队，或关闭流程需让回调先返回。
+	// ErrWouldBlock 表示发送无法立即入队。
 	ErrWouldBlock = errors.New("session: operation would block")
 )
 
@@ -72,11 +71,6 @@ type Session interface {
 	// Close 停止接收新的发送请求，写完已排队的消息后发送 CLOSE，
 	// 等待对端通过 CLOSE_OK 确认消息已进入其接收队列。业务回调可能尚未完成。
 	// 排空期间若 ctx 到期，Close 会结束会话并返回 ctx.Err()。
-	// 如果首次写出可能需要等待回调返回，使用回调上下文或其子上下文调用 Close 时，
-	// Close 会返回 ErrWouldBlock，并在后台沿用传入的 ctx 继续排空。
-	// 即使在排空期间才断线，也适用此规则。若仍有入站消息待处理或补发尚未完成，
-	// 使用无截止时间的 ctx 也会受到同样的保护。取消 ctx 会中止排空。
-	// 请在 OnMessage 内处理 ErrWouldBlock 并返回 nil，让补发继续。
 	Close(ctx context.Context) error
 }
 

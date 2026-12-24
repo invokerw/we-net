@@ -40,6 +40,7 @@ type Engine struct {
 	drainReason session.Reason // 正在排空发送队列的原因，此时禁止新的发送
 
 	// 物理链路管理
+	epoch   uint64         // 最近一次预留的绑定代次，隔离过期握手
 	active  *activeBinding // 只有当前绑定可以提交读写结果
 	running int            // 尚未退出的绑定数，包括已解绑但仍在完成 I/O 的旧链路
 	idle    notification   // running 降至 0 时唤醒所有等待关闭的调用方
@@ -54,12 +55,9 @@ type Engine struct {
 	ack         uint64       // 对端实际确认的最大序号，历史覆盖不推进确认
 	sendLimit   int          // 等待首次写出的消息数上限
 	sendChanged notification // 待发空位或绑定发生变化
-	rx          recvBuffer   // 接收队列及本端入队、处理进度
+	rx          recvBuffer   // 接收队列及本端入队进度
 
-	// 断线恢复与统计
-	committedPeerTried uint64        // 最近一次提交的对端补发截止序号，换链后仍保留
-	replayPending      bool          // 补发中断后仍需保留原截止序号
-	stats              session.Stats // 累计计数，生成快照时再补入当前队列和链路数据
+	stats session.Stats // 累计计数，生成快照时再补入当前队列和链路数据
 }
 
 // NewEngine 创建处于 StateOpening 的会话，按本端限制分配队列，待 Commit 后启动链路读写。

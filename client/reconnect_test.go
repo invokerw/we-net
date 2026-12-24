@@ -183,11 +183,6 @@ func TestRetryTiming(t *testing.T) {
 						_ = b.WriteControl(ctx, wire.Control{Kind: wire.CloseOK})
 						return
 					}
-					if f.Control.Kind == wire.ResumeDone {
-						if b.WriteControl(ctx, wire.Control{Kind: wire.ResumeDone, Epoch: r.Epoch}) != nil {
-							return
-						}
-					}
 					if f.Control.Kind == wire.Ping {
 						if b.WriteControl(ctx, wire.Control{Kind: wire.Pong, PingID: f.Control.PingID}) != nil {
 							return

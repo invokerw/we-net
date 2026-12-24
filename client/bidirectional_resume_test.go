@@ -174,6 +174,7 @@ func TestBidirectionalResume(t *testing.T) {
 		{"both", 3, 1, 0, false}, {"client_only", 3, 0, 0, false}, {"server_only", 0, 1, 0, false}, {"caught_up", 0, 0, 0, false},
 		{"exact_capacity", 4, 3, 0, false}, {"client_evicted", 5, 1, 0, false}, {"server_evicted", 1, 4, 0, false},
 		{"new_during_ready", 3, 1, 1, false}, {"overwritten_during_ready", 1, 2, 2, false}, {"client_overwrite_after_ready", 4, 1, 1, false},
+		{"both_overwritten_during_ready", 4, 3, 3, false}, {"unsent_overwritten_during_ready", 1, 2, 4, false},
 		{"gap_at_server", 1, 0, 0, true}, {"gap_at_client", 0, 1, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -221,8 +222,14 @@ func TestBidirectionalResume(t *testing.T) {
 					reported = "REJECT"
 				}
 				p.assertReports(t, 2, serverPrefix, serverRx)
-				p.assertData(t, 2, nil, nil)
-				t.Logf("N=%d/%d RESUME.rx=%d RESUME_OK.rx=%s server.rx=%d C->S=[] (0) S->C=[] (0) result=CursorMismatch", limits.ReplayMessages, serverHistory, serverPrefix, reported, p.remote.Stats().Received)
+				// 客户端要到 RESUME_OK 后才知道本端历史不足。此时服务端可能已开始补发。
+				if len(p.r.data(2, true)) != 0 || len(p.r.observed(2, true, wire.Ready)) != 0 || len(p.r.observed(2, false, wire.ReadyOK)) != 0 {
+					t.Fatal("candidate advanced after rejection")
+				}
+				if serverRx < 0 {
+					p.assertData(t, 2, nil, nil)
+				}
+				t.Logf("N=%d/%d RESUME.rx=%d RESUME_OK.rx=%s result=CursorMismatch", limits.ReplayMessages, serverHistory, serverPrefix, reported)
 				return
 			}
 			if tc.newEach > 0 {
@@ -231,28 +238,31 @@ func TestBidirectionalResume(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())
 				}
-				// 客户端已保存补发引用，服务端还要在收到 READY 后检查历史。
+				// 客户端已经发出全部补发消息且收齐下行，双方均尚未提交。
 				if p.local.Stats().State != session.StateDetached || p.remote.Stats().State != session.StateDetached {
 					t.Fatal("premature commit", p.local.Stats(), p.remote.Stats())
 				}
 				sendRange(t, ctx, p.local, clientPrefix+tc.up, tc.newEach, 1)
 				sendRange(t, ctx, p.remote, serverPrefix+tc.down, tc.newEach, 2)
 				close(release)
-				if tc.down+tc.newEach > serverHistory {
-					waitTrace(t, ctx, "READY rejected after eviction", func() bool {
+				if tc.newEach > serverHistory {
+					waitTrace(t, ctx, "READY rejected after losing unsent DATA", func() bool {
 						return p.svc.s.Stats().ResumeFailures == 1 && p.local.Stats().State == session.StateClosed
 					})
 					if err := p.local.closeCause(ctx); !errors.Is(err, session.CursorMismatch) {
 						t.Fatal(err)
 					}
-					p.assertData(t, 2, nil, nil)
+					reject := p.r.observed(2, false, wire.Reject)
+					if len(reject) != 1 || reject[0].reason != session.CursorMismatch || len(p.r.observed(2, false, wire.ReadyOK)) != 0 {
+						t.Fatal("unexpected reply to READY", reject)
+					}
+					p.assertData(t, 2, sequences(clientPrefix, tc.up), sequences(serverPrefix, tc.down))
 					return
 				}
 			}
 			waitTrace(t, ctx, "resume commit", func() bool { return p.c.Stats().ResumeSuccesses == 1 && p.svc.s.Stats().ResumeSuccesses == 1 })
 			p.assertReports(t, 2, serverPrefix, clientPrefix)
-			// 每接收一条消息，对应的 OnMessage 就能继续执行。
-			// 双方都处理完补发区间内的消息后，任一端才能收到新消息。
+			// 补发与新消息在同一接收队列中按序交付，READY 不等待回调返回。
 			recvRange(t, ctx, p.remote, clientPrefix, tc.up, 1)
 			recvRange(t, ctx, p.local, serverPrefix, tc.down, 2)
 			waitTrace(t, ctx, "bidirectional completion", func() bool {
@@ -263,7 +273,7 @@ func TestBidirectionalResume(t *testing.T) {
 			awaitAck(t, ctx, p.local, uint64(clientPrefix+tc.up+tc.newEach))
 			awaitAck(t, ctx, p.remote, uint64(serverPrefix+tc.down+tc.newEach))
 			p.assertReadyProgress(t, 1, 0, 0)
-			p.assertReadyProgress(t, 2, serverPrefix, clientPrefix)
+			p.assertReadyProgress(t, 2, uint64(serverPrefix+tc.down), uint64(clientPrefix+tc.up))
 			p.assertData(t, 2, sequences(clientPrefix, tc.up+tc.newEach), sequences(serverPrefix, tc.down+tc.newEach))
 			waitTrace(t, ctx, "completed replay writes", func() bool {
 				return p.local.Stats().Retransmits == uint64(tc.up) && p.remote.Stats().Retransmits == uint64(tc.down)
@@ -317,115 +327,69 @@ func TestReceiveQueueFullEndsClientSession(t *testing.T) {
 	}
 }
 
-// 消息入队后，用无缓冲通道阻塞两端的 OnMessage。
-// 即使应用仍在处理补发消息，两个方向的 ACK 也能确认到各自的最后一条消息。
-func TestResumeCompleteWaitsForBothHandlers(t *testing.T) {
-	for _, interrupt := range []bool{false, true} {
-		t.Run(fmt.Sprintf("interrupt_%t", interrupt), func(t *testing.T) {
-			// 双方的回调都被阻塞，等待定时心跳捎带 ACK。
-			ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
-			defer cancel()
-			p := newResumePair(t, ctx, func(_ context.Context, f traceFrame, _ []byte) bool {
-				return !missingOnFirst(f)
-			})
-			waitEvent(t, ctx, p.events, "OnOpen")
-			sendRange(t, ctx, p.local, clientPrefix, 1, 1)
-			sendRange(t, ctx, p.remote, serverPrefix, 1, 2)
-			p.waitMissing(t, ctx, 1, 1)
-			p.r.cut(1)
-			waitEvent(t, ctx, p.events, "OnDisconnect")
-			waitEvent(t, ctx, p.events, "OnReconnect")
-			awaitAck(t, ctx, p.local, clientPrefix+1)
-			awaitAck(t, ctx, p.remote, serverPrefix+1)
-			// 让尚未首发的消息恰好填满历史。回调完成前它们不能上链。
-			const deferred = serverHistory
-			sendRange(t, ctx, p.local, clientPrefix+1, deferred, 1)
-			sendRange(t, ctx, p.remote, serverPrefix+1, deferred, 2)
-			// 先只让服务端完成处理。即使收到服务端的 DONE，
-			// 客户端写协程也要等本端回调返回后才能发送新消息。
-			recvRange(t, ctx, p.remote, clientPrefix, 1, 1)
-			link := 2
-			checkHeld := func() {
-				t.Helper()
-				waitTrace(t, ctx, "server processing complete", func() bool {
-					return len(p.r.observed(link, false, wire.ResumeDone)) == 1
-				})
-				if len(p.r.observed(link, true, wire.ResumeDone)) != 0 || p.local.Stats().State != session.StateRecovering || p.remote.Stats().State != session.StateRecovering {
-					t.Fatal("released before client handler returned", p.local.Stats(), p.remote.Stats())
-				}
-			}
-			checkHeld()
-			p.assertData(t, 2, []uint64{43}, []uint64{105})
-			if interrupt {
-				p.r.cut(2)
-				waitEvent(t, ctx, p.events, "OnDisconnect")
-				waitEvent(t, ctx, p.events, "OnReconnect")
-				link++
-				checkHeld()
-				p.assertReports(t, 3, 105, 43)
-				p.assertData(t, 3, nil, nil)
-			}
-			recvRange(t, ctx, p.local, serverPrefix, 1, 2)
-			waitEvent(t, ctx, p.events, "OnResumeComplete")
-			recvRange(t, ctx, p.local, serverPrefix+1, deferred, 2)
-			recvRange(t, ctx, p.remote, clientPrefix+1, deferred, 1)
-			if len(p.r.observed(link, true, wire.ResumeDone)) != 1 || p.remote.Stats().Retransmits != 1 || p.local.Stats().Retransmits != 1 {
-				t.Fatal("new sends entered replay", p.remote.Stats(), p.local.Stats())
-			}
-			if err := p.local.Close(ctx); err != nil {
-				t.Fatal(err)
-			}
-			waitEvent(t, ctx, p.events, "OnClose")
-			if err := p.remote.closeCause(ctx); err != nil {
-				t.Fatal(err)
-			}
-			want := []string{"OnOpen", "OnDisconnect", "OnReconnect"}
-			if interrupt {
-				want = append(want, "OnDisconnect", "OnReconnect")
-			}
-			want = append(want, "OnResumeComplete", "OnClose")
-			p.svc.h.mu.Lock()
-			defer p.svc.h.mu.Unlock()
-			if got := p.svc.h.events[p.remote.ID()]; !slices.Equal(got, want) {
-				t.Fatalf("server lifecycle %v, want %v", got, want)
-			}
-		})
+// 两端的 OnMessage 都在等待业务读取。恢复应先完成，随后仍按序交付。
+func TestResumeCompletesBeforeHandlersReturn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
+	defer cancel()
+	p := newResumePair(t, ctx, func(_ context.Context, f traceFrame, _ []byte) bool {
+		return !missingOnFirst(f)
+	})
+	waitEvent(t, ctx, p.events, "OnOpen")
+	sendRange(t, ctx, p.local, clientPrefix, 1, 1)
+	sendRange(t, ctx, p.remote, serverPrefix, 1, 2)
+	p.waitMissing(t, ctx, 1, 1)
+	p.r.cut(1)
+	waitEvent(t, ctx, p.events, "OnDisconnect")
+	waitEvent(t, ctx, p.events, "OnReconnect")
+	waitEvent(t, ctx, p.events, "OnResumeComplete")
+	awaitAck(t, ctx, p.local, clientPrefix+1)
+	awaitAck(t, ctx, p.remote, serverPrefix+1)
+	p.assertReadyProgress(t, 2, serverPrefix+1, clientPrefix+1)
+	sendRange(t, ctx, p.local, clientPrefix+1, 1, 1)
+	sendRange(t, ctx, p.remote, serverPrefix+1, 1, 2)
+	waitTrace(t, ctx, "normal data queued behind replay", func() bool {
+		return p.local.Stats().Received == serverPrefix+2 && p.remote.Stats().Received == clientPrefix+2
+	})
+	recvRange(t, ctx, p.remote, clientPrefix, 2, 1)
+	recvRange(t, ctx, p.local, serverPrefix, 2, 2)
+	if p.remote.Stats().Retransmits != 1 || p.local.Stats().Retransmits != 1 {
+		t.Fatal("new sends entered replay", p.remote.Stats(), p.local.Stats())
 	}
 }
 
-// 本端成功写出 DONE 并不能保证对端已经读到它。
-// 在只有客户端进入 Active、其待发 DATA 尚未到达服务端时断开链路。
-func TestResumeDoneLostAfterLocalCompletion(t *testing.T) {
+// READY_OK 在链路上丢失。服务端已经提交，客户端仍在等应答。
+func TestResumeReadyOKLostAfterReplay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
 	defer cancel()
 	p := newResumePair(t, ctx, func(linkCtx context.Context, f traceFrame, _ []byte) bool {
-		if f.link == 2 && f.up && f.kind == wire.ResumeDone {
+		if f.link == 2 && f.kind == wire.ReadyOK {
 			<-linkCtx.Done()
 			return false
 		}
 		return !missingOnFirst(f)
-	}, WithLimits(session.DefaultLimits()))
+	})
 	sendRange(t, ctx, p.remote, serverPrefix, 1, 2)
 	p.waitMissing(t, ctx, 0, 1)
 	p.r.cut(1)
-	waitTrace(t, ctx, "client received replay", func() bool { return p.local.Stats().Received == serverPrefix+1 })
+	recvRange(t, ctx, p.local, serverPrefix, 1, 2)
+	waitTrace(t, ctx, "only server committed", func() bool {
+		return p.local.Stats().State == session.StateDetached && p.remote.Stats().State == session.StateActive &&
+			len(p.r.observed(2, false, wire.ReadyOK)) == 1
+	})
 	const deferred = serverHistory
 	sendRange(t, ctx, p.local, clientPrefix, deferred, 1)
 	sendRange(t, ctx, p.remote, serverPrefix+1, deferred, 2)
-	recvRange(t, ctx, p.local, serverPrefix, 1, 2)
-	waitTrace(t, ctx, "only the client completed", func() bool {
-		return p.local.Stats().State == session.StateActive && p.remote.Stats().State == session.StateRecovering &&
-			len(p.r.observed(2, true, wire.ResumeDone)) == 1
-	})
+	waitTrace(t, ctx, "server attempted new messages", func() bool { return p.remote.Stats().Inflight == deferred })
 	p.r.cut(2)
 	recvRange(t, ctx, p.remote, clientPrefix, deferred, 1)
 	recvRange(t, ctx, p.local, serverPrefix+1, deferred, 2)
 	awaitAck(t, ctx, p.local, clientPrefix+deferred)
 	awaitAck(t, ctx, p.remote, serverPrefix+1+deferred)
 	p.assertReports(t, 3, serverPrefix+1, clientPrefix)
+	p.assertReadyProgress(t, 3, serverPrefix+1+deferred, clientPrefix)
 	p.assertData(t, 3, sequences(clientPrefix, deferred), sequences(serverPrefix+1, deferred))
-	if p.remote.Stats().Duplicates+p.local.Stats().Duplicates != 0 {
-		t.Fatal("duplicate DATA after a lost completion")
+	if p.remote.Stats().Duplicates+p.local.Stats().Duplicates != 0 || p.c.Stats().ResumeSuccesses != 1 {
+		t.Fatal("duplicate DATA or premature commit", p.c.Stats())
 	}
 }
 
@@ -462,7 +426,7 @@ func TestResumeInterruptedReplay(t *testing.T) {
 	p.assertReports(t, 2, 104, 42)
 	p.assertReports(t, 3, 105, 43)
 	p.assertData(t, 3, []uint64{44, 45}, nil)
-	if p.local.Stats().Duplicates+p.remote.Stats().Duplicates != 0 || p.c.Stats().ResumeSuccesses != 2 {
+	if p.local.Stats().Duplicates+p.remote.Stats().Duplicates != 0 || p.c.Stats().ResumeSuccesses != 1 || p.c.Stats().ResumeFailures < 1 {
 		t.Fatal(p.c.Stats())
 	}
 	t.Logf("link2 RESUME.rx=104 RESUME_OK.rx=42 C->S delivered=[43] S->C delivered=[105]; link3 RESUME.rx=105 RESUME_OK.rx=43 C->S=%v (2) S->C=%v (0) result=Active", p.r.data(3, true), p.r.data(3, false))
@@ -586,5 +550,77 @@ func TestResumePendingSendDuringOffer(t *testing.T) {
 	p.assertData(t, 2, []uint64{43, 44, 45, 46}, []uint64{105})
 	if p.local.Stats().Retransmits != 3 || p.remote.Stats().Retransmits != 1 {
 		t.Fatal(p.local.Stats(), p.remote.Stats())
+	}
+}
+
+// 首次 READY_OK 丢失后，服务端可能已经发出了欢迎消息。客户端还没有启动
+// OnOpen 和 OnMessage，必须能先把这条消息补齐入队，再完成首次 Connect。
+func TestInitialReadyOKLostReplaysBeforeOnOpen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := startKeyedService(t, key, tcp.New())
+	r := startRelay(t, svc.endpoints["tcp"], key, func(linkCtx context.Context, f traceFrame, _ []byte) bool {
+		if f.link == 1 && f.kind == wire.ReadyOK {
+			<-linkCtx.Done()
+			return false
+		}
+		return true
+	})
+	h := &observations{events: make(chan string, 8)}
+	c, err := New(r.endpoint, h, WithServerPublicKey(svc.pub), WithReconnect(ReconnectPolicy{time.Millisecond, 5 * time.Millisecond, time.Second}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	connected := make(chan session.Session, 1)
+	go func() {
+		s, err := c.Connect(ctx)
+		if err != nil {
+			t.Errorf("Connect: %v", err)
+		}
+		connected <- s
+	}()
+	remote := receiveSession(t, ctx, svc.h)
+	sendRange(t, ctx, remote, 0, 1, 2)
+	waitTrace(t, ctx, "welcome message attempted", func() bool { return remote.Stats().Inflight == 1 })
+	r.cut(1)
+	local := <-connected
+	if local == nil || local.ID() != remote.ID() || svc.h.calls.Load() != 1 {
+		t.Fatal(local, remote.ID())
+	}
+	waitEvent(t, ctx, h.events, "OnOpen")
+	recvRange(t, ctx, h.get(local), 0, 1, 2)
+	if got := r.observed(2, true, wire.Ready); len(got) != 1 || got[0].ack != 1 || remote.Stats().Retransmits != 1 {
+		t.Fatal(got, remote.Stats())
+	}
+	if err := local.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, ctx, h.events, "OnClose")
+}
+
+func TestResumeRejectsStaleReadyOKAck(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	p := newResumePair(t, ctx, func(_ context.Context, f traceFrame, b []byte) bool {
+		if f.link == 2 && f.kind == wire.ReadyOK {
+			// 用 RESUME_OK 里的旧 ACK 替换补发后的最终确认。
+			binary.BigEndian.PutUint64(b[10:18], clientPrefix)
+		}
+		return !missingOnFirst(f)
+	})
+	sendRange(t, ctx, p.local, clientPrefix, 1, 1)
+	p.waitMissing(t, ctx, 1, 0)
+	p.r.cut(1)
+	recvRange(t, ctx, p.remote, clientPrefix, 1, 1)
+	if err := p.local.closeCause(ctx); !errors.Is(err, session.ProtocolError) {
+		t.Fatal(err)
+	}
+	if st := p.c.Stats(); st.ResumeSuccesses != 0 || st.ResumeFailures != 1 || p.local.Stats().Acked != clientPrefix {
+		t.Fatal(st, p.local.Stats())
 	}
 }

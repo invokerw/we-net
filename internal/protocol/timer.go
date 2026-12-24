@@ -2,7 +2,6 @@ package protocol
 
 import (
 	"context"
-	"encoding/hex"
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol/wire"
@@ -11,7 +10,6 @@ import (
 
 const (
 	probeInterval = 5 * time.Second
-	resumeTimeout = 10 * time.Second
 	idleTimeout   = 30 * time.Second
 	closeGrace    = 250 * time.Millisecond
 )
@@ -48,48 +46,15 @@ func (p *heartbeat) receive(id uint64, now time.Time) {
 type bindingState uint8
 
 const (
-	bindingReplaying bindingState = iota
-	bindingDoneQueued
-	bindingWritingDone
-	bindingWaitingDone
-	bindingActive
+	bindingActive bindingState = iota
 	bindingCloseQueued
 	bindingCloseSent
-	// 本端 DONE 已写出时可以直接关闭。对端仍可能在收到 CLOSE 前完成恢复并发送新 DATA。
-	bindingCloseQueuedAfterDone
-	bindingCloseSentAfterDone
 )
-
-// 本轮补发已全部入队。若没有待首发的消息，排空不必等待对端的 DONE。
-func (b *activeBinding) canDrain() bool {
-	e := b.engine
-	return e.drainReason != 0 && (e.state == session.StateActive || e.tx.last == e.tried)
-}
-
-func (b *activeBinding) closing() bool {
-	return b.state >= bindingCloseQueued
-}
-
-func (b *activeBinding) closeSent() bool {
-	return b.state == bindingCloseSent || b.state == bindingCloseSentAfterDone
-}
-
-// 在 Recovering 期间，只有本端 DONE 写成功后，对端的 DONE 才能完成恢复。
-func (b *activeBinding) localDone() bool {
-	return b.state == bindingWaitingDone || b.state == bindingCloseQueuedAfterDone || b.state == bindingCloseSentAfterDone
-}
-
-// 写协程按顺序报告到达队首的控制帧和需要确认的写入结果。
-// 零值表示会话进度有变化，timerLoop 在锁内读取最新值。
-type bindingEvent struct {
-	head    *wire.Control
-	written wire.Kind
-}
 
 // wake 只通知重新检查会话。队列中已有事件时，下一次处理一定能看到这次变化。
 func (b *activeBinding) wake() {
 	select {
-	case b.events <- bindingEvent{}:
+	case b.events <- nil:
 	default:
 	}
 }
@@ -97,49 +62,6 @@ func (b *activeBinding) wake() {
 // 所有控制帧都由 timerLoop 投递，与 DATA 共用一个 FIFO。
 func (b *activeBinding) queueControl(f wire.Control) {
 	b.writeCh <- outbound{control: &f}
-}
-
-// 补发 DATA 在提交绑定时就已全部入队。回调完成后，DONE 可以直接排在它们后面。
-func (b *activeBinding) advanceReplay() {
-	e := b.engine
-	if b.state == bindingReplaying && e.rx.handled == e.committedPeerTried {
-		b.state = bindingDoneQueued
-		b.queueControl(wire.Control{Kind: wire.ResumeDone, Epoch: b.epoch})
-	}
-	if !b.localDone() || !b.peerDone {
-		return
-	}
-	// 关闭期间迟到的对端 DONE 只放行接收，不重开写队列。
-	if !b.closing() {
-		if e.tx.floor > e.tried {
-			e.terminate(session.CursorMismatch)
-			return
-		}
-		b.queueRange(e.tried, e.tx.last)
-		b.state = bindingActive
-	}
-	e.replayPending = false
-	e.transition(session.StateActive, nil)
-}
-
-// 正常排空等已提交的 DONE 写完。强制关闭跳过积压帧，对端已发 CLOSE 时只需应答。
-func (b *activeBinding) advanceClose() {
-	if b.closing() {
-		return
-	}
-	if b.engine.state == session.StateClosed {
-		if b.peerClose != 0 {
-			return
-		}
-	} else if b.state == bindingDoneQueued || b.state == bindingWritingDone {
-		return
-	}
-	if b.state == bindingWaitingDone {
-		b.state = bindingCloseQueuedAfterDone
-	} else {
-		b.state = bindingCloseQueued
-	}
-	b.queueControl(wire.Control{Kind: wire.Close})
 }
 
 // 队首通知是本端开始写控制帧的时点。此时才允许对应的应答，并取得最新 ACK。
@@ -154,31 +76,14 @@ func (b *activeBinding) onWriteHead(f *wire.Control, now time.Time) bool {
 		return f.Kind == wire.CloseOK
 	}
 	switch f.Kind {
-	case wire.ResumeDone:
-		b.state = bindingWritingDone
 	case wire.Close:
 		f.Reason = e.drainReason
 		b.unbindAt = now.Add(idleTimeout)
-		if b.state == bindingCloseQueuedAfterDone {
-			b.state = bindingCloseSentAfterDone
-		} else {
-			b.state = bindingCloseSent
-		}
+		b.state = bindingCloseSent
 	case wire.Ping:
 		f.PingID = b.probe.start(now)
 	}
 	return true
-}
-
-// 清空队列前在锁内保存补发进度，释放锁后再写日志。
-func (b *activeBinding) resumeTimeoutFields() []any {
-	e := b.engine
-	return []any{
-		"sid", hex.EncodeToString(e.id[:]), "epoch", b.epoch, "timeout", resumeTimeout,
-		"sent", b.sent, "acked", e.ack, "replay_end", e.tried,
-		"received", e.rx.received, "handled", e.rx.handled, "peer_replay_end", e.committedPeerTried,
-		"local_done", b.localDone(), "peer_done", b.peerDone,
-	}
 }
 
 // timerLoop 统一处理写进度、对端探测、会话变化和截止时间。事件立即唤醒循环，
@@ -192,14 +97,14 @@ func (b *activeBinding) timerLoop() {
 	pongs, replied := 0, false
 	b.wake()
 	for {
-		var event bindingEvent
+		var head *wire.Control
 		var ping bool
 		var id uint64
 		select {
 		case <-b.ctx.Done():
 			return
 		case <-t.C:
-		case event = <-b.events:
+		case head = <-b.events:
 		case id = <-pings:
 			ping = true
 		}
@@ -210,27 +115,12 @@ func (b *activeBinding) timerLoop() {
 			return
 		}
 		now := time.Now()
-		if head := event.head; head != nil {
+		if head != nil {
 			if head.Kind == wire.Pong {
 				pongs--
 			}
 			b.writeReady <- b.onWriteHead(head, now)
 		}
-		if event.written == wire.ResumeDone && b.state == bindingWritingDone {
-			b.state = bindingWaitingDone
-		}
-		resumeBy := e.lifecycle.activeSince.Add(resumeTimeout)
-		if e.state == session.StateRecovering {
-			if !resumeBy.After(now) {
-				logger, fields := e.logger, b.resumeTimeoutFields()
-				e.terminate(session.SessionGone)
-				e.mu.Unlock()
-				logger.Warn("session resume timeout", fields...)
-				continue
-			}
-			b.advanceReplay()
-		}
-
 		next := b.unbindAt
 		if !next.After(now) {
 			e.unbind(b, context.DeadlineExceeded)
@@ -238,14 +128,14 @@ func (b *activeBinding) timerLoop() {
 			b.stop()
 			return
 		}
-		if e.state == session.StateRecovering && resumeBy.Before(next) {
-			next = resumeBy
-		}
 		pings = b.pings
-		if e.state == session.StateClosed || b.canDrain() {
-			b.advanceClose()
+		if e.state == session.StateClosed || e.drainReason != 0 {
+			if b.state == bindingActive && (e.state != session.StateClosed || b.peerClose == 0) {
+				b.state = bindingCloseQueued
+				b.queueControl(wire.Control{Kind: wire.Close})
+			}
 			// 同时关闭时，CLOSE_OK 排在本端 CLOSE 之后。
-			if !replied && b.peerClose != 0 && (b.closing() || e.state == session.StateClosed) {
+			if !replied && b.peerClose != 0 {
 				b.queueControl(wire.Control{Kind: wire.CloseOK})
 				replied = true
 			}

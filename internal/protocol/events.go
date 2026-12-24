@@ -17,9 +17,9 @@ type Dispatcher struct {
 	handlerReady, notificationsDone chan struct{}        // 分别标记处理器已就绪、链路通知已全部结束
 
 	// 以下字段由 Engine.mu 保护。同一时间只有一个协程按序分派事件。
-	activeOnce, reconnecting bool        // 是否已有首次绑定、是否正在等待本轮恢复完成
-	queue                    []linkEvent // 尚未分派的链路事件，按状态变更顺序排列
-	dispatching              bool        // 已有协程负责消费队列，避免并发分派
+	activeOnce  bool        // 是否已提交首次绑定
+	queue       []linkEvent // 尚未分派的链路事件，按状态变更顺序排列
+	dispatching bool        // 已有协程负责消费队列，避免并发分派
 }
 
 // Subscribe 在首次绑定链路前订阅事件。只管理一个会话时，changes 可以为 nil。
@@ -34,28 +34,23 @@ func (e *Engine) Subscribe(changes *Changes) *Dispatcher {
 	return e.events
 }
 
-// Started 在首次进入 Active 或 Recovering 时关闭，此时 OnOpen 可能尚未执行。
+// Started 在首次进入 Active 时关闭，此时 OnOpen 可能尚未执行。
 func (d *Dispatcher) Started() <-chan struct{} { return d.started }
 
 // publish 在持有 Engine.mu 时执行。若首次 READY_OK 丢失，首次绑定可能通过 RESUME 完成。
 // 只有后续恢复成功时才触发 OnResumeComplete。
 func (d *Dispatcher) publish(from, to session.State, cause error) {
 	switch to {
-	case session.StateActive, session.StateRecovering:
+	case session.StateActive:
 		if !d.activeOnce {
 			d.activeOnce = true
 			close(d.started)
 			return
 		}
-		if to == session.StateActive && !d.reconnecting {
-			return
-		}
-		d.reconnecting = to == session.StateRecovering
 	case session.StateDetached:
-		if from != session.StateActive && from != session.StateRecovering {
+		if from != session.StateActive {
 			return
 		}
-		d.reconnecting = false
 	case session.StateClosed:
 		if !d.dispatching {
 			close(d.notificationsDone)
@@ -90,9 +85,8 @@ func (d *Dispatcher) dispatch() {
 			switch ev.state {
 			case session.StateDetached:
 				d.handler.OnDisconnect(d.session, ev.cause)
-			case session.StateRecovering:
-				d.handler.OnReconnect(d.session)
 			case session.StateActive:
+				d.handler.OnReconnect(d.session)
 				d.handler.OnResumeComplete(d.session)
 			case session.StateClosed:
 				close(d.notificationsDone)

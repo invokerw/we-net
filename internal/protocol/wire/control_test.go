@@ -18,8 +18,8 @@ func controls() []Control {
 		{Kind: OpenOK, Epoch: 1, SID: id, Token: token},
 		{Kind: Resume, Ack: 8, TxAck: 7, TxTried: 9, SID: id, Token: token}, {Kind: ResumeOK, Ack: 7, Epoch: 2, TxAck: 6, TxTried: 8},
 		{Kind: Ready, Epoch: 1}, {Kind: ReadyOK, Epoch: 1},
-		{Kind: Ready, Ack: 8, Epoch: 2, ReplayEnd: 10}, {Kind: ReadyOK, Ack: 7, Epoch: 2, ReplayEnd: 9},
-		{Kind: ResumeDone, Ack: 10, Epoch: 2}, {Kind: Reject, Reason: session.Busy}, {Kind: Close, Ack: 9, Reason: session.Normal},
+		{Kind: Ready, Ack: 8, Epoch: 2}, {Kind: ReadyOK, Ack: 7, Epoch: 2},
+		{Kind: Reject, Reason: session.Busy}, {Kind: Close, Ack: 9, Reason: session.Normal},
 		{Kind: CloseOK, Ack: 9}, {Kind: CloseOK},
 		{Kind: Close, Ack: 8, Reason: session.ReceiveQueueFull}, {Kind: Ping, Ack: 9, PingID: 55}, {Kind: Pong, Ack: 9, PingID: 55},
 	}
@@ -82,21 +82,26 @@ func TestControlFieldValidation(t *testing.T) {
 
 }
 
-func TestReplayControlLayout(t *testing.T) {
+func TestReadyConfirmsReplay(t *testing.T) {
 	for _, kind := range []Kind{Ready, ReadyOK} {
-		b, err := (Control{Kind: kind, Epoch: 2, ReplayEnd: 42}).AppendFrame(nil)
-		if err != nil || len(b) != headerSize+16 || binary.BigEndian.Uint64(b[headerSize+8:]) != 42 {
+		b, err := (Control{Kind: kind, Epoch: 2, Ack: 42}).AppendFrame(nil)
+		if err != nil || len(b) != headerSize+8 || binary.BigEndian.Uint64(b[headerSize:]) != 2 {
 			t.Fatal(kind, err, b)
 		}
-		if _, err = DecodeControl(b[:headerSize+8]); err == nil {
-			t.Fatal("accepted resume without a replay boundary")
+		if _, err = DecodeControl(binary.BigEndian.AppendUint64(b, 42)); err == nil {
+			t.Fatal("accepted obsolete replay boundary")
 		}
 		binary.BigEndian.PutUint64(b[headerSize:], 1)
 		if _, err = DecodeControl(b); err == nil {
-			t.Fatal("accepted initial READY with replay boundary")
+			t.Fatal("accepted initial READY with nonzero ACK")
+		}
+		b[0] = 0x14
+		binary.BigEndian.PutUint64(b[headerSize:], 2)
+		if _, err = DecodeControl(b); err == nil {
+			t.Fatal("accepted retired completion frame")
 		}
 	}
-	for _, c := range []Control{{Kind: Ready, Epoch: 1, ReplayEnd: 1}, {Kind: ResumeDone}, {Kind: ResumeDone, Epoch: 1}, {Kind: ResumeOK, Epoch: 1}} {
+	for _, c := range []Control{{Kind: Ready, Epoch: 1, Ack: 1}, {Kind: 0x14, Epoch: 2}, {Kind: ResumeOK, Epoch: 1}} {
 		if _, err := c.AppendFrame(nil); err == nil {
 			t.Fatal("invalid resume control accepted", c.Kind)
 		}

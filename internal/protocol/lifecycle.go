@@ -17,7 +17,7 @@ type lifecycle struct {
 }
 
 // transition 在持有 e.mu 时切换状态，并通知等待者、会话注册表和事件分派器。
-// 同一轮恢复中，反复预留链路不重算离线宽限期，补发完成也不重算在线时长。
+// 同一轮恢复中，反复预留链路不重算离线宽限期。
 func (e *Engine) transition(to session.State, cause error) {
 	from := e.state
 	if from == to {
@@ -26,10 +26,8 @@ func (e *Engine) transition(to session.State, cause error) {
 	l := &e.lifecycle
 	e.state = to
 	switch to {
-	case session.StateActive, session.StateRecovering:
-		if from != session.StateRecovering {
-			l.activeSince, l.offline = time.Now(), time.Time{}
-		}
+	case session.StateActive:
+		l.activeSince, l.offline = time.Now(), time.Time{}
 	case session.StateDetached:
 		if l.offline.IsZero() {
 			l.offline = time.Now()
@@ -87,17 +85,12 @@ func (e *Engine) beginDrain(reason session.Reason) {
 }
 
 // waitDrain 等待 CLOSE_OK 或会话终止。普通 ACK 只能推进确认进度，不能完成关闭握手。
-func (e *Engine) waitDrain(ctx context.Context, last uint64, mayYield bool) error {
+func (e *Engine) waitDrain(ctx context.Context, last uint64) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for e.state != session.StateClosed {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		// 已尝试写出的消息可直接补发。首次写出可能依赖当前回调返回后才能交换 DONE。
-		if mayYield && last > e.tried && (e.state == session.StateDetached ||
-			(e.state == session.StateRecovering && e.rx.handled < e.committedPeerTried)) {
-			return session.ErrWouldBlock
 		}
 		changed := e.lifecycle.changed.watch()
 		e.mu.Unlock()
@@ -126,7 +119,7 @@ func (e *Engine) Freeze() uint64 {
 // ctx 只限制排空时间。即使等待失败，仍以 Shutdown 结束会话并等待链路退出。
 // 返回值来自 End，不能据此判断对端是否确认了全部消息。
 func (e *Engine) Drain(ctx context.Context, last uint64) error {
-	_ = e.waitDrain(ctx, last, false)
+	_ = e.waitDrain(ctx, last)
 	// 即使调用方等待排空的时间已用尽，也要给写协程留出发送 CLOSE 的时间。
 	// 立即关闭套接字会让对端收不到停服通知。
 	return e.End(context.Background(), session.Shutdown)

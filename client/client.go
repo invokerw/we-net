@@ -38,7 +38,7 @@ type Option func(*Client) error
 type Stats struct {
 	DialAttempts    uint64        `json:"dial_attempts"`    // 发起拨号的总次数，含首次建连和重拨
 	ResumeAttempts  uint64        `json:"resume_attempts"`  // 通过链路参数检查后发起 RESUME 的次数
-	ResumeSuccesses uint64        `json:"resume_successes"` // 收到有效 READY_OK 并提交恢复绑定的次数，补发可能尚未完成
+	ResumeSuccesses uint64        `json:"resume_successes"` // 完成双向补发、校验 READY_OK 并提交恢复绑定的次数
 	ResumeFailures  uint64        `json:"resume_failures"`  // 已发起 RESUME 但未成功提交绑定的次数
 	Retransmits     uint64        `json:"retransmits"`      // 累计成功补发的上行 DATA 帧数
 	Duplicates      uint64        `json:"duplicates"`       // 累计丢弃的重复下行 DATA 帧数

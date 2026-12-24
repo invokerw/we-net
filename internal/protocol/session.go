@@ -51,39 +51,16 @@ func (s applicationSession) SendBatch(ctx context.Context, payloads [][]byte) er
 
 func (s applicationSession) Stats() session.Stats { return s.engine.Stats() }
 
-// Close 在锁内停止接收新消息并固定排空目标。若排空依赖当前回调返回，
-// 则把等待交给后台协程，让回调可以先结束。
+// Close 固定排空目标。握手只等待 DATA 入队，业务回调也可以直接等待关闭。
 func (s applicationSession) Close(ctx context.Context) error {
 	e := s.engine
-	fromHandler := ctx.Value(handlerSessionKey{}) == e
-	_, bounded := ctx.Deadline()
 	e.mu.Lock()
-	first := e.drainReason == 0
-	if first {
+	if e.drainReason == 0 {
 		e.beginDrain(session.Normal)
 	}
 	last := e.tx.last
-	// 回调可能改用 context.Background()。还有消息待处理或补发尚未完成时，
-	// 要避免无限期等待回调返回。
-	mayYield := fromHandler || (!bounded && (e.rx.handled < e.rx.received || e.replayPending))
 	e.mu.Unlock()
-
-	err := s.drain(ctx, last, mayYield)
-	if err == session.ErrWouldBlock && first {
-		// 只有首个调用方可以把排空任务交给后台协程。
-		// 此后即使链路多次更换，该协程也能继续等待。
-		go s.drain(ctx, last, false)
-	}
-	return err
-}
-
-// drain 等待写协程排空并完成 CLOSE 握手。除 ErrWouldBlock 外，等待失败也要结束会话。
-func (s applicationSession) drain(ctx context.Context, last uint64, mayYield bool) error {
-	e := s.engine
-	err := e.waitDrain(ctx, last, mayYield)
-	if err == session.ErrWouldBlock {
-		return err
-	}
+	err := e.waitDrain(ctx, last)
 	closeErr := e.End(ctx, session.Normal)
 	if err != nil {
 		return err

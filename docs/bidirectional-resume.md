@@ -1,23 +1,16 @@
 # 双向会话恢复验收
 
-## 当前实现的滚动历史与 FIFO 写队列
+## we-net/10 握手内双向补发
 
-- [发送测试](../internal/protocol/engine_test.go)让 DATA 1 阻塞，继续提交 2、3、4。历史深度为 2 时只保留 3、4，原链路仍可发送 2。此时换链若需要 2，校验必须返回 `CursorMismatch`。另验证控制帧按入队顺序写出，满载时仍有独立的心跳和 DATA 名额。CLOSE 仅排队时收到的 CLOSE_OK 即使确认了全部 DATA，也按协议错误处理。
-- [双端回环](../client/bidirectional_resume_test.go)在 READY 交换期间继续发送。客户端发出 READY 后即使历史被覆盖，仍能用握手保留的引用完成补发。服务端在收到 READY 时若已缺少所需历史，则拒绝握手，双方不发送本轮 DATA。
-- [恢复测试](../internal/protocol/recovery_test.go)验证 `SendMessages = 1` 时仍可连续补发 12 条 DATA。提交绑定后，已经交给 `writeCh` 的补发条目即使被历史覆盖，仍可完成本轮补发。若待首发条目被覆盖，则在双向 DONE 后以 `CursorMismatch` 关闭，不能跳号，也不触发恢复完成事件。
-- [缓冲统计](../server/memory_test.go)按默认容量在离线后再入队 64 条 8 KiB 消息。新消息覆盖旧历史，发送与接收各保留 512 KiB。
+```sh
+go test -race -count=1 -timeout=120s -run 'Test(Replay|Reserve|Resume|Commit|InitialReadyOK|CandidateDisconnects|BidirectionalResume|OfflineExpiry|TransportRecoveryMatrix)' ./internal/protocol ./client ./server
+```
 
-## 绑定状态机与控制帧
-
-- [握手测试](../server/handshake_test.go)阻塞 READY_OK 写入，验证服务端不会提前交付首次会话或采纳恢复游标。写入期间覆盖历史不影响本轮补发。跨过离线宽限期后，写成功仍能提交，写超时立即回收会话。
-- [写队列测试](../internal/protocol/engine_test.go)在提交绑定前后各入队一条 DATA，验证提交后按序写出。另让 DATA 写入阻塞并耗尽 PONG 名额，验证排空请求能立即放行读协程，已经排队的 PONG 仍先于 CLOSE 写出。
-- [双向完成测试](../internal/protocol/recovery_test.go)让对端在 DONE 后紧接着发来新 DATA 或 CLOSE。读协程等 `timerLoop` 提交恢复，首条新 DATA 只接收一次，`OnResumeComplete` 先于 `OnClose` 交付。本端 DONE 仍在队列中时，提前到达的新 DATA 会触发 `ProtocolError`。
-
-## 发送确认和补发期间的关闭
-
-- [确认进度](../internal/protocol/engine_test.go)验证历史已覆盖 1、2 时收到 ACK 1，握手和统计仍报告确认到 1。旧 ACK 和预留候选均不改变确认进度，提交绑定才采纳新的对端游标。
-- [关闭时序](../internal/protocol/recovery_test.go)覆盖回调直接关闭、先回复再关闭、排空期间断线，以及 DONE 已排队时双方同时关闭。最后一种情况下只依次写出一次 DONE、CLOSE、CLOSE_OK。
-- 同一组测试还让 DONE 写调用延迟返回，分别在写入期间和 CLOSE 发出后提交对端 DONE 与新 DATA。接收进度必须正确推进，发送保持关闭，不再安排心跳或第二个 CLOSE。若本端跳过 DONE 直接关闭，单独收到对端 DONE 也不能接收超出补发区间的新 DATA。
+- [双端回环](../client/bidirectional_resume_test.go)在上行缺 43、44、45，下行缺 105 时验证 `RESUME.ack=104`、`RESUME_OK.ack=42`、`READY.ack=105` 和 `READY_OK.ack=45`。中途只收到 43 就断线，下一轮只补 44、45。不重复交付，也不把中断的握手计为恢复成功。
+- [握手读写](../internal/protocol/recovery_test.go)使用无缓冲通道让双方同时补发。写入失败会取消读取，读取失败也会取消写入。未收齐、超时、代次过期和待首发消息丢失时不得提交。只有一个待发槽位时仍可补发 12 条历史消息。
+- [接收与通知](../client/bidirectional_resume_test.go)在两个 `OnMessage` 都被阻塞时验证握手能够完成，新消息按序排在补发消息之后。首次 READY_OK 丢失时，客户端在 `OnOpen` 前就能补齐欢迎消息，仍然只交付一个会话。
+- [服务端握手](../server/handshake_test.go)在写 READY_OK 时暂停，确认已补发的消息可以入队，服务端尚未采纳对端的最终确认，也没有首发新消息。写入期间超过原宽限期时，写成功仍可提交，写超时立即回收。
+- [滚动历史](../internal/protocol/engine_test.go)覆盖被新消息淘汰的补发引用、独立的发送名额和历史深度、首发中断和确认进度。[服务端恢复](../server/lifecycle_test.go)覆盖提前 READY、重试时缩短补发区间和等待 READY 时宽限期到期。
 
 ## we-net/7 独立历史与有限恢复（历史记录）
 

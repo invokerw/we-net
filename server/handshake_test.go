@@ -86,7 +86,7 @@ func beginHandshake(t *testing.T, s *Server, req wire.Control) (*handshakeLink, 
 func newHandshakeServer(t *testing.T) (*Server, *testHandler) {
 	t.Helper()
 	limits := DefaultLimits()
-	limits.ReplayMessages, limits.GracePeriod = 2, time.Second
+	limits.ReplayMessages, limits.ReceiveMessages, limits.GracePeriod = 2, 1, time.Second
 	h := &testHandler{sessions: make(chan businessSession, 1)}
 	s, err := New([]string{"tcp://127.0.0.1:0"}, h, WithLimits(limits))
 	if err != nil {
@@ -133,12 +133,23 @@ func detachedPeer(t *testing.T, s *Server, h *testHandler) (businessSession, wir
 	return app, req
 }
 
+func (l *handshakeLink) readData(t *testing.T, seq uint64) {
+	t.Helper()
+	codec, _ := wire.NewDataCodec(wire.DefaultMaxPlain, wire.None)
+	msg, _, err := codec.Decode(<-l.out)
+	if err != nil || msg.Seq != seq || !bytes.Equal(msg.Payload, []byte{byte(seq)}) {
+		t.Fatal(msg, err)
+	}
+	synctest.Wait()
+}
+
 func TestResumeReadyMismatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, h := newHandshakeServer(t)
 		app, req := detachedPeer(t, s, h)
 		next, reply := beginHandshake(t, s, req)
-		next.send(t, wire.Control{Kind: wire.Ready, Ack: req.Ack, Epoch: reply.Epoch, ReplayEnd: req.TxTried + 1})
+		next.readData(t, 2)
+		next.send(t, wire.Control{Kind: wire.Ready, Ack: req.Ack, Epoch: reply.Epoch})
 		if reject := next.read(t, wire.Reject); reject.Reason != session.ProtocolError {
 			t.Fatal(reject)
 		}
@@ -150,12 +161,64 @@ func TestResumeReadyMismatch(t *testing.T) {
 	})
 }
 
+func TestResumeExpiryDuringReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, h := newHandshakeServer(t)
+		app, req := detachedPeer(t, s, h)
+		req.TxTried = 1
+		next, _ := beginHandshake(t, s, req)
+		// 不读下行补发，也不写上行补发。原宽限期到期必须打断双向等待。
+		time.Sleep(s.limits.GracePeriod)
+		s.Stats() // 触发过期检查
+		synctest.Wait()
+		select {
+		case <-next.closed:
+		default:
+			t.Fatal("replay still running after expiry")
+		}
+		if st := s.Stats(); st.ResumeFailures != 1 || st.ResumeSuccesses != 0 || st.HandshakesInFlight+st.DetachedSessions+st.ActiveSessions != 0 || app.Stats().CloseReason != session.SessionGone {
+			t.Fatal(st, app.Stats())
+		}
+	})
+}
+
+func TestResumeOverflowRevokesSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, h := newHandshakeServer(t)
+		app, req := detachedPeer(t, s, h)
+		req.Ack, req.TxTried = 2, 2
+		next, _ := beginHandshake(t, s, req)
+		// OnOpen 尚未返回，第二条上行补发无法入队。
+		codec, _ := wire.NewDataCodec(s.limits.MaxPlain, wire.None)
+		body, _ := codec.EncodeBody([]byte("replay"))
+		for seq := uint64(1); seq <= req.TxTried; seq++ {
+			frame, err := body.AppendFrame(nil, seq, req.Ack)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next.in <- frame
+		}
+		if reject := next.read(t, wire.Reject); reject.Reason != session.SessionGone {
+			t.Fatal(reject)
+		}
+		next.Close()
+		synctest.Wait()
+		if st := app.Stats(); st.Received != 1 || st.Acked != 0 || st.CloseReason != session.ReceiveQueueFull {
+			t.Fatal(st)
+		}
+		if st := s.Stats(); st.ResumeFailures != 1 || st.ResumeSuccesses != 0 || s.sessions.shard(req.SID)[req.SID] != nil {
+			t.Fatal(st)
+		}
+	})
+}
+
 func TestResumeReadyOKWriteFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, h := newHandshakeServer(t)
 		app, req := detachedPeer(t, s, h)
 		next, reply := beginHandshake(t, s, req)
-		next.send(t, wire.Control{Kind: wire.Ready, Ack: req.Ack, Epoch: reply.Epoch})
+		next.readData(t, 2)
+		next.send(t, wire.Control{Kind: wire.Ready, Ack: reply.TxTried, Epoch: reply.Epoch})
 		next.Close()
 		synctest.Wait()
 		if st := s.Stats(); st.ResumeFailures != 1 || st.ResumeSuccesses != 0 || st.DetachedSessions != 1 || app.Stats().Acked != 0 {
@@ -178,7 +241,8 @@ func TestCommitAfterReadyOK(t *testing.T) {
 				s, h := newHandshakeServer(t)
 				app, req := detachedPeer(t, s, h)
 				next, reply := beginHandshake(t, s, req)
-				next.send(t, wire.Control{Kind: wire.Ready, Ack: req.Ack, Epoch: reply.Epoch})
+				next.readData(t, 2)
+				next.send(t, wire.Control{Kind: wire.Ready, Ack: reply.TxTried, Epoch: reply.Epoch})
 				if st := app.Stats(); st.State != session.StateDetached || st.Acked != 0 {
 					t.Fatal("accepted peer cursor before READY_OK", st)
 				}
@@ -195,29 +259,20 @@ func TestCommitAfterReadyOK(t *testing.T) {
 					}
 					return
 				}
-				// 覆盖历史中的 1、2。当前握手仍须补发 2，3、4 等待双向 DONE。
+				// 补发 2 后覆盖历史。3、4 等到 READY_OK 写成功才能首发。
 				for i := byte(3); i <= 4; i++ {
 					if err := app.TrySend([]byte{i}); err != nil {
 						t.Fatal(err)
 					}
 				}
-				if ok := next.read(t, wire.ReadyOK); ok.Epoch != reply.Epoch || ok.ReplayEnd != 2 {
+				if ok := next.read(t, wire.ReadyOK); ok.Epoch != reply.Epoch || ok.Ack != req.TxTried {
 					t.Fatal(ok)
 				}
 				if st := s.Stats(); st.ResumeSuccesses != 1 || st.ActiveSessions != 1 || st.HandshakesInFlight+st.DetachedSessions != 0 {
 					t.Fatal(st)
 				}
-				codec, _ := wire.NewDataCodec(s.limits.MaxPlain, wire.None)
-				for seq := uint64(2); seq <= 4; seq++ {
-					msg, _, err := codec.Decode(<-next.out)
-					if err != nil || msg.Seq != seq || !bytes.Equal(msg.Payload, []byte{byte(seq)}) {
-						t.Fatal(msg, err)
-					}
-					if seq == 2 {
-						next.read(t, wire.ResumeDone)
-						next.send(t, wire.Control{Kind: wire.ResumeDone, Epoch: reply.Epoch, Ack: 2})
-					}
-				}
+				next.readData(t, 3)
+				next.readData(t, 4)
 				synctest.Wait()
 				if st := app.Stats(); st.Retransmits != 1 || st.Acked != 2 || st.SendBufBytes != 2 || st.State != session.StateActive {
 					t.Fatal(st)

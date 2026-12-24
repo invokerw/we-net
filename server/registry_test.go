@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol"
+	"github.com/invokerw/we-net/internal/protocol/secure"
 	"github.com/invokerw/we-net/internal/protocol/wire"
 	"github.com/invokerw/we-net/session"
 )
@@ -26,11 +27,15 @@ func TestOfflineSendsAndExpiry(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer e.Close(t.Context())
-			r.register(&entry{engine: e})
+			token, digest := secure.NewToken()
+			r.register(&entry{engine: e, epoch: 1, digest: digest})
 			e.Detach()
 			deadline := e.Status().Offline.Add(l.GracePeriod)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			if phase == "resuming" {
-				if _, err := e.Reserve(protocol.Cursors{}); err != nil {
+				req := wire.Control{Kind: wire.Resume, SID: e.ID(), Token: token}
+				if _, _, err := r.reserve(ctx, cancel, protocol.Offer{}, req); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -56,6 +61,9 @@ func TestOfflineSendsAndExpiry(t *testing.T) {
 				t.Fatal(st)
 			}
 			r.reconcile(deadline)
+			if phase == "resuming" && ctx.Err() != context.Canceled {
+				t.Fatal("expired reservation is still waiting for READY")
+			}
 			if st := r.stats(); st.DetachedSessions != 0 || st.SendBufBytes != 0 || s.Stats().CloseReason != session.SessionGone {
 				t.Fatal(st, s.Stats())
 			}
@@ -84,7 +92,7 @@ func TestCommitReleasesSlotBeforeOnOpen(t *testing.T) {
 	if n := s.Stats().HandshakesInFlight; n != 1 {
 		t.Fatalf("before READY: %d handshakes", n)
 	}
-	s.commit(t, link, reply, 0, 0)
+	s.commit(t, link, reply, 0)
 	select {
 	case n := <-counts:
 		if n != 0 {

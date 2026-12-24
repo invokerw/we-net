@@ -8,16 +8,18 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// 已收齐双方 DONE，或对端已看到正在写出的本端 DONE 时，等待 timerLoop 提交恢复。
-// 解绑和终止也会唤醒等待者，返回时重新持有会话锁。
-func (e *Engine) waitRecovery() {
-	changed := e.lifecycle.changed.watch()
+// receiveOverflow 在持有会话锁时调用。先保存快照，结束会话并释放锁后再写日志。
+func (e *Engine) receiveOverflow() {
+	logger, state, rx := e.logger, e.state, e.rx.received
+	queued, capacity, epoch := e.rx.queued, len(e.rx.ring), e.epoch
+	e.terminate(session.ReceiveQueueFull)
 	e.mu.Unlock()
-	<-changed
-	e.mu.Lock()
+	logger.Warn("session receive queue full", "sid", hex.EncodeToString(e.id[:]),
+		"epoch", epoch, "state", state, "queued", queued, "capacity", capacity,
+		"received", rx, "rejected", rx+1)
 }
 
-// 只有当前绑定仍然有效时才能处理该帧。若需等待补发完成，唤醒后须再次检查绑定。
+// 只有当前绑定仍然有效时才能处理该帧。
 func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 	e.mu.Lock()
 	if e.active != b {
@@ -34,7 +36,7 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 		return false
 	}
 	// 在同一条有序链路上，CLOSE_OK 必须覆盖 CLOSE 之前的全部 DATA。
-	if (f.Kind == wire.CloseOK && (!b.closeSent() || f.Ack != e.tx.last)) ||
+	if (f.Kind == wire.CloseOK && (b.state != bindingCloseSent || f.Ack != e.tx.last)) ||
 		(b.peerClose != 0 && f.Kind != wire.CloseOK) {
 		e.terminate(session.ProtocolError)
 		e.mu.Unlock()
@@ -48,48 +50,22 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 		b.stop()
 		return false
 	}
-	// 先校验两个方向的补发边界，再提交捎带的 ACK。
-	badDone := f.Kind == wire.ResumeDone && (e.state != session.StateRecovering || b.peerDone ||
-		f.Epoch != b.epoch || f.Ack != e.tried || e.rx.received != e.committedPeerTried)
-	newData := f.Kind == wire.Data && e.state == session.StateRecovering && seq > e.committedPeerTried
-	if f.Ack > b.sent || badDone || (newData && (!b.peerDone || b.state != bindingWritingDone)) {
+	if f.Ack > e.tried {
 		e.terminate(session.ProtocolError)
 		e.mu.Unlock()
 		return false
 	}
-	if newData {
-		// 对端可能在本端写调用返回前就收到 DONE 并发来 DATA。
-		e.waitRecovery()
-		if e.active != b || e.state != session.StateActive {
-			e.mu.Unlock()
-			return false
-		}
-	}
 	// 接收队列已满时仍可处理控制帧和重复消息，只有下一条新 DATA 才可能触发溢出。
-	// 清空队列前先保存快照，释放锁后再写日志。
 	if f.Kind == wire.Data && seq > e.rx.received && e.rx.queued == len(e.rx.ring) {
-		logger, state, rx := e.logger, e.state, e.rx.received
-		queued, capacity := e.rx.queued, len(e.rx.ring)
-		e.terminate(session.ReceiveQueueFull)
-		e.mu.Unlock()
-		logger.Warn("session receive queue full", "sid", hex.EncodeToString(e.id[:]),
-			"epoch", b.epoch, "state", state, "queued", queued, "capacity", capacity,
-			"received", rx, "rejected", seq)
+		e.receiveOverflow()
 		return false
 	}
 	now := time.Now()
-	if !b.closeSent() {
+	if b.state != bindingCloseSent {
 		b.unbindAt = now.Add(idleTimeout)
 	}
 	e.acknowledge(f.Ack)
 	switch f.Kind {
-	case wire.ResumeDone:
-		b.peerDone = true
-		b.wake()
-		if b.localDone() {
-			// 后续帧（包括 CLOSE）不能越过已满足条件的恢复完成事件。
-			e.waitRecovery()
-		}
 	case wire.Data:
 		if seq <= e.rx.received {
 			e.stats.Duplicates++
@@ -110,7 +86,7 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 	case wire.Close:
 		b.peerClose = f.Reason
 		b.wake()
-		if !b.canDrain() || (f.Reason != session.Normal && f.Reason != session.Shutdown) {
+		if e.drainReason == 0 || (f.Reason != session.Normal && f.Reason != session.Shutdown) {
 			e.finish(f.Reason, f.Reason == session.Normal)
 		}
 	case wire.CloseOK:
@@ -122,7 +98,6 @@ func (e *Engine) acceptFrame(b *activeBinding, frame ActiveFrame) bool {
 			return false
 		}
 	}
-	active := e.active == b // 等待恢复期间可能已换链
 	e.mu.Unlock()
-	return active
+	return true
 }

@@ -25,7 +25,6 @@ type logicalSession struct {
 	offer    protocol.Offer       // 首次握手确定的参数，重连时在提交令牌前核对
 	engine   *protocol.Engine     // 收到 OPEN_OK 后创建，后续重连复用
 	token    [32]byte             // 服务端签发的恢复令牌，会话结束时清零
-	epoch    uint64               // 已收到的最新绑定代次，下一次 RESUME_OK 必须更大
 	events   *protocol.Dispatcher // 同一会话跨链路共用的事件分派器
 	notified <-chan struct{}      // 引擎首次绑定成功的信号，早于向 Connect 调用方交付会话
 	base     time.Duration        // 下次退避的时间基准，实际等待时间带随机偏移
@@ -103,7 +102,7 @@ func (c *Client) start(ctx context.Context, l *logicalSession) (session.Session,
 		l.events.Discard()
 		c.mu.Lock()
 		l.engine, l.events, l.notified = nil, nil, nil
-		l.offer, l.token, l.epoch = protocol.Offer{}, [32]byte{}, 0
+		l.offer, l.token = protocol.Offer{}, [32]byte{}
 		c.mu.Unlock()
 		// 沿用首次调用的上下文、已固定的网关公钥和退避进度。
 		// 上一轮拨号结束后，被拒绝的 SID 对应的宽限期不再适用。
@@ -151,7 +150,7 @@ func (c *Client) maintain(l *logicalSession) {
 		case session.StateClosed:
 			c.finish(l, status.Reason)
 			return
-		case session.StateActive, session.StateRecovering:
+		case session.StateActive:
 			<-status.Changed
 		default:
 			short := status.Offline.Sub(status.ActiveSince) < c.policy.StableAfter
@@ -196,8 +195,6 @@ func (c *Client) finish(l *logicalSession, err error) {
 
 // Close 永久关闭客户端。若 Connect 尚未完成，则取消建连。
 // 若会话已交付，则先排空发送队列，再等待恢复循环退出。
-// 断线或恢复期间若 Session.Close 返回 ErrWouldBlock，Close 会立即返回该错误，
-// 客户端在后台沿用 ctx 完成关闭。
 func (c *Client) Close(ctx context.Context) error {
 	c.mu.Lock()
 	c.closed = true
@@ -213,10 +210,6 @@ func (c *Client) Close(ctx context.Context) error {
 	}
 	if result != nil {
 		drainErr := result.Close(ctx)
-		if drainErr == session.ErrWouldBlock {
-			// 需要调用方先返回，补发才能完成，随后才能排空发送队列。
-			return drainErr
-		}
 		joinErr := l.engine.WaitForClose(ctx, l.done)
 		if drainErr != nil {
 			return drainErr

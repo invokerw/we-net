@@ -77,7 +77,7 @@ func (e *Engine) SendBatch(ctx context.Context, msgs [][]byte) (uint64, error) {
 }
 
 // enqueue 在同一把锁下检查整批容量、更新历史并提交写请求。
-// 离线及补发期间只追加历史，不能阻塞负责推进恢复的业务回调。
+// 离线和握手期间只追加历史，待发容量不足时直接返回。
 func (e *Engine) enqueue(ctx context.Context, msgs [][]byte, wait bool) (uint64, error) {
 	if len(msgs) == 0 {
 		return 0, nil

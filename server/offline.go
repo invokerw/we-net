@@ -37,7 +37,7 @@ func (r *sessionRegistry) reconcile(now time.Time) {
 		if now.Before(oldest.detachedAt.Add(r.limits.GracePeriod)) {
 			break
 		}
-		if c := oldest.candidate; c != nil && c.prepared != nil {
+		if c := oldest.candidate; c != nil && c.writingReadyOK {
 			// 应答可能已经送达。等本次写入结束再决定提交或回收，其他会话照常过期。
 			r.removeOffline(oldest)
 			c.expired = true
