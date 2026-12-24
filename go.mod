@@ -7,6 +7,7 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.35
 	github.com/xtaci/kcp-go/v5 v5.7.11
 	go.uber.org/goleak v1.3.0
+	google.golang.org/protobuf v1.36.10
 )
 
 require (

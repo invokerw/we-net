@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/client"
-	"github.com/invokerw/we-net/internal/protocol/wire"
+	"github.com/invokerw/we-net/internal/codec"
 	"github.com/invokerw/we-net/server"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
@@ -54,7 +54,7 @@ type truncateConn struct {
 	written chan int
 }
 
-const truncatedRecordSize = wire.HeaderSize + 16 + 73 // DATA 帧头、AES-GCM 认证标签和测试载荷
+const truncatedRecordSize = codec.HeaderSize + 16 + 2 + 73 // APP 帧头、GCM 标签、GameData.payload 的标签和长度、测试载荷
 
 func (c *truncateConn) Write(p []byte) (int, error) {
 	if len(p) == truncatedRecordSize+2 && int(binary.BigEndian.Uint16(p)) == truncatedRecordSize {

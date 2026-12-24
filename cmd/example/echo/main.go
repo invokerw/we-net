@@ -1,0 +1,112 @@
+// Command echo 在同一个进程中启动服务端和客户端，校验一次往返回显。
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/invokerw/we-net/client"
+	pb "github.com/invokerw/we-net/proto"
+	"github.com/invokerw/we-net/server"
+	"github.com/invokerw/we-net/session"
+	"github.com/invokerw/we-net/transport"
+)
+
+type echo struct{ server.BuiltinHandler }
+
+func (echo) OnMessage(ctx context.Context, s session.Session, payload []byte) error {
+	return s.Send(ctx, payload)
+}
+
+type receiver struct {
+	client.BuiltinHandler
+	reply chan []byte
+}
+
+func (h receiver) OnMessage(ctx context.Context, _ session.Session, payload []byte) error {
+	select {
+	case h.reply <- payload:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+func run() error {
+	endpoint := flag.String("endpoint", "tcp://127.0.0.1:0", "监听端点，端口 0 自动分配")
+	message := flag.String("message", "hello, we-net", "要回显的内容")
+	auth := flag.Bool("auth", false, "启用示例认证")
+	compress := flag.Bool("compress", false, "允许 LZ4 压缩")
+	encrypt := flag.Bool("encrypt", false, "使用临时身份密钥加密链路")
+	flag.Parse()
+	u, err := transport.ParseEndpoint(*endpoint)
+	if err != nil {
+		return err
+	}
+	serverOpts := []server.Option{server.WithCompression(*compress)}
+	var clientOpts []client.Option
+	if *auth {
+		// 只用于本地演示。实际认证器应在 ctx 限定的时间内验证登录凭据。
+		serverOpts = append(serverOpts, server.WithAuthenticator("demo", func(_ context.Context, req *pb.SessionAuth) (*server.AuthResult, error) {
+			if string(req.Payload) != "demo-ticket" {
+				return nil, session.AuthDenied
+			}
+			return &server.AuthResult{UserID: "player-1"}, nil
+		}))
+		clientOpts = append(clientOpts, client.WithAuth(&pb.SessionAuth{Method: "demo", Payload: []byte("demo-ticket")}))
+	}
+	if *encrypt {
+		public, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return err
+		}
+		serverOpts = append(serverOpts, server.WithServerKey(private))
+		clientOpts = append(clientOpts, client.WithServerPublicKey(public))
+	}
+	srv, err := server.New([]string{*endpoint}, echo{}, serverOpts...)
+	if err != nil {
+		return err
+	}
+	if err := srv.Start(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	defer srv.Shutdown(ctx)
+	u.Host = srv.ListenAddrs()[0]
+	h := receiver{reply: make(chan []byte, 1)}
+	c, err := client.New(u.String(), h, clientOpts...)
+	if err != nil {
+		return err
+	}
+	defer c.Close(ctx)
+	s, err := c.Connect(ctx)
+	if err != nil {
+		return err
+	}
+	if err := s.Send(ctx, []byte(*message)); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case reply := <-h.reply:
+		if !bytes.Equal(reply, []byte(*message)) {
+			return errors.New("unexpected echo")
+		}
+		fmt.Println(string(reply))
+		return nil
+	}
+}

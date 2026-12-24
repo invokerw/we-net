@@ -1,0 +1,150 @@
+package codec
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"io"
+	"testing"
+	"testing/iotest"
+
+	pb "github.com/invokerw/we-net/proto"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestDesignVectors(t *testing.T) {
+	c := NewPacketCodec(CompressionConfig{})
+	var all bytes.Buffer
+	for _, v := range []struct {
+		p    *Packet
+		msg  proto.Message
+		want string
+	}{
+		{NewAppPacket(1, 0, 0, nil), &pb.GameData{DataType: 1, Payload: []byte("\x0a\x017\x12\x06game-1")}, "0000001b0000000100000000000000000801120b0a0137120667616d652d31"},
+		{NewAppPacket(43, 103, 0, nil), &pb.GameData{DataType: 11}, "0000000e0000002b0000006700000000080b"},
+		{NewSessionPacket(pb.SessionMsgId_SESSION_RESUME_ACK, nil), &pb.SessionResumeAck{Success: true, ServerAck: 42}, "000000100000000000000000030000030801182a"},
+	} {
+		v.p.Payload, _ = proto.Marshal(v.msg)
+		out := &shortWriter{n: 2}
+		if err := c.WritePacket(out, v.p); err != nil || hex.EncodeToString(out.Bytes()) != v.want {
+			t.Fatalf("%x, %v", out.Bytes(), err)
+		}
+		all.Write(out.Bytes())
+	}
+	r := iotest.OneByteReader(&all)
+	for _, seq := range []uint32{1, 43, 0} {
+		p, err := c.ReadPacket(r)
+		if err != nil || p.Seq != seq {
+			t.Fatal(p, err)
+		}
+	}
+	if err := c.WritePacket(&shortWriter{}, NewAckPacket(1)); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatal(err)
+	}
+}
+
+type shortWriter struct {
+	bytes.Buffer
+	n int
+}
+
+func (w *shortWriter) Write(p []byte) (int, error) { return w.Buffer.Write(p[:min(len(p), w.n)]) }
+
+func TestBoundaries(t *testing.T) {
+	c := NewPacketCodec(CompressionConfig{})
+	ack := NewAckPacket(1)
+	ack.Payload = []byte{0}
+	if _, err := c.DecodePacket(ack.encode()); err == nil {
+		t.Fatal("accepted nonempty ACK")
+	}
+	for _, n := range []uint32{11, 65537, 0xffffffff} {
+		_, err := c.ReadPacket(bytes.NewReader(binary.BigEndian.AppendUint32(nil, n)))
+		if err == nil || errors.Is(err, io.EOF) {
+			t.Fatalf("read body of invalid frame %d", n)
+		}
+	}
+	for _, n := range []int{0, MaxPayloadSize, MaxPayloadSize + 1} {
+		wire, err := c.EncodePacket(NewAppPacket(1, 0, 0, make([]byte, n)))
+		if n > MaxPayloadSize {
+			if err == nil {
+				t.Fatal("accepted oversized packet")
+			}
+			continue
+		}
+		p, err := c.ReadPacket(bytes.NewReader(wire))
+		if err != nil || len(p.Payload) != n {
+			t.Fatal(n, err)
+		}
+		if _, err := c.DecodePacket(append(wire, 0)); err == nil {
+			t.Fatal("accepted trailing byte")
+		}
+	}
+	for _, p := range []*Packet{nil, {Type: 5}, {Seq: 1, Flags: 2}, {Seq: 1, MsgID: 1}, {Type: pb.PacketType_PACKET_ACK, Flags: 1}, {Type: pb.PacketType_PACKET_ACK, Payload: []byte{0}}, {Type: pb.PacketType_PACKET_SESSION, Seq: 1}} {
+		if _, err := c.EncodePacket(p); err == nil {
+			t.Fatal("invalid header", p)
+		}
+	}
+}
+
+func TestCompression(t *testing.T) {
+	writer := NewPacketCodec(CompressionConfig{Enabled: true})
+	reader := NewPacketCodec(CompressionConfig{})
+	raw := bytes.Repeat([]byte("hello"), 300)
+	original := NewAppPacket(1, 0, 0, raw)
+	frame, err := writer.EncodePacket(original)
+	if err != nil || frame[13] != FlagCompressed || original.Flags != 0 || len(frame) >= len(raw) {
+		t.Fatal(err)
+	}
+	p, err := reader.DecodePacket(frame)
+	if err != nil || !bytes.Equal(p.Payload, raw) {
+		t.Fatal(err)
+	}
+	for _, size := range []uint32{0, 10, MaxPayloadSize + 1} {
+		binary.BigEndian.PutUint32(frame[HeaderSize:], size)
+		if _, err := reader.DecodePacket(frame); err == nil {
+			t.Fatal("accepted invalid raw size", size)
+		}
+	}
+	bad := NewAppPacket(1, 0, 0, []byte{0, 0, 0, 5, 0xff})
+	bad.Flags = FlagCompressed
+	if _, err := reader.DecodePacket(bad.encode()); err == nil {
+		t.Fatal("bad block")
+	}
+	if _, err := writer.EncodePacket(NewAppPacket(1, 0, 0, make([]byte, MaxPayloadSize+1))); err == nil {
+		t.Fatal("oversize before compression")
+	}
+}
+
+func FuzzPacket(f *testing.F) {
+	c := NewPacketCodec(CompressionConfig{})
+	f.Add(NewAppPacket(1, 0, 0, []byte{8, 11}).encode())
+	f.Add(NewAckPacket(2).encode())
+	f.Fuzz(func(t *testing.T, wire []byte) {
+		p, err := c.DecodePacket(wire)
+		if err != nil {
+			return
+		}
+		tmp, err := c.EncodePacket(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := c.DecodePacket(tmp)
+		if err != nil || !bytes.Equal(q.Payload, p.Payload) {
+			t.Fatal(err)
+		}
+	})
+}
+
+func FuzzDecodeData(f *testing.F) {
+	f.Add([]byte{0, 0, 0, 4, 0xff})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > MaxPayloadSize {
+			return
+		}
+		raw, err := decompressPayloadEnvelope(data, MaxPayloadSize)
+		if err == nil && len(raw) > MaxPayloadSize {
+			t.Fatal(len(raw))
+		}
+	})
+}

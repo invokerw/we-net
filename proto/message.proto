@@ -1,0 +1,84 @@
+syntax = "proto3";
+
+package wenet;
+option go_package = "github.com/invokerw/we-net/proto";
+
+// Type selects the 16-bit MsgID namespace. ACK has no body or MsgID.
+enum PacketType {
+  PACKET_APP = 0;
+  PACKET_ACK = 1;
+  PACKET_HEARTBEAT = 2;
+  PACKET_SESSION = 3;
+}
+
+enum AppMsgID { APP_GAME_DATA = 0; }
+message GameData {
+  int32 data_type = 1;
+  bytes payload = 2;
+}
+
+enum HeartbeatMsgId {
+  HEARTBEAT_REQ = 0;
+  HEARTBEAT_RESP = 1;
+}
+message HeartbeatReq { int64 timestamp = 1; }
+message HeartbeatResp {
+  int64 client_timestamp = 1;
+  int64 server_timestamp = 2;
+}
+
+enum SessionMsgId {
+  SESSION_AUTH = 0;
+  SESSION_AUTH_ACK = 1;
+  SESSION_RESUME = 2;
+  SESSION_RESUME_ACK = 3;
+  SESSION_KICKOUT = 4;
+}
+message SessionAuth {
+  string method = 1;
+  bytes payload = 2;
+  string client_version = 3;
+  map<string,string> metadata = 4;
+}
+message SessionAuthAck {
+  bool success = 1;
+  string reason = 2;
+  bytes session_token = 3;
+  uint32 heartbeat_interval = 4; // milliseconds
+  bytes user_data = 5;
+  uint64 session_id = 6;
+  string user_id = 7;
+  uint32 heartbeat_timeout = 8; // milliseconds
+  uint32 grace_period = 9; // milliseconds, zero disables resume
+  uint32 max_plain = 10; // serialized GameData, before compression
+  bool compression = 11;
+}
+message SessionResume {
+  bytes session_token = 1;
+  uint32 last_ack = 2;
+}
+message SessionResumeAck {
+  bool success = 1;
+  string reason = 2;
+  uint32 server_ack = 3;
+  bytes user_data = 4;
+  ResumeReject reject = 5;
+}
+// Only BUSY is retryable. Unknown reasons require a new login.
+enum ResumeReject {
+  RESUME_UNSPECIFIED = 0;
+  RESUME_BUSY = 1;
+  RESUME_GONE = 2;
+  RESUME_HISTORY = 3;
+  RESUME_SHUTDOWN = 4;
+}
+message KickoutNotify {
+  KickoutReason reason = 1;
+  string message = 2;
+}
+enum KickoutReason {
+  KICKOUT_UNSPECIFIED = 0;
+  KICKOUT_DUPLICATE_LOGIN = 1;
+  KICKOUT_PROTOCOL_ERROR = 2;
+  KICKOUT_SHUTDOWN = 3;
+}

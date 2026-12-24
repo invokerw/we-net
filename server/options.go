@@ -1,0 +1,92 @@
+package server
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"math"
+	"time"
+
+	"github.com/invokerw/we-net/internal/protocol"
+	pb "github.com/invokerw/we-net/proto"
+	"github.com/invokerw/we-net/session"
+	"github.com/invokerw/we-net/transport"
+)
+
+type BuiltinHandler = session.BuiltinHandler
+
+type Limits struct {
+	session.Limits
+	MaxPlain                            int           // 序列化后的 GameData 上限
+	GracePeriod                         time.Duration // 0 禁用恢复
+	HeartbeatInterval, HeartbeatTimeout time.Duration
+	Handshakes                          int
+	HandshakeTimeout                    time.Duration
+}
+
+func DefaultLimits() Limits {
+	return Limits{Limits: session.DefaultLimits(), MaxPlain: 8 << 10, GracePeriod: 120 * time.Second,
+		HeartbeatInterval: time.Second, HeartbeatTimeout: 5 * time.Second, Handshakes: 256, HandshakeTimeout: 10 * time.Second}
+}
+
+func (l Limits) Validate() error {
+	if err := l.Limits.Validate(); err != nil {
+		return err
+	}
+	if l.MaxPlain < 1 || l.MaxPlain > protocol.MaxPlain || l.Handshakes < 1 || l.HandshakeTimeout <= 0 {
+		return errors.New("server: invalid size or handshake limit")
+	}
+	for _, d := range []time.Duration{l.GracePeriod, l.HeartbeatInterval, l.HeartbeatTimeout} {
+		if d < 0 || d > math.MaxUint32*time.Millisecond || d%time.Millisecond != 0 {
+			return errors.New("server: interval must fit in uint32 milliseconds")
+		}
+	}
+	if l.HeartbeatInterval == 0 || l.HeartbeatTimeout <= l.HeartbeatInterval {
+		return errors.New("server: heartbeat timeout must exceed positive interval")
+	}
+	return nil
+}
+
+type Option func(*Server) error
+
+func WithDriver(d transport.Driver) Option {
+	return func(s *Server) error { s.overrides = append(s.overrides, d); return nil }
+}
+
+func WithLimits(l Limits) Option {
+	return func(s *Server) error { s.limits = l; return l.Validate() }
+}
+
+func WithCompression(enabled bool) Option {
+	return func(s *Server) error { s.compression = enabled; return nil }
+}
+
+// WithServerKey 要求在 AUTH 或 RESUME 前完成加密换钥。客户端需配置对应公钥。
+func WithServerKey(key ed25519.PrivateKey) Option {
+	return func(s *Server) error {
+		if len(key) != ed25519.PrivateKeySize {
+			return errors.New("server: invalid Ed25519 key")
+		}
+		s.key = key
+		return nil
+	}
+}
+
+// Authenticator 应响应 ctx 取消。UserData 只保存在服务端，Response 返回给客户端。
+type Authenticator func(ctx context.Context, request *pb.SessionAuth) (*AuthResult, error)
+type AuthResult struct {
+	UserID   string
+	UserData any
+	Response []byte
+}
+
+// WithAuthenticator 注册一种认证方法。注册后仅接受显式配置的方法。
+func WithAuthenticator(method string, auth Authenticator) Option {
+	return func(s *Server) error {
+		if method == "" || auth == nil || s.auth[method] != nil {
+			return errors.New("server: invalid or duplicate authentication method")
+		}
+		s.auth[method] = auth
+		return nil
+	}
+}
