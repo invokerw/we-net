@@ -1,736 +1,874 @@
-# we-net 游戏网络库实现设计
+# 从 csNet 设计一套可恢复的游戏长连接
 
-面向游戏长连接的 Go 网络库。`transport` 在一条物理链路上按写入顺序交付完整记录。会话层负责消息确认、有序交付和有界的跨链路续传。每个客户端固定使用一个端点，断线后重拨原地址。恢复成功后，游戏逻辑仍然通过同一个 `session.Session` 发送消息，通过 `OnMessage` 按序接收完整载荷。
+一名玩家发出查询后切换网络。服务端收到了请求，客户端没收到响应。玩家重连时，客户端应该重发查询，还是由服务端补发响应？如果双方收发进度已经追平，但游戏服务没处理成功，又该找谁？
 
-参考实现位于 `~/code/server/test-demo/misc/net`。本文沿用它"适配器 + 事件回调 + `WithXxx` 选项"的组织方式和命名习惯，但把物理连接与逻辑会话拆开：参考实现里的 `transport.Session` 是物理连接，新库把它改名为 `transport.Link`，`Session` 这个名字留给跨链路存活的逻辑会话。
+**每个方向由接收方报告自己连续收到了哪里，发送方只补这个位置以后的消息。业务结果由业务协议单独确认。** 这两个约定决定了下面四个模块的边界。
 
-实现使用撰写时可用的最新稳定 Go 工具链，`go.mod` 固定版本，CI 与压测报告记录完整工具链版本。运行时第三方依赖限定为 `kcp-go/v5`、`gorilla/websocket`、`pierrec/lz4/v4`。握手和加密使用标准库，保证 linux/darwin/windows 可构建。
+| 模块 | 核心问题 | 最重要的状态 | 寿命 |
+| --- | --- | --- | --- |
+| **Server** | 新连接属于谁，什么时候可以交给业务 | 监听器、认证器、恢复凭据管理器、会话索引和回调 | 服务实例 |
+| **Session** | 换连接后玩家的哪些状态还有效 | 会话身份、当前连接、生命周期、心跳时间、读写进度和发送安排 | 一次成功认证到最终销毁 |
+| **Codec** | 收到的字节何时构成一个可解释的包 | 帧布局、长度限制、压缩配置和消息类型映射 | 配置可共享，编解码临时数据属于一次操作 |
+| **Reliable** | 哪些 APP 已收到，哪些可释放，哪些必须补发 | 每端一套发送序号、接收进度、未确认历史 | 跟随逻辑会话，跨物理连接 |
 
-## 1. 目标与边界
+本文以仓库 `d046bd5` 的 **Go** 实现为依据。第 1 至 6 节说明当前设计与局限。第 7 至 10 节给出新项目可采用的契约、容量推算、验证方法和实施顺序。新项目部分假设底层提供有序字节流，短暂断线能路由回同一实例。需要跨进程恢复或无序数据报时，见第 9 节。文中的流量是假设值，容量计算供选型时复算。
 
-### 1.1 目标
+| 设计工作 | 阅读位置 |
+| --- | --- |
+| 划分对象和接口 | [1 对象与交付边界](#1-对象与交付边界) · [2 Server 接入与登记](#2-server-接入与登记) |
+| 设计收发和超时 | [3 Session 生命周期与并发](#3-session-生命周期与并发) |
+| 写另一端的协议实现 | [4 Codec 帧格式与测试向量](#4-codec-帧格式与测试向量) |
+| 实现 ACK 与重连 | [5 Reliable 双向进度](#5-reliable-双向进度) · [6 两次断线的完整推演](#6-两次断线的完整推演) |
+| 确定新项目方案 | [7 实现契约与伪代码](#7-实现契约与伪代码) · [8 容量与背压](#8-容量与背压) · [9 业务与部署](#9-业务与部署) |
+| 评审和验收 | [10 实验与验收清单](#10-实验与验收清单) |
 
-- 明确分层：`transport` → `session` 契约 → `internal/protocol` → `server` / `client`。
-- TCP、WebSocket、KCP 共用有序可靠的 `Link` 契约。新增驱动应通过第 4.1 节的记录流契约测试。
-- 每个方向独立编号，按序交付并去重。短暂断线时从有限历史中补发。缺少历史或接收过载时结束旧会话，由游戏层同步状态。
-- 断线后按指数退避策略重拨原端点，用 `SessionID + token` 恢复原会话。
-- 服务端默认明文传输未压缩的消息。逐消息 LZ4 压缩和 AES-GCM 加密可独立启用。玩家认证由应用协议完成。
-- 提供压测工具 `wenetbench`，覆盖吞吐、延迟、断线恢复、弱网和慢消费场景。
-- 各层通过 `Stats` 提供诊断信息，应用可订阅掉线和恢复通知，也可接入 pprof。
+## 1 对象与交付边界
 
-### 1.2 非目标
-
-- 不做游戏业务 RPC、协议代码生成、房间/匹配等框架能力；这些可以像参考目录的 `mrpc`、`mnet` 一样建在本库之上。
-- 会话支持单进程内恢复，同一进程的多个监听端点共享会话索引。业务负责选择端点，以及切换端点或服务进程重启后的登录和状态同步。
-- UDP 承载使用 KCP。原始数据报接入需要额外的可靠、有序交付机制，见第 4.3 节。
-- 不内置 NAT 穿透、中继、网关集群。
-
-每个会话的每个方向只有一条有序消息流。大消息或底层丢包重传会阻塞同方向后续消息（队头阻塞，HOL）。对延迟要求不同的聊天和位置同步可使用独立会话与链路。单条消息超过服务端下发的 `maxPlain` 时由业务分片和重组，默认上限为 8 KiB。
-
-首版交付 Go 服务端和 Go 客户端。浏览器通过 WS/WSS 接入，需要实现所选模式的链路握手、帧编解码和恢复状态机。AES-GCM 模式可使用同一组互操作向量验证。
-
-### 1.3 设计原则
-
-1. 适配器识别记录边界。会话引擎解析帧类型、传输序号和 ACK。业务决定 `[]byte` 的编码，自行解析消息号。
-2. 序号水位、发送缓冲和接收队列属于逻辑会话，在宽限期和队列容量内跨链路保留。
-3. 链路两端各使用一个读者和一个写者。共享状态串行提交，网络 I/O 与业务回调在锁外执行。
-4. 网关先下发配置，客户端默认自动适配，也可以预置身份公钥启用严格模式。首次建链选定的加密方式和外层 TLS 在整个会话内固定。
-5. **固定容量**　每个会话的收发队列都有独立的槽位上限。应用根据内存和流量决定保留多少会话。
-
-## 2. 分层与目录
-
-服务端的握手提交、逻辑会话、物理链路与回调分工见 [Server 与 Engine 职责迁移](server-engine-migration.md)。
-
-```mermaid
-flowchart TD
-    Game[游戏业务] --> S[server]
-    Game --> C[client]
-    S --> P[internal/protocol<br/>会话协议]
-    C --> P
-    P --> SC[session<br/>公共契约]
-    P --> L[transport.Link]
-    L --> T[tcp]
-    L --> W[ws / wss]
-    L --> K[kcp]
-```
-
-| Go 包 | 责任 | 允许依赖 |
-| --- | --- | --- |
-| `transport` | `Link`/`Listener`/`Driver` 契约、端点解析、记录读写、链路统计 | 仅标准库和协议库 |
-| `transport/tcp`、`transport/ws`、`transport/kcp` | 各协议的 `Driver` 实现 | `transport` + 原生库 |
-| `session` | 应用会话 `Session`、两端共有的 `EventHandler` 方法，以及可选的 `BatchSender` 和 `Diagnostics` | 无 |
-| `internal/protocol` | 两端共享的会话引擎：握手、帧、序号、ACK、缓冲、恢复 | `transport`、`session` |
-| `internal/protocol/wire` | 帧编解码、压缩、长度校验 | `session` |
-| `internal/protocol/secure` | 明文和 AES-GCM 握手、记录加解密、令牌校验 | `session` |
-| `server` | 监听器、握手、会话索引、宽限期、容量与停服 | `session`、`internal/protocol`、`transport` |
-| `client` | 单端点拨号、退避重试、会话恢复 | 同上 |
-| `cmd/wenetbench` | 压测服务端和客户端 | 只走公开 API |
-
-目录：
+### 1.1 先画清楚谁拥有谁
 
 ```text
-we-net/
-├── go.mod
-├── transport/
-│   ├── transport.go        # Link / Listener / Driver / Stats
-│   ├── endpoint.go         # scheme://host:port/path 解析与注册表
-│   ├── tcp/
-│   ├── ws/
-│   └── kcp/
-├── session/
-│   ├── session.go          # Session / EventHandler / BatchSender
-│   ├── stats.go            # State / Stats / Diagnostics
-│   ├── limits.go           # 会话槽位和历史深度
-│   └── reason.go           # 关闭与拒绝原因
-├── server/
-│   ├── server.go
-│   ├── serve.go            # 监听、接入与停服
-│   ├── admission.go        # 连接与握手名额管理
-│   ├── handshake.go        # 链路协商和请求分流
-│   ├── open.go             # 分配会话、确认和首次提交
-│   ├── resume.go           # 身份验证、预留、双向补发和恢复提交
-│   ├── registry.go         # 会话索引、首次启动、冻结与排空
-│   ├── offline.go          # 离线状态跟踪与到期回收
-│   ├── expiry.go           # 到期时间索引
-│   ├── stats.go            # 服务统计
-│   └── options.go
-├── client/
-│   ├── client.go
-│   ├── connect.go          # 建连、会话交付、后台恢复和关闭
-│   ├── handshake.go        # 拨号、链路协商和握手分流
-│   ├── open.go             # 首次握手与身份保存
-│   ├── resume.go           # 恢复参数核对、双向补发和恢复提交
-│   ├── reconnect.go        # 重试、退避和恢复截止时间
-│   └── options.go
-├── internal/protocol/
-│   ├── engine.go           # 逻辑会话和链路绑定
-│   ├── session.go          # 暴露给应用的会话句柄
-│   ├── handler.go          # 按序交付业务消息
-│   ├── events.go           # 首次激活与恢复事件派发
-│   ├── changes.go          # 跨会话的状态变更集合
-│   ├── active.go           # 活动链路的读写循环
-│   ├── timer.go            # 心跳、关闭帧调度与超时
-│   ├── inbound.go          # 入站帧校验、接收与 ACK 处理
-│   ├── outbound.go         # DATA 排队、帧写出与进度报告
-│   ├── lifecycle.go        # 状态变化、快照与停服
-│   ├── recovery.go         # 游标、恢复预留与恢复提交
-│   ├── replay.go           # 握手期间双向补发
-│   ├── sendbuf.go          # DATA 入队与滚动历史
-│   ├── recvbuf.go          # 接收队列与处理进度
-│   ├── wire/
-│   │   ├── packet.go       # 公共包头、校验和整包编解码
-│   │   ├── session.go      # 会话握手、拒绝、心跳和关闭消息
-│   │   ├── data.go         # DATA 载荷上限与压缩选择
-│   │   └── lz4.go          # LZ4 块编解码
-│   └── secure/
-├── cmd/example/echo/       # 单进程回显示例
-├── cmd/wenetbench/
-└── docs/
+游戏应用 / Gate
+   │ 注册认证器、OnSessionNew、OnGameData、OnSessionDestroyed
+   ▼
+Server ──────── Registry、TokenManager、统计
+   ├─ Listener × N ── Accept ── Conn ── 握手 ── readLoop(Conn, Session)
+   ├─ PacketCodec、MessageFactory ────────────────┐
+   └─ Manager                                    │ 共享配置和类型表
+       ├─ sessions[sessionID] ─────┐              │
+       ├─ userSessions[userID] ────┴── Session ◄──┘
+       └─ cleanupLoop                    ├─ 当前 Conn，可更换
+                                         ├─ sendCh → sendLoop → Codec → Conn
+                                         ├─ 发送 Sequence + SendBuffer
+                                         └─ 接收 RecvTracker
+
+Go Client 同时承担客户端连接和会话的职责，也有一套 Codec、Sequence、SendBuffer、RecvTracker。
 ```
 
-依赖方向由 CI 检查：`transport` 不得 import `session`/`server`/`client`；`session` 不得 import 其他内部包；`internal/protocol` 不得 import 具体适配器。
+`Conn` 负责当前一段字节流。断线时它可以被关闭。`Session` 记住这次登录的收发历史。恢复时服务端复用原 Session，客户端复用原 Client 的收发状态。`Manager` 负责找到这份状态，`Reliable` 负责说明它是否还能继续。`Codec` 自己不决定断线、顶号、重试或业务路由。
 
-## 3. 命名约定（对齐参考 net）
+| 标识 | 同账号重新登录 | 同会话更换网络 | 用于判断 |
+| --- | --- | --- | --- |
+| `userID` | 往往相同 | 不变 | 账号归属和同账号登录策略 |
+| `sessionID` | 本实例重新分配 | 不变 | 哪一次登录拥有当前用户、角色绑定 |
+| `Conn` | 新连接 | 新连接 | 哪一条连接发出了这次 I/O 结果 |
+| `Seq` | 各方向重新从 1 开始 | 保留，按各自方向继续 | 一条 APP 在一个方向中的位置 |
+| `requestID`，新项目建议 | 重试同一业务操作时复用 | 重试同一业务操作时复用 | 重复执行时是否应返回已有结果 |
 
-| 参考实现 | we-net 对应 | 说明 |
+`sessionID` 由 Manager 的本地计数器生成，从 1 开始。它没有跨实例、跨重启的唯一性。新项目如果把会话引用发给其他进程，至少要能区分所属实例和该实例的启动批次。
+
+### 1.2 一条消息经过四个完成点
+
+| 发生的事件 | 可以得出的结论 | 此时仍可能发生什么 |
 | --- | --- | --- |
-| `transport.Session` / `netSession` | `transport.Link` | 一次物理连接。上层已有逻辑 `Session`，避免同名。 |
-| `transport.EndPoint` | `transport.Driver` + `server.Server` / `client.Client` | 参考里 EndPoint 同时抽象服务端与客户端；新库按职责拆开。 |
-| `EventHandler.OnBoot/OnShutdown` | `server.EventHandler.OnBoot/OnShutdown` | 业务可嵌入 `server.BuiltinHandler`，按需实现启动和停服事件。 |
-| `OnOpen/OnConnect/OnClose/OnError/OnMessage` | `server.EventHandler`、`client.EventHandler` | 两端都按逻辑会话串行调用 `OnOpen`、`OnMessage`、`OnClose`。`OnDisconnect` 通知掉线，`OnReconnect` 通知新链路建立，`OnResumeComplete` 通知双向补发处理完成。 |
-| `Msg_App` | `DATA` | 每条 DATA 承载一次发送的业务字节串。握手、确认和心跳由协议引擎处理。 |
-| `Codec` / `SimpleCodec` | 业务自行编解码 | 应用可在 `Send` 前编码，在 `OnMessage` 中解析消息号、protobuf 或 JSON。 |
-| `Action(ActNone/ActClose/ActShutdown)` | `error` + `context.Context` | Go 惯例：返回错误或取消 ctx，不复制三态枚举。 |
-| `SessionStats` / `Server` 计数 | `session.Diagnostics`、`transport.Stats`、`server.Stats`、`client.Stats` | `Stats()` 提供单会话、物理链路或端点的统计快照。 |
-| `WithLocalAddress` / `WithServerAddress` | `server.New` / `client.New` 的第一个参数 | `server.New` 传入非空的监听地址列表，`client.New` 传入一个地址字符串。 |
-| `EndPointType` 常量 | `transport.Scheme`（`"tcp"`/`"ws"`/`"wss"`/`"kcp"`） | 用 URL scheme 表达，避免枚举膨胀。 |
+| `Send` 返回 `nil` | 本端已序列化，正常路径已放入可靠历史和发送队列 | 后续编码发现过长，或连接已断开 |
+| `WritePacket` 返回 `nil` | 本次完整帧已交给底层 Writer | 对端尚未读到，或读到半帧后连接断开 |
+| 收到累计 `Ack=N` | 按协议，对方的接收序号已连续推进到 N | 应用尚未处理，Gate 转发失败，Game 事务失败 |
+| 收到带业务结果的响应 | 业务层明确给出了这次操作的结果 | 结果可能是失败，是否能重试由业务规则决定 |
 
-## 4. transport 层
+一个容易忽略的顺序是 `RecvTracker.Receive → 解码 GameData → 业务回调`。回调在 Session 锁外执行，另一个协程可能已经把新的 ACK 带出去。Go Client 还会在推进接收序号后，跳过无法解析的 APP。**帧级 ACK 的含义甚至早于业务投递成功。**
 
-### 4.1 契约
+例如玩家领取奖励，Game 已入账而响应丢失。原会话可恢复时，服务端可能补出原响应。若进程重启导致窗口丢失，客户端应携带同一个业务请求号查结果或发起幂等重试。单靠 `Seq` 做不到跨会话去重。
 
-```go
-package transport
+### 1.3 如何把一条实际请求串起来
 
-// Link 是双向有序可靠记录流（ordered record stream）。
-type Link interface {
-    // ReadRecord 按对端写入顺序返回下一条完整记录，切片归调用方所有。
-    ReadRecord(ctx context.Context) ([]byte, error)
-    // WriteRecord 成功返回表示记录已交给链路；返回后调用方可复用切片。
-    WriteRecord(ctx context.Context, record []byte) error
-    LocalAddr() net.Addr
-    RemoteAddr() net.Addr
-    Stats() Stats
-    Close() error
-}
-
-type Listener interface {
-    Accept(ctx context.Context) (Link, error)
-    Addr() net.Addr
-    Close() error
-}
-
-type Driver interface {
-    Scheme() string
-    Listen(ctx context.Context, endpoint string) (Listener, error)
-    Dial(ctx context.Context, endpoint string) (Link, error)
-}
-```
-
-语义约定：
-
-- 每个方向各自有序。对端依次写 A、B、C，成功读取的序列只能是该序列的连续前缀，每条恰好出现一次。遇到截断、记录丢失或无法确定边界时驱动必须终止链路，禁止跳过该记录再交付后续记录。
-- 一个 `Link` 同时允许一个读者和一个写者。并发 `Close` 幂等，并唤醒阻塞中的 I/O。记录边界上的正常关闭返回 `io.EOF`，其他错误包装为 `*LinkError`，记录方向、协议和是否临时。
-- `WriteRecord` 成功表示整条记录已交给本地协议栈。断链时对端可能只读到前缀，只有会话 ACK 能确认消息已在对端入队。驱动负责完成一条记录所需的短读短写，重拨和心跳由上层负责。
-- 记录长度 1～65,535 字节；超出返回 `ErrRecordTooLarge` 并关闭链路。
-
-### 4.2 端点与注册表
-
-端点统一写成 `scheme://host:port[/path]`：
+以本仓库已绑定角色的 `GetRoleInfo` 为例。`protocol/game.GetRoleInfo` 没有字段，合法的业务序列化结果为空字节。外层 `GameData.data_type=11` 仍能唯一标识请求。
 
 ```text
-tcp://0.0.0.0:7000
-ws://0.0.0.0:7001/game
-wss://0.0.0.0:7443/game
-kcp://0.0.0.0:7002
+Client 业务        构建 GetRoleInfo → 序列化业务 payload
+Client.Send       GameData(11, payload) → 分配 C43，捎带 Ack=103 → 缓冲并排队
+Client.sendLoop   PacketCodec.WritePacket → 写出完整帧
+Server.readLoop   PacketCodec.ReadPacket → 得到一个 APP
+Session           Ack(103) 裁剪服务端下行历史 → Receive(43) 推进上行进度
+                  MessageFactory.New(0) → 解码 GameData → 解锁 → 回调
+Gate              校验当前 Session 和 C2S 方向 → 按绑定的 Game ID 转发原始 payload
+Game              解析 GetRoleInfo → 执行业务 → 通过角色入口返回 GetRoleInfoRe
+Gate              找到 Session → Send(GameData(12, responseBytes))
+Session           分配自己的下行 Seq，捎带最新的上行 Ack → 缓冲并写出
 ```
 
-`transport.Registry` 按 scheme 选择 `Driver`，默认注册上述四种。`server` 可同时监听多个端点。`client.New` 校验单个地址并选定 `Driver`，首次连接和恢复复用该驱动及地址。恢复需要回到原服务进程（第 7.4 节）。
+`C43` 表示上行第 43 条 APP，`S103` 表示下行第 103 条 APP。下行还可能有其他推送，无法用“响应 Seq 等于请求 Seq”关联请求。第 4 节给出这条上行请求的完整字节。
 
-### 4.3 适配器
+**源码入口**　[公共 Server](../server.go) · [公共 Session](../session.go) · [公共 Client](../client.go) · [业务协议](../../protocol/game/game.proto) · [Gate 转发](../../gate/internal/biz/gate.go#L300)
 
-| 协议 | 一条记录如何映射 | 关键实现点 |
+## 2 Server 接入与登记
+
+### 2.1 装配与监听
+
+业务通过 `serverimpl.NewServer` 归一化并校验配置，随后注册 `Authenticator` 和三个回调，最后调用 `Start`。构造函数创建共享 Codec、消息工厂、认证注册表、TokenManager 和会话 Manager。服务端回调是普通函数字段，应在接入前完成注册。认证器注册表用读写锁保护方法名索引，执行认证器时已经释放注册表锁。
+
+| 资源 | 创建时机 | 执行方式及作用 |
 | --- | --- | --- |
-| TCP | `uint16` 大端长度 + 记录体 | 先校验长度再 `io.ReadFull`，正确处理拆包、粘包、短写；`TCP_NODELAY`、keepalive 可配。 |
-| WS | 一条二进制 WebSocket message | 接收端重组分片、拒绝文本帧；关闭 permessage-deflate（压缩由会话层统一做）；`SetReadLimit(65535)`。 |
-| WSS | 同 WS，外层 TLS | TLS 可由 Go HTTP server 终止，也可由网关终止；客户端注入 `*tls.Config`/`*http.Client` 校验证书。 |
-| KCP | 有序字节流 + 同样的 `uint16` 长度前缀 | 基于 `kcp-go/v5` 流模式；FEC、窗口、MTU 可配；KCP 的分片和丢包重传属于其原生行为，不与会话序号混淆。 |
+| `Manager.cleanupLoop` | `NewManager` 内 | 每秒扫描一次会话。调用 `Start` 之前已经运行 |
+| `statsReporter` | `Start` 且统计间隔为正 | 汇总索引状态与周期计数差值 |
+| `Listener` 与 `acceptLoop` | 启用对应地址时 | TCP、KCP、WS、TLS、WSS 依次启动，每个监听器一个接入循环 |
+| `handleConn` | 每次成功 `Accept` | 同一协程顺序执行握手、安装消息处理器、读循环。退出关闭自己接入的 Conn |
+| `Session.sendLoop` | `NewSession` 内 | 每个 Session 一个普通写协程，断线时仍存活，恢复复用 |
 
-WS 的 `Origin` 校验、路径和读超时由 `transport/ws` 配置。服务端关闭 `EnableCompression`，避免与业务压缩重复。AES-GCM 对每个方向的记录使用独立的隐式计数器。跳过一条密文会使下一条的计数器错位，重复和失序也会导致认证失败。未来在 UDP 上复用此模式，必须先实现丢失恢复、去重、重排和记录边界，或使用 QUIC 的可靠有序流。直接使用数据报需要另行设计安全与交付协议，例如 DTLS 配合可靠交付层。
+Transport 的公共要求是 `Listen / Accept`、`DialContext`、`Read / Write / Close`、地址以及读写截止时间。TCP 和 TLS 暴露流，KCP 打开流模式，WS/WSS 在 `/ws` 接收二进制消息并向上提供连续读取接口。WS 单条消息的读取上限为 65,540 字节。即使底层有消息边界，csNet 仍用自己的 Length 分帧。
 
-### 4.4 统计
+`nil` 服务器配置使用默认监听组合。传入非空配置时，空地址会关闭对应监听器，至少要启用一个。TLS/WSS 还要配置证书和私钥。库的 `StatsInterval=0` 会被归一化为 1 秒，不能按字段注释理解成关闭统计。
 
-```go
-type Stats struct {
-    RecordsIn    uint64 `json:"records_in"`
-    RecordsOut   uint64 `json:"records_out"`
-    BytesIn      uint64 `json:"bytes_in"`
-    BytesOut     uint64 `json:"bytes_out"`
-    MaxRecordIn  uint32 `json:"max_record_in"`
-    MaxRecordOut uint32 `json:"max_record_out"`
-    ReadErrors   uint64 `json:"read_errors"`
-    WriteErrors  uint64 `json:"write_errors"`
-}
-```
+### 2.2 握手的提交点
 
-计数器原子累加，最大记录长度取本链路的观测最大值。
-
-## 5. 线协议、加密与压缩
-
-### 5.1 帧格式
-
-链路握手完成后，每条记录承载一帧。AES-GCM 模式加密整帧，明文模式直接发送帧。整数均为无符号大端，公共帧头为 20 字节。两种模式均在握手阶段确认协议版本，见第 5.2 节。
-
-| 偏移 | 字段 | 含义 |
-| --- | --- | --- |
-| 0 | `type u8` | 业务包 `0x01`、会话包 `0x02`。 |
-| 1 | `flags u8` | 业务包只允许位 0 `Compressed`。会话包必须为 0。 |
-| 2 | `msgID u16` | 包类型内的消息编号，见下表。 |
-| 4 | `seq u64` | 本方向业务包序号，从 1 开始。会话包为 0。 |
-| 12 | `ack u64` | 本端已连续接收入队的对向 DATA 序号，初始 0。 |
-| 20 | `payload` | 包体，长度由记录边界确定。 |
-
-[`wire.Packet`](../internal/protocol/wire/packet.go) 表示业务包和会话包。`Packet.Encode()` 写出一条完整记录。`wire.DecodePacket` 先按 `Type` 校验，再按 `MsgID` 检查会话消息的包体，返回的 `Payload` 引用输入记录。业务包经过 `DataCodec` 校验长度和压缩方式，解压或复制后将独立的载荷交给引擎。任何一步失败都不会推进 ACK。
-
-| Type | MsgID | 包体（按线序） |
-| --- | --- | --- |
-| 业务 | `0x0000 DATA` | 无标志时直接携带一次 `Send` 的原始字节串，长度可为 0。置 `Compressed` 时携带 `plainLen:u16` 和一个独立的原始 LZ4 块（无帧头、无字典）。 |
-| 会话 | `0x0001 OPEN` | 空包体。含包头共 20 B。 |
-| 会话 | `0x0002 OPEN_OK` | `epoch:u64, sid:16B, token:32B`。首次 `epoch = 1`，含包头共 76 B。 |
-| 会话 | `0x0003 RESUME` | `sid:16B, token:32B, txAck:u64, txTried:u64`。头部 `ack` 为客户端快照的 `rx`。 |
-| 会话 | `0x0004 RESUME_OK` | `epoch:u64, txAck:u64, txTried:u64`。头部 `ack` 为服务端快照的 `rx`。 |
-| 会话 | `0x0005 READY` / `0x0006 READY_OK` | `epoch:u64`，含包头共 28 B。首次连接 `epoch = 1` 且 `ack = 0`。恢复时 `epoch > 1`，`ack` 等于对端在本次 RESUME 或 RESUME_OK 中的 `txTried`。 |
-| 会话 | `0x0007 REJECT` / `0x0008 CLOSE` | `reason:u16`。REJECT 只关闭候选链路，CLOSE 结束逻辑会话。 |
-| 会话 | `0x0009 PING` / `0x000A PONG` | `id:u64`，仅用于活动链路。PONG 原样回显探测编号，发送端用本地单调时钟计算 RTT。 |
-| 会话 | `0x000B CLOSE_OK` | 空包体。回复当前链路的 CLOSE，头部 `ack` 为本端已连续接收入队的最后一个序号。 |
-
-`wire.NewAppPacket` 支持 16 位业务编号。当前 `Session.Send` 和 `OnMessage` 只传递字节串，绑定层只接受 `MsgID = 0` 的业务包。收到未支持的类型、编号或标志时按 `ProtocolError` 处理。
-
-OPEN、OPEN_OK 和 RESUME 的帧体分别固定为 0 B、56 B 和 64 B，拒绝尾随字节。`recordLen` 是适配器的记录体长度。下文的 AES-GCM 示例包含 16 B 认证标签，未压缩载荷长度为 `recordLen - 20 - 16`。明文模式直接发送同一帧，因此记录短 16 B。两种模式使用相同的 `maxPlain` 上限。
-
-`maxPlain` 限制**一条 DATA 解压后的业务载荷字节数**，合法范围为 1～65,499 B（65,535 − 20 − 16），默认 8 KiB。网关在 SERVER_HELLO 中下发双向上限。发送端在压缩前检查长度，接收端在分配载荷前验证原始长度或压缩帧声明的解压长度。
-
-压缩编号为 `0=none, 1=lz4`。服务端在 SERVER_HELLO 中指定双向算法。客户端在发出恢复令牌前核对压缩算法、`maxPlain`、`graceMS`、身份和保护方式。服务端在预留时复核通信参数。参数不一致返回 `Incompatible`，身份或保护方式改变返回 `EncryptionMismatch`。
-
-`epoch` 是会话内的链路绑定代次，只出现在 OPEN_OK、RESUME_OK、READY、READY_OK 的帧体中。接收端根据帧所属的本地绑定判断代次，旧链路的迟到帧在提交前被丢弃。
-
-OPEN、OPEN_OK、REJECT 的头部 `ack` 为 0。恢复握手中的 DATA 按序入队后立即推进本端 `rx`。READY 和 READY_OK 各自携带补发后的 `rx`，接收方在提交绑定时采纳对端的最终确认。活动帧（含 CLOSE、CLOSE_OK）报告发送方当前 `rx`。
-
-收到帧后校验类型与标志、绑定状态、字段和长度（含解压结果），再在当前代次提交。活动帧的 `ack` 上限为本绑定已交给写者的序号，初值为握手确认的对端 `rx`。跳号 DATA 整帧丢弃，包括捎带的 ACK。收到合法 CLOSE 时先并入累计确认，再安排 CLOSE_OK。
-
-`seq=42, ack=18` 的未压缩 DATA 携带 `hi` 时，加密前共 22 B，加密后 `recordLen=38`。
-
-```text
-01 00 0000 000000000000002a 0000000000000012 6869
-```
-
-同方向下一条 DATA 携带 512 个 ASCII `a` 时，以下是一种合法的压缩编码。`0200` 为大端原长，后面 12 B 是 LZ4 块，加密后 `recordLen=50`。
-
-```text
-01 01 0000 000000000000002b 0000000000000012 0200 1f610100ffe8506161616161
-```
-
-### 5.2 链路握手
-
-#### we-net/11 服务端先发配置
-
-网关在每条新链路上先发 `SERVER_HELLO`，一次说明加密方式、双向压缩方式、单条消息上限和离线宽限期。加密时同一条记录还携带本次选中的 RSA 换钥公钥、Ed25519 身份公钥和签名。TCP、WS、WSS 可直接下发。当前 KCP 驱动需要客户端先写一条 `START` 才能建立对端连接。
-
-| 网关要求 | 客户端收到配置后的动作 | 随后的会话流程 |
-| --- | --- | --- |
-| 关闭协议层加密 | 自动模式直接发送空帧体的 `OPEN`，重连时发 `RESUME`。严格模式立即拒绝。 | 首次连接收到 `OPEN_OK` 后交换 `READY` 和 `READY_OK`。恢复时在 `RESUME_OK` 与 `READY` 之间双向补发。 |
-| RSA + AES-GCM | 验证配置和公钥，发送 `KEY_REQ`，验证 `KEY_ACK` 后启用双向加密。 | 从 `OPEN` 或 `RESUME` 起加密整帧，沿用同一套会话流程。 |
-
-[v11 升级指南](handshake-v11.md)列出了包头、握手版本和签名域的变化。双向补发时序沿用 [v10](handshake-v10.md)。记录加密格式沿用 [v8](handshake-v8.md)，活动链路的关闭握手沿用 [v9](handshake-v9.md#关闭握手)。
-
-| 客户端模式 | 首次连接 | 同一会话的重拨和恢复 |
-| --- | --- | --- |
-| 默认自动模式 `client.New(endpoint, handler)` | 接受明文或加密。加密时用首包携带的 Ed25519 公钥验签，检查 RSA 公钥后记住身份公钥。 | 已选加密时必须保持加密并匹配记住的身份公钥。会话建立后也禁止从明文切换到加密。 |
-| 严格模式 `client.WithServerPublicKey(pub)` | 只接受加密，要求下发的 Ed25519 公钥与预置值一致且签名有效。 | 继续使用预置公钥，新会话也执行相同检查。 |
-
-加密服务端在 `server.New` 时生成仅存内存的 RSA-3072 密钥池，默认一对。每次接入随机选一对，用本实例的 Ed25519 身份私钥签署配置、随机数和两把公钥。身份私钥可以由服务端自动生成，也可以由应用传入。客户端在发 `KEY_REQ` 前完成验签，校验 `KEY_ACK` 成功后才发送 `OPEN` 或 `RESUME`。即使 `KEY_ACK` 或 `OPEN_OK` 丢失，后续重试也拒绝降级。自动模式下记住的签名公钥只在本次会话内有效，显式建立新会话时可以接受新身份。
-
-每次加密握手时，服务端生成独立的 16 B 随机 `ServerKey`。两端各用它创建一个 AES-128-GCM 上下文，供本条链路双向收发。上行和下行分别用方向编号 1 和 2 作为 nonce 前缀。每个方向独立计数，控制帧和 DATA 共用该方向的计数器。标签校验失败、写入结果不确定或计数器即将耗尽时关闭该物理链路，保留上一次有效进度。恢复时使用新的 `ServerKey`，重建帧头并重新加密补发。RSA 密钥池可手动轮换，无法提供逐连接前向保密。
-
-**首次连接的信任边界**　自动模式下，首包的公钥和签名来自同一条链路。中间人可能替换整个首包，诱导客户端使用另一把公钥或接受明文。TCP、WS、KCP 的明文模式会暴露登录载荷、恢复令牌和其他业务消息。需要独立验证身份时，使用可信渠道预置的 Ed25519 公钥，或使用已验证证书和主机名且信任终止点的 WSS。每次 RESUME 都校验恢复令牌，服务端仅保存摘要并以恒定时间比较。
-
-### 5.3 压缩
-
-- 服务端在 HELLO 中选择 `lz4` 后，DATA 按载荷大小尝试编码，默认阈值 512 B。仅当 `2 + LZ4 块长度 < 原始长度` 且整条记录可写入时设置 `Compressed`，其余发送原始载荷。空载荷使用未压缩格式。
-- 控制帧使用原始编码。服务端默认选择 `none`。开启 `server.WithCompression(true)` 时选择 `lz4`。恢复链路沿用首次握手结果。逐消息重置仍会暴露单条消息的压缩长度，业务应将秘密和不可信输入分开发送，避免进入同一压缩上下文。
-- 收到压缩 DATA 时，先检查算法、两个长度字节和 `plainLen ≤ maxPlain`，再将剩余帧体作为一个 LZ4 块解码到 `plainLen` 字节的缓冲区。解码必须成功且输出长度恰为 `plainLen`。未压缩 DATA 直接检查推导出的长度。
-- 发送历史和链路写队列共享同一份 DATA 条目，其中只保存序号和入队时复制的原始载荷。首发和补发均从原文编码，按原序号和当前 `ack` 组帧。启用 AES-GCM 时，每次发送都使用当前链路的密钥和新的 nonce 加密。
-- LZ4 编码通过 `sync.Pool` 复用编码器和临时块缓冲区。每次压缩独占一个编码器，将结果复制到本次写入的帧体后归还编码器。解码直接写入接收方拥有的载荷缓冲区。编解码并发数和池中编码器数量均无固定上限。
-
-## 6. 消息顺序、累计 ACK 与重传
-
-每个会话的 C→S 和 S→C 各自独立有序。每端维护以下本地水位。
-
-| 状态 | 含义 |
-| --- | --- |
-| `txLast` | 已成功提交到发送缓冲的最大序号，包含断线期间排队的数据。 |
-| `txTried` | 已尝试写出的最大序号。在首次调用链路写入前推进，写入结果不确定时保留。 |
-| `txAck` | 已从活动帧或成功握手获知的对端累计接收序号。 |
-| `rx` | 本端已连续接收入会话队列的最大对端序号，初值为 0。 |
-
-每个方向满足 `0 ≤ txAck ≤ txTried ≤ txLast`。`Engine` 保存 `tried` 和 `ack`，供握手、排空和统计共用。`sendBuffer` 只管理历史区间 `(floor, last]` 及其原始载荷。会话关闭前，历史深度为 `H` 时，`floor = max(0, txLast − H)`，可以低于 `txAck`，也可以超过 `txTried`。
-
-例如历史深度为 2、已尝试写到 10、对端确认到 8。入队 11、12 会覆盖 9、10，此时 `floor = 10`，`ack = 8`。随后收到 ACK 9，`ack` 前进到 9，历史仍保留 11、12。再追加 13 会覆盖尚未写出的 11，原链路的写队列仍可正常发出 11。
-
-### 6.1 发送
-
-`Send`、`TrySend` 和 `SendBatch` 在会话锁内检查整批容量、复制载荷、连续编号并追加到 `sendBuffer` 的环形历史。`txLast − txTried` 不能超过 `SendMessages`。批量提交失败时，序号、历史和写队列都保持不变。历史满时，新消息覆盖最早的条目。累计 ACK 不改变历史，覆盖历史也不推进 ACK。
-
-握手直接读写候选链路。提交绑定后，活动控制帧和 DATA 通过当前绑定的 `writeCh` 交给同一个写协程，按 FIFO 顺序发出。`Active` 下，入队同时将 DATA 的引用投递到 `writeCh`。离线、恢复握手及补发期间，新消息只追加到历史。旧链路解绑后丢弃它的写队列，换链只依赖历史和游标。
-
-每条活动链路的 [`timerLoop`](../internal/protocol/timer.go) 负责超时和 PING、CLOSE、CLOSE_OK 的调度。读协程收到 PING 后直接将 PONG 排入 `writeCh`。`Engine.drainReason` 记录跨链路的排空请求，一旦设置就拒绝新发送。
-
-[写协程](../internal/protocol/outbound.go) 取到控制帧时，在会话锁内复核绑定和会话状态，补入当前 ACK，决定是否写出。网络写入在锁外完成。
-
-| 事件 | 当前链路的动作 |
-| --- | --- |
-| 提交绑定 | 将 `(txTried, txLast]` 内的待首发消息按序交给活动链路。此时握手已经补齐此前的缺口。 |
-| 定时心跳或收到 PING | 最多排队一个本端 PING。对端的每个 PING 分别排入同编号 PONG。探测时间从实际写出开始计算。 |
-| 请求排空 | 禁止新发送，最后一条 DATA 排入后再排入 CLOSE。只有开始写 CLOSE 才接受 CLOSE_OK。双方同时排空时，本端 CLOSE_OK 排在本端 CLOSE 后。 |
-| 强制关闭 | 释放历史，跳过积压的 DATA 和普通控制帧，在关闭期限内尽力完成关闭交换。 |
-
-写队列为首发 DATA 和 PONG 各留 `SendMessages` 个名额，另为 PING、CLOSE、CLOSE_OK 各留一个名额。PONG 名额耗尽时，读协程在会话锁外等待。写协程取出 PONG、会话开始排空或绑定失效时都会唤醒读协程。排队的控制帧不会越过前面的 DATA。
-
-首发和补发都在锁外构造 DATA 包，按需压缩载荷。写协程随后在锁内复核绑定，将当前 `rx` 填入 `Packet.Ack` 并更新本链路的 ACK 上限。首发在调用 `WritePacket` 之前推进 `txTried`、释放名额并唤醒等待者。整包编码和网络 I/O 在锁外执行。即使写入报错，对端也可能已经收到这条 DATA，是否补发由下次握手时对端报告的 `rx` 决定。
-
-`SendBufBytes` 统计发送历史和当前链路待写 DATA 的 `len(payload)`，按序号去重。历史中的已确认消息仍计入统计。被历史覆盖、仍在当前链路排队的条目计到实际开始写出或解绑。仅由候选握手或在途写调用持有的载荷、临时帧体和密文不计入。会话关闭时归零。
-
-### 6.2 接收与过载
-
-取得队列所有权及推进 `rx` 是同一个提交点，应用按 FIFO 消费。确认队列入队，不要求游戏已处理该消息。
-
-| 收到 DATA | 动作 |
-| --- | --- |
-| `seq == rx+1` 且有可用槽位 | 入队并推进 `rx`，下一帧出站时捎带新的接收进度。 |
-| `seq == rx+1` 且队列已满 | 拒收该条，不推进 `rx`，记录一次告警，以 `ReceiveQueueFull` 终止会话并尽力发送 CLOSE。 |
-| `seq ≤ rx` | 丢弃重复载荷，累计重复计数，保持 `rx` 不变。 |
-| `seq > rx+1` | 立即隔离并关闭物理链路，保持双向水位和此前的接收队列，客户端自动重拨。 |
-
-活动链路的接收队列刚好填满时继续读取。控制帧和重复 DATA 仍可处理，跳号 DATA 连同捎带的 ACK 一并丢弃并断链。握手补发只允许连续的预期序号。两种场景下，下一条按序新 DATA 无法入队时，均记录一次过载告警并结束会话。告警包含会话 ID、代次、状态、占用与容量、已接收和被拒序号，排除密钥、令牌和消息内容。
-
-首次连接和重连时，双方在握手中用 READY 和 READY_OK 交换接收进度，提交绑定时采纳对端的游标。运行中 DATA、PING、PONG、CLOSE 和 CLOSE_OK 都捎带当前 `rx`。收到 PING 时只回复一个同编号的 PONG。确认序号回退时忽略该确认。协议不发送独立确认包。
-
-### 6.3 补发与探测
-
-会话只在 RESUME 握手中补发。网络层由 TCP、WS 或 KCP 按各自的机制恢复底层丢失。
-
-双方每 5 s 安排一次 PING，收到后回复同编号的 PONG。双向传输时，反向 DATA 可以更早确认。收发 DATA、ACK 进度和 RTT 都不改变心跳周期。匹配的 PONG 用于统计 RTT。
-
-纯单向传输时，累计确认可能要等接近 5 s，再加上网络和调度耗时。期间 `Acked` 可能暂时不变，`Inflight` 继续增长。发送可正常进行，重放历史仍按容量滚动。重连能否补齐取决于对端实际缺少的消息是否还在历史中。
-
-连续 30 s 没有有效入站帧时解绑。只要仍有有效帧到达，ACK 长时间不前进也不会触发断链或补发。双向补发受单次握手超时和原离线宽限期约束。
-
-监控方可定期读取 `session.Diagnostics` 的 `Stats().Acked` 观察累计确认进度。读取快照不会触发发送。`Close` 与 `Shutdown` 直接使用[关闭握手](handshake-v9.md#关闭握手)，无需等待心跳。
-
-### 6.4 队列容量与恢复配置
-
-| 参数 | 默认值与约束 |
-| --- | --- |
-| `SendMessages` | 最多 64 条等待首次写出的消息，也限制单批条数 |
-| `ReceiveMessages` | 64 个接收槽位，每条消息占一槽，包括空消息 |
-| `ReplayMessages` | 保留最近入队的 H 条 DATA。零值沿用本端 `SendMessages`，正值可独立设置 |
-| `MaxPlain` | 服务端默认 8 KiB，双向共用 |
-| `GracePeriod` | 服务端默认 120 秒，0 关闭恢复，正值向上取整到毫秒 |
-
-用 `client.WithLimits` 和 `server.WithLimits` 设置各自的队列和历史上限。这三项不参与握手。所有字段拒绝负值，收发槽位、连接数、握手数和握手超时要求正值。`Inflight = txTried − txAck` 仅用于观测，可以大于历史容量。`ReplayMessages` 的选择应同时考虑可能需要补发的消息数和离线、握手期间预计追加的消息数。
-
-`ReceiveMessages` 应能容纳业务短暂停顿期间的突发流量，包括补发消息。待发空间不足时，`TrySend` 立即返回 `ErrWouldBlock`，`Send` 和 `SendBatch` 只在 `Active` 状态下等待可用槽位。断线和恢复时的行为见第 8 节。
-
-离线时，每端每个会话的历史和接收队列最多保留 `(H + ReceiveMessages) × MaxPlain` 字节原始载荷，默认 1 MiB。握手保留的补发引用或当前链路的写队列还可能持有被覆盖的消息。算上这部分，收发缓冲合计上限为 `(SendMessages + H + ReceiveMessages) × MaxPlain`，默认 1.5 MiB。槽位、写者尚未释放的载荷、回调中的消息、编解码工作区和传输缓冲另计。服务端不再按字节或离线数量淘汰会话。应用管理玩家数量和离线保留策略。首次握手在服务端提交前中断或超时，服务端立即释放会话和令牌，不计入离线会话。
-
-## 7. 会话生命周期与恢复
-
-### 7.1 状态
-
-服务端在发送 OPEN_OK 前登记新会话。首次握手尚未提交时，启用恢复且令牌和参数匹配的并发 RESUME 返回 `Busy`。服务端写完 READY_OK、客户端收到并校验 READY_OK 后各自调用 `CommitOpen`。两端的调用链和失败处理见 [OPEN 与 RESUME 握手实现](handshake-split.md)。
-
-服务端用随机 128 位 `SessionID` 索引内存会话。首次 OPEN 时服务端用 `crypto/rand` 生成 256 位恢复令牌，只保存摘要并恒时比较。
-
-| 状态 | 进入条件与对外行为 |
-| --- | --- |
-| `Opening` | 客户端从 SERVER_HELLO 读取通信参数。OPEN_OK 返回代次、ID 和令牌，客户端保存后发 READY。 |
-| `Active` | 首次或恢复握手成功提交后，按序发送链路写队列中的 DATA。每个 SessionID 只启动一次业务处理函数。 |
-| `Detached` | 断链后保留会话水位、滚动历史和接收队列，默认宽限期 120 s。恢复握手期间仍处于此状态，业务可在队列容量内 `Send`，`OnMessage` 继续交付已入队消息。 |
-| `Closed` | 业务关闭、停服、到期或状态不可恢复。唤醒阻塞调用，撤销令牌并回收缓冲。新会话取得新 SessionID。 |
-
-### 7.2 双向续传握手
+服务端先设置握手读写截止时间，读一整帧。首帧只接受 `SESSION_AUTH` 和 `SESSION_RESUME`。握手函数返回时清除读写截止时间。认证另建带超时的 `context`，认证器要响应取消。恢复过程中同步写出的响应和补发也受握手写截止时间约束。
 
 ```mermaid
 sequenceDiagram
-    participant C as client / 客户端会话
-    participant S as server / 服务端会话
-    opt KCP
-        C->>S: START
+    participant C as 客户端
+    participant S as Server
+    participant A as 认证器
+    participant M as Manager
+    participant G as 应用或 Gate
+    C->>S: AUTH(method, payload, client_version, metadata)
+    S->>A: Authenticate(ctx, payload, metadata)
+    A-->>S: UserID, UserData
+    S->>M: NewSession(conn)
+    M-->>S: 已分配 ID，尚未加入索引
+    S->>C: AUTH_ACK(success, token, heartbeat_interval)
+    S->>S: SetAuth
+    S->>M: AddSession，原子替换两张索引
+    M-->>S: 被替换的旧对象或空
+    opt 同用户旧会话存在
+        S->>S: Kickout(old)
+        S->>G: OnSessionDestroyed(old)
     end
-    S->>C: SERVER_HELLO
-    opt 启用协议加密
-        C->>S: KEY_REQ
-        S->>C: KEY_ACK
-    end
-    C->>C: 核对原会话的保护方式和参数
-    C->>S: RESUME(sid, token, C.rx, C.txAck, C.txTried)
-    S->>S: 校验令牌、水位和历史，预留新 epoch，隔离旧链路并保留下行补发引用
-    S->>C: RESUME_OK(epoch, S.rx, S.txAck, S.txTried)
-    C->>C: 校验双向水位和历史，保留上行补发引用
-    par 上行补发
-        C->>S: DATA，序号 S.rx+1 至 C.txTried
-    and 下行补发
-        S->>C: DATA，序号 C.rx+1 至 S.txTried
-    end
-    C->>C: 上行写完，下行已连续入队到 S.txTried
-    C->>S: READY(epoch, ack=S.txTried)
-    S->>S: 下行写完，上行已连续入队到 C.txTried，校验 READY
-    S->>C: READY_OK(epoch, ack=C.txTried)
-    S->>S: 写成功后 Commit，进入 Active
-    C->>C: 收到并校验通过后 Commit，进入 Active
-    Note over C,S: 放行待首发 DATA，通知已交付的会话恢复成功
+    S->>G: OnSessionNew(new)
+    S->>S: 安装 OnMessage 并进入 readLoop
 ```
 
-1. 客户端发送 RESUME，头部 `ack = C.rx` 表示最后连续接收的下行序号。服务端验证令牌、保护方式和固定参数后调用 `ReserveResume`。通过后隔离旧链路，保留下行补发引用，用同一份游标快照回复 RESUME_OK。响应头部的 `ack = S.rx` 表示最后连续接收的上行序号。同一时刻只允许一个候选绑定，其他尝试返回 `Busy`。每次预留的新 `epoch` 必须大于上一次。
-2. 客户端收到 RESUME_OK 后也调用 `ReserveResume`。两端各自检查 `max(txAck, floor) ≤ 对端.rx ≤ txTried` 和 `对端.txAck ≤ 本地.rx ≤ 对端.txTried`。游标回退、超前或历史不足时发 `REJECT(CursorMismatch)`。预留时保留 `(对端.rx, txTried]` 的只读引用。握手期间新消息覆盖这段历史不影响本轮补发。
-3. [双向补发](../internal/protocol/replay.go)直接读写候选链路。上行和下行同时进行，只有一端缺包时仅传输对应方向的数据。每条 DATA 必须在补发区间内且序号恰为 `rx+1`，捎带的 ACK 不能超过本端在本次握手中已尝试发送的序号。双方收发结束后才交回候选链路的读写权。一个方向出错时取消另一个方向，超时沿用握手期限。
-4. 接收入队立即推进 `rx`。如果途中断线，下一次握手从各自最新的接收进度继续。已经收到部分补发消息时，对端不能在重试时缩短该区间的截止序号。发送方每成功写出一条补发消息，`Sent` 和 `Retransmits` 各加一。握手 DATA 不推进 `txTried` 或 `txAck`。
-5. 客户端写完上行且下行已入队到 `S.txTried` 后，发送 `READY(epoch, ack=S.txTried)`。服务端写完下行、收齐上行，核对 READY 的代次和确认进度后回复 `READY_OK(epoch, ack=C.txTried)`。即使两端都没有缺包也要交换这两帧。待首发区间 `(txTried, txLast]` 必须完整。发送 READY 或 READY_OK 前若发现 `floor > txTried`，回复 `REJECT(CursorMismatch)`。
-6. 服务端在锁外写出 READY_OK 后调用 `Commit`，客户端校验通过后调用 `Commit`。提交时再次检查待首发区间，采纳对端的最终确认 `txAck = txTried`，把待首发消息交给新链路并进入 `Active`。已交付会话依次收到 `OnReconnect` 和 `OnResumeComplete`。`OnMessage` 独立按序消费接收队列，握手不等待业务处理完成。
-7. 首次 OPEN 在服务端提交前失败时，服务端撤销临时 SID 和令牌。客户端未收到 OPEN_OK 时直接重试 OPEN。若 READY_OK 在途中丢失，服务端可能已经提交并发送消息。客户端优先 RESUME，成功后只触发一次 `OnOpen`，随后交付已入队的消息。只有在首次 `Connect` 期间明确收到 `REJECT(SessionGone)` 时才会自动重新 OPEN。
-8. 恢复期间保留原离线截止时间。服务端在写 READY_OK 前复核候选归属和截止时间。写入期间若宽限期届满，等此次写入返回，最长等到握手超时。写成功仍可提交。写失败则释放候选，原宽限期已过时立即回收会话。恢复提交后再次断线才开启新宽限期。
+把创建与登记分开有一个实际好处。服务器向新连接写认证响应失败时，原设备的登录仍然有效。代价是存在一段“对象已创建、索引还查不到”的时间。这段时间的临时资源必须由握手过程负责回收。当前 `AUTH_ACK` 写失败时没有显式关闭刚创建的 Session，已启动的写协程可能一直等下去。
 
-**恢复示例**　客户端已尝试写到 45，服务端已尝试写到 105。客户端上报 `C.rx=104`，服务端上报 `S.rx=42`。客户端补 43、44、45，服务端补 105。READY 确认 105，READY_OK 确认 45。若客户端只剩 44、45，它会拒绝恢复。服务端此时可能已发出 105，双方都不能提交绑定。[双向恢复验收](bidirectional-resume.md)
+`AUTH_ACK` 写成功先于 `AddSession` 和 `OnSessionNew`。客户端收到成功只表明认证响应到了，不能据此断言 Gate 已经完成登记或角色已经登录。同一条连接上的 APP 会等服务端回调安装完再读。
 
-### 7.3 拒绝、关闭与客户端动作
+`SessionAuth.client_version` 在协议里存在，当前 `Authenticate` 的入参只有上下文、凭据和元数据。`AuthResult.UserData` 保存在内部 `authData`，`Response` 没有写进 `SessionAuthAck.user_data`。当前 `SessionResumeAck.user_data` 也没有填充。新项目若要做版本协商或下发用户数据，需要明确实现这一步。
 
-`REJECT` 作用于候选链路，拒绝后服务端按原宽限期保留挂起会话。若服务端尚未接受候选，原有活动绑定可继续运行。已绑定链路上的 `CLOSE` 终止逻辑会话。客户端按原因决定下一步。
+### 2.3 两张索引和顶号
 
-| reason | 使用场景 | 客户端动作 |
+- `sessions[sessionID] → *SessionImpl` 支持按 Token 找回会话、遍历与清理。
+- `userSessions[userID] → *SessionImpl` 只索引非空用户，保证单个 Manager 内同用户只有一个当前会话。断线保留期内的旧对象也会被新登录替换。
+- `AddSession` 在同一个 Manager 写锁内完成插入、旧 ID 移除和用户索引替换。返回旧对象后，Server 在锁外执行踢出和销毁回调。这样慢通知不会一直占用全局索引锁。
+- 索引变更有顺序，多个握手协程的回调仍可交错。若 A 登记后暂停，B 登记并发完回调，A 再迟到发送 `OnSessionNew`，业务索引可能倒退。第 7 节给出按用户串行发布的处理方式。
+
+### 2.4 恢复为什么可能在刚掉线时就失败
+
+当前恢复令牌包含 `sessionID`、签发时间、用户 ID 长度、用户 ID 和签名。每个 Server 默认创建独立的随机密钥，Token 默认从签发时起有效 **30 分钟**。恢复先验签和校验有效期，再按 Token 中的 ID 查当前 Manager。恢复成功不会换发新 Token。
+
+假设玩家连续在线 31 分钟才第一次掉线。服务端可能还愿意保留 Session 300 秒，但令牌已过期。另一个例子是恢复请求到达了新实例，新实例并没有旧的接收进度或消息历史。重连能否成功同时取决于凭据、路由、会话状态、客户端重试以及双方的历史覆盖范围。
+
+### 2.5 停机与资源归属
+
+当前 `Stop` 用 `sync.Once` 触发，顺序为关闭停机信号、停统计、关监听器、关 Manager、等待接入和连接处理协程。Manager 等清理循环退出，锁内换空索引，锁外关闭原会话并通知销毁。
+
+`Stop` 没有等待对端确认所有 APP，`Session.sendLoop` 也没有加入 Server 的等待组。握手中的连接尚不在会话表中。若后面的监听器启动失败，前面已启动的资源不会在 `Start` 返回错误时自动全部撤销。新项目要分别安排半启动回滚、握手取消和会话退出，见第 7 节。
+
+**源码入口**　[装配](../serverimpl/serverimpl.go) · [Server](../internal/server/server.go#L59) · [握手](../internal/server/server.go#L319) · [Manager](../internal/session/manager.go#L111) · [Token](../internal/auth/token.go) · [Transport](../internal/transport/transport.go) · [Stop](../internal/server/server.go#L569)
+
+## 3 Session 生命周期与并发
+
+### 3.1 断线、恢复、关闭和移除
+
+```mermaid
+stateDiagram-v2
+    [*] --> Connected : 创建 Session
+    Connected --> Disconnected : 读帧失败、异步写失败、收包超时
+    Disconnected --> Resuming : 原会话有效且补发范围可用
+    Resuming --> Connected : 成功响应和补发写完，提交新连接
+    Resuming --> Disconnected : 响应或补发失败
+    Disconnected --> Closed : 超出重连时限或终止
+    Connected --> Closed : 处理包失败、缓冲溢出、踢出或停机
+    Closed --> [*] : 生命周期结束
+```
+
+`None` 存在于公开枚举，当前服务端构造 Session 后直接进入 `Connected`。是否已注册到 Manager 是另一个维度。通常 `Closed` 后由清理循环移除索引，顶号与停机则先取走索引再关对象。
+
+| 动作 | 连接和时间 | 保留的数据与协程 | 业务得到的通知 |
+| --- | --- | --- | --- |
+| `Disconnect` | 仅从 `Connected` 转换，记录 `disconnectedAt` 并关闭旧连接，字段可能仍指向旧对象 | 身份、收发序号、历史、队列、写协程都保留 | 没有公共销毁通知。重复断开不会延长时限 |
+| `ResumeWithHandshake` | 只接收 `Disconnected`。成功后换 `conn`、更新 `lastRecvTime`、清零断开时间 | 沿用原 Session、序号和写协程 | 可调用内部 `onResume`，不再次触发 `OnSessionNew` |
+| `Close` | `closeOnce` 写入终态，关闭 `closeCh` 和当前连接 | 写协程接到退出信号，历史失去恢复用途 | 通常在后续移除时才收到 `OnSessionDestroyed` |
+| `Kickout` | 直接尝试写 SESSION 通知，正常编码后即关闭 | 通知不入可靠历史 | 客户端只有实际读到合法通知才能触发 `OnKickout` |
+
+公开 Session 仅提供 `ID / UserID / State / Send / Kickout`。业务方不用保存 socket。内部 `authData` 与 `userData` 是两份独立数据。连接交换、处理收包、直接关闭均由库控制。
+
+### 3.2 为什么同时需要 sendCh 和 SendBuffer
+
+| 容器 | `sendCh` | `SendBuffer` |
 | --- | --- | --- |
-| `1 AuthDenied` | 恢复令牌与会话不匹配。 | 停止恢复。应用可建立新会话，重新登录并同步状态。 |
-| `2 SessionGone` | 原进程找不到可恢复的 ID，包括首次握手未提交、到期、应用主动关闭或进程重启。 | 首次 `Connect` 中的 RESUME 收到该拒绝时自动重新 OPEN。已交付会话结束后，由业务决定何时重新登录并同步状态。 |
-| `3 CursorMismatch` | 双向水位或缓冲连续性检查失败。 | 结束旧 Session，新 OPEN 后全量同步。 |
-| `4 Incompatible` | 链路握手成功后，端点不能满足合法的压缩或容量参数，例如监听器已禁用原会话选定的 LZ4。 | 保留已有会话，按第 9 节的退避策略在原端点重试 OPEN 或 RESUME。 |
-| `5 Busy` | 已有候选链路占用该会话。 | 在 `Connect` 的 ctx 或恢复宽限期内退避重试。临时 I/O 错误同样处理。 |
-| `6 Shutdown` | 停服端点可回 `REJECT(Shutdown)`，活动会话收到 `CLOSE(Shutdown)`。所有者撤销旧 ID 的恢复资格。 | 停止重试。尚未交付会话时 `Connect` 返回 `session.Shutdown`，已交付时由 `OnClose` 报告。业务决定何时重新登录并同步状态。 |
-| `7 Normal` | 业务正常关闭，发送 `CLOSE(Normal)`。 | 结束当前 Session 和自动重拨，向等待者报告正常关闭。 |
-| `8 ProtocolError` | 帧含非法类型、标志、长度、状态或未来 ACK。 | 候选上结束本次握手并报告协议错误。活动绑定检测到违规时尽力发 `CLOSE(ProtocolError)`。发送或收到此 CLOSE 都终止会话并上报。 |
-| `9 EncryptionMismatch` | 模式不被允许、网关身份公钥不匹配、签名或换钥确认校验失败，或恢复时加密方式或外层 TLS 发生变化。 | 立即停止重试。首次连接通过 `Connect` 返回错误，已交付的会话通过 `OnClose` 报告原因。 |
-| `10 ReceiveQueueFull` | 接收队列已满，下一条按序新消息无法入队。仅用于已绑定链路上的 `CLOSE`。 | 本地过载或收到该关闭原因后停止自动恢复。若关闭帧丢失，服务端拒绝恢复已终止的会话并返回 `SessionGone`。游戏重新登录并同步状态。 |
+| 回答的问题 | 写协程接下来要尝试写什么 | 对端尚未确认哪些 APP |
+| 默认容量 | 2,000 个 `*Packet` | 1,000 个 `BufferItem` |
+| 内容 | APP、心跳 | APP 原始逻辑包，含尚未真正写过的包 |
+| 普通移除时点 | 写协程取出任务时 | 对端累计确认覆盖该项时 |
+| 断开期间 | 仍可能出队，无法写出的任务被跳过 | 继续保留，决定恢复时补什么 |
+| 恢复时 | 清理残留任务 | 据对方接收进度选出后缀并重放 |
 
-### 7.4 恢复边界
+同一条 APP 一般在这两个容器中引用同一份 `Packet`。因此 2,000 个排队位置不会让可恢复历史增加到 3,000 条。一个包刚从通道取出就掉线，通道中已没有它，此时必须依靠可靠历史。另一个包已经写成功但 ACK 在路上丢失，也必须先留在历史中。
 
-恢复部署单位是**单个服务进程**。重拨同一地址也可能被路由到不同进程。要恢复原会话，请确保重拨能到达持有该会话的进程及其 `registry`。启用 AES-GCM 时，SessionID 和令牌位于密文中，普通负载均衡器无法据此把重拨分配给原实例。进程退出后，在其他实例上发起新 OPEN 并同步游戏状态。将来的跨节点迁移还需一致地移交双向水位、未确认载荷、已确认未消费的队列、身份和所有者租约。
+**正常发送的顺序**
 
-## 8. 公共 API
-
-### 8.1 session
-
-```go
-package session
-
-type ID [16]byte
-
-type EventHandler interface {
-    OnOpen(ctx context.Context, s Session)
-    OnMessage(ctx context.Context, s Session, payload []byte) error
-    OnDisconnect(s Session, cause error)
-    OnReconnect(s Session)
-    OnResumeComplete(s Session)
-    OnClose(s Session, cause error)
-}
-
-type Session interface {
-    ID() ID
-    Context() any
-    SetContext(value any)
-    Send(ctx context.Context, payload []byte) error
-    TrySend(payload []byte) error
-    Close(ctx context.Context) error
-}
-
-type BatchSender interface {
-    SendBatch(ctx context.Context, payloads [][]byte) error
-}
-
-type Diagnostics interface {
-    Stats() Stats
-}
+```text
+业务调用 Session.Send(GameData)
+    ├─ 锁外 proto.Marshal(GameData)
+    ├─ 获取 Session.mu
+    │   ├─ 分配 sendSeq.Next()，读取 recvTracker.LastSeq()
+    │   ├─ 构造 Packet，写入 sendBuffer
+    │   ├─ 非阻塞投递 sendCh ─────────────────┐
+    │   └─ 更新 APP 入队统计                   │
+    └─ 释放锁并返回                           │
+                                              ▼
+Session.sendLoop 取到该 Packet，获取 Session.mu
+    ├─ 若非 Connected 或 Conn 为空，解锁并跳过本次任务
+    └─ 拷贝 Conn 引用，解锁，调用 PacketCodec.WritePacket
+        ├─ 写失败 → Disconnect
+        └─ 写成功 → 等待确认，保留 sendBuffer 中的记录
 ```
 
-| 入口 | 可依赖的行为 |
-| --- | --- |
-| `Send` / `TrySend` | 成功时本地已复制载荷，调用方可复用切片。`nil` 和零长度切片都发送一条空 DATA。单条载荷超过 `MaxPlain` 返回 `ErrTooLarge`。空间不足时 `TrySend` 立即返回 `session.ErrWouldBlock`。`Send` 和 `SendBatch` 在 `Active` 下等待空间、ctx 结束、断线或会话关闭。等待期间断线，或在 `Detached` 下空间不足，均返回 `session.ErrWouldBlock`。 |
-| `session.BatchSender` | 通过类型断言取得 `SendBatch`，一次按顺序提交整批。空批返回 `nil`，单条超长或整批超过固定容量返回 `ErrTooLarge`。其余失败也不会部分入队。 |
-| `session.Diagnostics` | `Stats()` 提供当前状态、累计入队和确认数、收发缓冲占用、重发次数及 RTT。 |
-| `Context` / `SetContext` | 读写该逻辑会话在本端关联的业务值。初值为 `nil`，断线恢复时保留。方法可并发调用，业务负责同步对值内容的并发修改。 |
-| `OnOpen` | 每个成功建立的逻辑会话调用一次，可在回调中直接发送。回调的 ctx 在逻辑会话终止时取消。 |
-| `OnMessage` | 每次交付一条完整的业务载荷。wire 已验证并按需解压，应用可修改或长期持有字节切片。返回错误会结束当前会话，并将这个错误交给本端 `OnClose`。 |
-| `OnDisconnect` | 本端检测到已建立的链路中断时调用，`cause` 给出掉线原因。每段离线期只通知一次，整个重试期间保留逻辑会话。 |
-| `OnReconnect` | 恢复握手成功提交。原会话已恢复正常收发，继续使用原来的 `Session`、业务值和 ctx。 |
-| `OnResumeComplete` | 紧随 `OnReconnect` 调用一次，表示双方的补发消息均已按序入队。首次绑定和未提交的恢复尝试不触发。 |
-| `OnClose` | 逻辑会话结束时调用一次。正常关闭的 cause 为 `nil`，协议终止时为对应的 `session.Reason`。应用错误保留在产生错误的一端，对端收到 `CLOSE(Normal)` 时按正常关闭处理。 |
-| `Close` | 停止接受新发送，写完排队的 DATA 后发 `CLOSE(Normal)`，等待 `CLOSE_OK` 确认对端已入队。断线期间允许恢复并继续排空。同步等待期间 ctx 取消或到期会结束本地会话并返回 `ctx.Err()`，恢复失败则返回会话原因。 |
+`Marshal` 在锁外，所以并发调用按进入锁后分配序号的先后排列。若有业务先后依赖，应由上层串行决定顺序。正常写连接在锁外进行，发送接口仍可能因等待会话锁而阻塞，尤其是恢复正在同步补发时。
 
-补发消息入队后，握手可以在 `OnMessage` 执行期间继续推进。回调中允许发送最后的回复并调用 `Close(ctx)`，等待提交后排空。建议设置关闭期限，限制网络中断期间的等待时间。
+**服务端收包的顺序**
 
-两端都在每个逻辑会话独立的 goroutine 中依次调用 `OnOpen`、各次 `OnMessage`、`OnClose`。`OnOpen` 返回后，`OnDisconnect`、`OnReconnect`、`OnResumeComplete` 在独立的 goroutine 中按序交付，可以与 `OnMessage` 并发执行。需要确认业务处理结果时，应用应单独同步。
+1. `readLoop` 在锁外 `ReadPacket`。读满且完成校验、解压后，调用 `Session.HandlePacket`。
+2. 持有 `Session.mu`，先更新 `lastRecvTime`，再将非零头部 `Ack` 应用到**本端发送历史**。
+3. APP 校验 `Seq` 并推进接收进度，按 `MsgID` 建实例，反序列化 `GameData`，记录收包统计，取出回调。纯 ACK 到此无需其他动作。
+4. 心跳只允许客户端发请求。校验并解码，回显客户端时间戳，附服务端毫秒时间和最新 ACK，投递 `sendCh`。数据阶段的 SESSION 包会被服务端拒绝。
+5. 释放 Session 锁后，在原读协程中执行 `OnMessage → Server.handleMessage → OnGameData`。回调可调用 `Send`。耗时回调会阻塞该连接继续读取，也会延迟后续心跳与确认。
 
-`OnClose` 在这些通知结束后调用。不同会话可以并发调用同一个 handler。过载关闭时停止交付剩余积压，取消回调 ctx。收到 `CLOSE(Normal)` 时，会话取消业务 ctx。接收端仍按序将已入队的载荷交给 `OnMessage`，直到队列耗尽或方法返回错误，然后调用 `OnClose`。因此最后几次 `OnMessage` 可能收到已取消的 ctx。
+服务端的普通发送由 `sendLoop` 执行。握手响应、恢复补发和 `Kickout` 都直接写连接。底层每次 `Write` 的并发安全无法保证由多次 `Write` 拼成的帧不会交错。还要考虑哪个写入者可以改写整个连接的 deadline。
 
-#### 线协议版本
+### 3.3 时间与清理
 
-当前只支持 `we-net/11`。客户端和服务端须配套升级，旧令牌不能跨版本恢复。自研客户端可使用[握手与记录测试向量](../internal/protocol/secure/testdata/handshake-v11.json)和第 5.1 节的 [DATA 样例](#51-帧格式)核对实现。
+客户端主动发送心跳。认证响应中正的 `heartbeat_interval` 以毫秒为单位，覆盖客户端设置。一次请求和响应既推动两个方向的确认，也让服务端收到活跃信号。当前没有常规的纯 ACK 定时发送循环。
 
-### 8.2 server
+| 配置来源 | 心跳周期 | 服务端收包超时 | 恢复保留期 | 服务端握手超时 |
+| --- | ---: | ---: | ---: | ---: |
+| `csNet.DefaultServerConfig` | 1 秒 | 5 秒 | 300 秒 | 10 秒 |
+| Gate 未设置对应时长时的回退值 | 5 秒 | 15 秒 | 30 秒 | 10 秒 |
+| 仓库 Gate 示例 YAML | 5 秒 | 15 秒 | 300 秒 | 10 秒 |
 
-```go
-package server
+`lastRecvTime` 由进入 `HandlePacket` 的包刷新，单纯向外写包不会刷新它。Manager 每秒持索引写锁扫描一次，在锁内收集候选、移除已关闭对象，随后解锁通知销毁、关闭已过重连窗口的会话、断开收包超时的连接。`Resuming` 跳过。超时比较用严格大于，`resume` 本身没有按断开时间再次检查是否过期。
 
-type EventHandler interface {
-    session.EventHandler
-    OnBoot(s *Server)
-    OnShutdown(s *Server)
-}
+假设理想扫描点在每个整秒，最后收包为 `0.2s`，收包超时为 `5s`，保留期为 `30s`。第 6 秒发现超时并断开，第 36 秒恰好等于保留期，第 37 秒才关闭，第 38 秒才移除及通知。实际调度、锁等待和慢回调都会影响这些时刻。客户端虽然记了 `lastRecvTime`，当前没有对应的独立收包超时检测，主要由读失败启动恢复。
 
-type BuiltinHandler struct{ session.BuiltinHandler }
-type Option func(*Server) error
+### 3.4 谁持锁，谁可能被阻塞
 
-type Stats struct {
-    ActiveSessions     uint64 `json:"active_sessions"`
-    DetachedSessions   uint64 `json:"detached_sessions"`
-    HandshakesInFlight uint64 `json:"handshakes_in_flight"`
-    SendBufBytes       uint64 `json:"send_buf_bytes"`
-    RecvBufBytes       uint64 `json:"recv_buf_bytes"`
-    ResumeAttempts     uint64 `json:"resume_attempts"`
-    ResumeSuccesses    uint64 `json:"resume_successes"`
-    ResumeFailures     uint64 `json:"resume_failures"`
-    Retransmits        uint64 `json:"retransmits"`
-    Duplicates         uint64 `json:"duplicates"`
-}
-
-func New(listen []string, handler EventHandler, opts ...Option) (*Server, error)
-func WithEncryption(enabled bool) Option
-func WithServerKey(key ed25519.PrivateKey) Option
-func WithRSAKeyPoolSize(n int) Option
-func (s *Server) RotateRSAKeys() error
-func WithCompression(enabled bool) Option
-func (s *Server) Serve(ctx context.Context) error
-func (s *Server) Shutdown(ctx context.Context) error
-func (s *Server) Stats() Stats
-```
-
-`New` 要求至少一个监听端点和一个 `EventHandler`。使用 `BuiltinHandler{}` 可接受默认的空实现。压缩和协议加密默认关闭。`WithCompression(true)` 指定双向使用 LZ4。
-
-| 服务端加密选项 | `New` 的行为 |
-| --- | --- |
-| 省略加密选项或仅传 `WithEncryption(false)` | 关闭协议加密，跳过密钥生成。 |
-| `WithEncryption(true)` | 开启 RSA 换钥和 AES-GCM，为本实例生成一对仅存于内存的 Ed25519 身份密钥。 |
-| `WithServerKey(key)`，可同时传 `WithEncryption(true)` | 开启加密，使用传入的 Ed25519 身份私钥，选项顺序不限。 |
-| `WithEncryption(false)` 与 `WithServerKey(key)` | 两项冲突，返回错误，选项顺序不限。 |
-
-同一实例的所有监听地址、首次连接和重连共用一个身份。自动生成的身份随实例重建而改变。需要固定身份时，由应用保存私钥并在重启时再次传入。会话仍保存在进程内，重启后玩家需要重新登录。
-
-`WithRSAKeyPoolSize(n)` 只在加密模式下有效，要求正整数。`RotateRSAKeys()` 生成新的完整密钥池后一次切换，进行中的握手保留原先选中的密钥，Ed25519 身份保持不变。其他配置包括 `WithDriver(...)`、`WithLimits(limits)`、`WithLogger(l)`。`WithLimits` 配置收发槽位、历史深度、单条消息上限、恢复宽限期、每 IP 连接数、并发握手数和握手超时。
-
-`Serve` 打开所有监听器后调用一次 `OnBoot`，随后开始接入。部分监听失败则回收已打开的监听器并返回错误。服务端首次写出 READY_OK 并提交绑定后，调用 `OnOpen(ctx, s)`。业务在这里用 `s.SetContext` 初始化登录状态并设置登录期限。首条 DATA 可以提前在队列容量内入队。在 `OnMessage` 校验登录请求后再允许业务收发，用 `s.Context()` 读取玩家数据。恢复绑定提交后，服务端依次调用 `OnReconnect(s)` 和 `OnResumeComplete(s)`，沿用原会话和应用上下文。
-
-`Shutdown(ctx)` 停止监听、候选绑定和新的发送入队，撤销恢复资格并回收挂起会话。活动绑定写完已入队消息后发送 `CLOSE(Shutdown)`，等待 `CLOSE_OK`。链路中断时直接结束会话。ctx 到期时，未发送 CLOSE 的绑定仍尽力发一次停服通知。停服完成仅表示本端已清理，不能据此推断所有消息都已获确认。完成回收并等待业务回调结束后，同一次成功启动的服务调用一次 `OnShutdown`，并发停服共用此次关闭。客户端动作见第 7.3 节。
-
-`Stats()` 在查询时汇总注册表内各引擎的快照。活动数只统计 `Active`，挂起数包括正在握手补发的离线会话。收发缓冲字节包含离线会话，已移出注册表的会话即使仍有写者也不计入。活动数、挂起数、在握手数和收发缓冲字节为当前值，其余字段为累计值。接到 RESUME 计尝试，写出 READY_OK 并提交恢复绑定计成功，失败或超时计失败。
-
-### 8.3 server 内部流程
-
-- 每个监听端点一个 accept 循环。按远端 IP 限制同时打开的连接（默认 128）和未完成的握手（默认 8），每个 Server 默认最多 256 个并发握手。开始高成本操作前取得额度，超限立即关闭。失败、超时和正常退出均归还对应额度。
-- 自接入起，链路握手、OPEN/RESUME、补发和 READY 交换共用 `HandshakeTimeout`，默认 5 s。OPEN 注册新会话，RESUME 校验原会话的令牌、保护方式与进度。应用登录发生在释放握手名额之后，期限与并发限制由应用管理。
-- 握手和活动会话直接通过 `protocol.Binding` 读取并校验帧。提交后每条链路通过独立的 `writeCh` 串行写出控制帧和 DATA，出站帧捎带累计 ACK。日志、错误和跟踪不得记录恢复令牌、原始握手帧或应用登录载荷。
-- `registry` 以 `SessionID` 分片索引 `*entry`（所有者、状态、最后活跃、宽限定时器、协议引擎）。路由到同一进程的多个监听器共享该索引。
-- 协议引擎负责水位、缓冲和链路代次。每个会话的业务回调在独立 goroutine 中消费接收队列，通过 `Session` 发送。
-- 宽限期由共享时间轮管理；过期条目在注册表锁内摘除，再由引擎执行最终关闭和令牌撤销。
-
-### 8.4 client
-
-```go
-package client
-
-type EventHandler = session.EventHandler
-type BuiltinHandler = session.BuiltinHandler
-type Option func(*Client) error
-
-type Stats struct {
-    DialAttempts     uint64        `json:"dial_attempts"`
-    ResumeAttempts   uint64        `json:"resume_attempts"`
-    ResumeSuccesses  uint64        `json:"resume_successes"`
-    ResumeFailures   uint64        `json:"resume_failures"`
-    Retransmits      uint64        `json:"retransmits"`
-    Duplicates       uint64        `json:"duplicates"`
-    SendBufBytes     uint64        `json:"send_buf_bytes"`
-    RecvBufBytes     uint64        `json:"recv_buf_bytes"`
-    RTT              time.Duration `json:"rtt"`
-}
-
-func New(endpoint string, handler EventHandler, opts ...Option) (*Client, error)
-func WithServerPublicKey(key ed25519.PublicKey) Option
-func WithTrustedWSS() Option
-func (c *Client) Connect(ctx context.Context) (session.Session, error)
-func (c *Client) Close(ctx context.Context) error
-func (c *Client) Stats() Stats
-```
-
-`New` 要求一个 `scheme://host:port[/path]` 地址和一个 `EventHandler`。默认使用[自动模式](#52-链路握手)，按服务端配置使用加密、压缩和消息上限。使用 `WithServerPublicKey(key)` 启用严格模式。可选的 `WithTrustedWSS()` 仅约束传输层，要求内置 WSS 驱动启用证书验证，不影响严格模式。其他配置包括 `WithDriver(...)`、`WithReconnect(policy)`、`WithLimits(limits)`、`WithTLSConfig(cfg)`、`WithLogger(l)`。
-
-`Connect(ctx)` 等待首次握手完成。应用登录结果通过 DATA 交付。并发调用共享一次建连，发起者的 ctx 限制整个建连过程，其他调用方可独立取消等待。从 HELLO 读取宽限期，收到 OPEN_OK 后保存会话 ID、令牌和代次。首次恢复收到 `REJECT(SessionGone)` 后重新 OPEN 时，清除旧会话的 ID、令牌、代次和宽限期，沿用原 ctx、网关公钥和退避进度。首次建连超时或取消时返回 `ctx.Err()`，释放未交付的会话，不调用业务回调。
-
-首次交付会话时调用一次 `OnOpen`。客户端可在其中发送登录请求，随后返回并由 `OnMessage` 处理结果。会话存续期间，`Connect` 返回同一对象。断线后由后台恢复。提交恢复绑定后依次调用 `OnReconnect` 和 `OnResumeComplete`，最终失败时由 `OnClose` 报告原因。会话结束后可再次 `Connect` 发起新的 OPEN。切换地址或协议时，业务用新地址创建另一个 `Client`，重新登录并同步游戏状态。
-
-`Client.Close(ctx)` 永久关闭客户端。若仍在首次建连，取消建连并等待清理。若已交付会话，先用 `Session.Close(ctx)` 排空，再等待恢复循环退出。客户端 `Stats` 中的缓冲字节数和 RTT 为瞬时值，其余为 Client 生命周期累计值。发起 RESUME 计尝试，收到有效 READY_OK 并激活绑定后计成功。
-
-## 9. 重连与退避
-
-`Client` 保存固定的地址、驱动和配置，以及当前 `logicalSession` 和累计统计。每个 `logicalSession` 持有会话引擎、网关身份公钥、恢复令牌和退避进度。`ready` 通知等待者首次建连的结果，`done` 表示该次建连和后续恢复已结束。一次只有一个拨号循环。
-
-1. 首次 `Connect` 立即拨号。临时 I/O 错误、`Busy` 和 `Incompatible` 在原地址退避重试。收到 `Shutdown`、`EncryptionMismatch` 等终止原因时按第 7.3 节处理。
-2. 默认初始 `n=0`，令 `base = min(5 s, 100 ms × 2ⁿ)`。每次可重试的失败后在 `[base/2, base]` 中均匀取等待时长，再递增 `n`（达到上限后保持）。正常初始等待为 50～100 ms。每次断线后首次恢复如需等待，先将本次 `base` 限制在剩余时间的一半以内。后续尝试仍使用原退避序列。连续 Active 不足 30 s 又断线时先退避再重拨。连续 Active 满 30 s 后断线则将 `n` 清零，并立即尝试恢复。
-3. 每次拨号和候选握手分别最多 5 s。交付会话前受 `Connect(ctx)` 约束，交付后由会话生命周期控制。已有会话 ID 时，同一次掉线期间的所有退避、重拨和恢复握手共用首次离线时间加宽限期这一截止时间。到期后以 `SessionGone` 结束会话。
-4. 活动链路每 5 s 安排一次 PING，连续 30 s 无有效入站帧则解绑。两端使用各自的单调时钟，服务端独立执行到期回收。
-
-协议引擎跟踪 `Opening → Active → Detached → Active` 及最终的 `Closed` 状态。恢复握手期间引擎保持 `Detached`。应用可从 `session.Diagnostics` 读取当前状态。事件方法在协议锁外执行，宽限期由服务端共享定时器管理。
-
-## 10. 并发模型与关闭
-
-- 每条活动链路各有一个读循环、写循环和定时循环。`writeLoop` 独占链路写入。会话水位、缓冲和绑定由 `Engine.mu` 保护。
-- 网络 I/O、压缩、解密和业务代码都在锁外运行。
-- 读协程解压后、写协程编码后，都在提交进度前核对链路归属。旧链路迟到的写入结果不会更新当前会话的统计。
-- 载荷入队后只读。旧链路和新链路的写协程可以同时读取同一份原文。新消息覆盖历史条目时，正在进行的写入仍持有原文。
-- 解绑时在会话锁内隔离旧链路、记录离线起点。只有成功解绑的一方在锁外取消 I/O 并关闭链路。宽限期结束时关闭会话并撤销令牌。
-- 应用调用 `Close(ctx)` 后，写者按序发送剩余 DATA 和 `CLOSE(Normal)`，由 `CLOSE_OK` 确认最终接收进度。`Shutdown` 按第 8.2 节保留活动写者直到排空或到期。会话终止会取消业务 ctx、唤醒等待者并释放发送历史。
-- 所有 goroutine 都有 ctx 或 done 通道出口；测试用 `goleak` 检查。
-
-## 11. 压测工具 wenetbench
-
-```sh
-wenetbench serve -listen tcp://127.0.0.1:7000 -listen ws://127.0.0.1:7001/game \
-  -listen kcp://127.0.0.1:7002 -public-key-out ./bench.pub \
-  -max-conns-per-ip 2048 -max-handshakes-per-ip 64
-
-wenetbench run -endpoint tcp://127.0.0.1:7000 \
-  -server-key ./bench.pub -scenario resume -clients 1000 -ramp 30s -duration 2m \
-  -rate 20 -payload 256 -disconnect-every 15s -seed 42 -json run.json
-```
-
-| 参数 | 含义 |
-| --- | --- |
-| `-max-conns-per-ip` / `-max-handshakes-per-ip` | `serve` 的单 IP 连接和并发握手上限。示例为同一回环 IP 的 1,000 个客户端设定压测额度。 |
-| `-server-key` | `run` 默认自动适配。示例传入 `serve` 导出的 Ed25519 公钥文件来启用严格模式。 |
-| `-compression` / `-max-plain` | 在 `serve` 设置双向压缩算法（`none` 或 `lz4`）及单条消息上限。`run` 跟随服务端，报告的 `config.compression` 来自服务端快照。 |
-| `-endpoint` | `run` 使用的单个地址。`serve` 可多次指定 `-listen`。 |
-| `-rate` | 每个活跃玩家每秒计划发送的消息数。 |
-| `-duration` | 爬坡后的稳态时长。 |
-| `-scenario` | `echo`、`push`、`resume`、`slow`、`compress`、`mixed`。 |
-| `-disconnect-every` | 周期性主动断链，验证恢复。 |
-| `-seed` | 固定负载与故障注入序列，保证可复现。 |
-
-`wenetbench` v4 的首条 DATA 标明应用版本、运行编号与玩家编号，编号 0 用于监控。服务端检查工作负载与首条消息的编号是否一致。压测在受信任的网络运行。
-
-`resume` 场景每次断线后重拨原地址，校验 SessionID 保持不变。不同传输协议可分别运行一次，报告中的 `config.endpoint` 记录本次选定的地址。虚拟玩家在载荷内放独立业务流水号；接收端按 `(runID, playerID, direction)` 计数，记录缺口、重复、乱序和内容校验失败。结束时停止生成新消息，限时等待双方排空，再核对所有成功 `Send` 的流水号；任一缺失、重复、乱序、内容不符或排空超时都返回非零退出码，并在 JSON 中保留首个出错方向和序号。
-
-| 场景 | 回答的问题 |
-| --- | --- |
-| 空载长连、匀速小包、固定速率突发 | 每连接内存、心跳开销、排队延迟、每秒消息数与有效载荷字节数。 |
-| 双向推送、慢消费者 | 正常积压能否按序排空，接收过载能否明确关闭并停止自动恢复。 |
-| 断线风暴、原端点恢复 | 首次失联→READY_OK、→积压排空的耗时；宽限期内恢复成功率；旧连接迟到是否影响新会话。 |
-| 压缩对照、不同消息大小 | `none`/`lz4` 对可压缩与随机数据的链路字节、CPU、分配量、p99 延迟。 |
-| 弱网与丢 ACK | `tc netem` 作用于真实传输。会话层故障注入在认证解密后、状态机提交前修改 DATA 序号或捎带的确认，在指定序号上截断、跳号或阻塞。 |
-| 小包与挂起容量 | 比较单条与批量 16 条的分配数、系统调用/消息、p99 延迟。记录断线风暴下的离线数量、收发缓冲占用与堆峰值。 |
-
-报告输出计划发送、成功入缓冲、累计确认、业务实收和排空超时。延迟直方图统计计划发出至回显到达、入缓冲至压测工具观察到确认、恢复耗时的 p50/p95/p99。JSON 记录 Git 提交、Go 版本、硬件、OS、拓扑、协议、随机种子、压缩参数及实际接入限额。服务端从 `Stats()` 读取活动/挂起会话、收发缓冲字节、重发数、重复接收数和恢复结果，从系统与 Go 运行时采集 CPU、堆和 goroutine 数。
-
-## 12. 测试与验收
-
-| 层级 | 内容 |
-| --- | --- |
-| wire | 固定向量覆盖第 5.1 节的 `hi` 和 512 个 `a`，以及空载荷、65,499 B 上限、LZ4 块截断与多余字节。用服务端指定的双向上限验证发送、接收和恢复后的边界。fuzz 覆盖非法标志、长度和解压超限。 |
-| secure | 签名、RSA 换钥与 AES-GCM 向量、双端加解密、记录计数器、认证失败、令牌恒时比较。 |
-| sendbuf/ack | 验证无 ACK 连续写出、滚动淘汰、双向 DATA 捎带确认、定时心跳和未来 ACK。区分 ACK 停滞和链路失联。跳号 DATA 的捎带 ACK 也被丢弃。写入阻塞时收到 ACK，历史和原始载荷字节数保持不变，会话关闭后字节数归零。 |
-| recvbuf/过载 | 验证满队列时控制帧、重复 DATA 和跳号处理。按序新 DATA 无法入队时只告警并关闭一次。覆盖补发期间过载和 CLOSE 丢失。 |
-| 缓冲与批量 API | 首发和换链补发均保留原文，按当次 ACK 重新组帧，启用加密时重新加密。取消和超容时批量提交不留半批或序号空洞。持有并修改已交付的 `OnMessage` 载荷，后续交付、池复用和关闭后互不影响。 |
-| resume | 在 DATA 交付和确认、RESUME_OK、READY、READY_OK 前后断线，验证参数沿用、补发截止序号、身份一致、并发接管和旧链路围栏。覆盖宽限期到期与 READY 竞争、服务重启。 |
-| API 与生命周期 | 检查 OnBoot、OnOpen、OnMessage、OnDisconnect、OnReconnect、OnResumeComplete、OnClose 和 OnShutdown 的顺序及次数，覆盖补发中发送、满队列和回调关闭。假时钟覆盖 Connect 取消、同一端点退避重试、短时抖动与稳定后退避复位。验证 Shutdown 在会话交付前后的错误通知和业务重新登录。 |
-| 接入限制 | 每 IP 连接/握手数与全局握手数分别封顶。检查 5 s 握手截止、应用登录超时、失败路径额度归还及敏感字段脱敏。连续收到大量 PONG 时仍可正常发送 DATA。 |
-| 适配器 | TCP 拆包/粘包/短写、WS 分片/文本帧、KCP 底层丢包。三者均按写入顺序读出完整记录。截断后断链，密文记录故障由 secure 测试验证认证失败。 |
-| 端到端 | TCP、WS、WSS、KCP 分别通过同一地址恢复的矩阵、`go test -race ./...`、goleak 和吞吐/分配基线。 |
-
-验收门槛：
-
-- 正常排空后，成功 `Send` 的业务流水号与对端实收逐条相等；乱序、重复、丢失均为零。
-- 能补齐缺口时，双方按原顺序继续交付，旧链路迟到事件不改变新绑定。缺口超出任一方向的历史时，双方均不提交候选绑定。
-- 畸形帧、认证失败、长度越界、截断的 LZ4 块都不推进水位。
-- 关闭后连接、定时器、队列引用和 goroutine 回到基线。
-
-## 13. 实施顺序
-
-| 阶段 | 产物 | 完成条件 |
+| 所有者 | 同步方式 | 关键限制 |
 | --- | --- | --- |
-| M1 链路与帧 | 按第 8 节冻结公共 API，实现有序 `Link`、TCP/WS/KCP、帧编解码、AES-GCM 和压缩 | 记录前缀契约、双向 `maxPlain`、两种 DATA 格式、固定向量和非法输入验证通过。 |
-| M2 有序会话 | 有界队列、累计 ACK、接收过载、超时、批量读写和载荷所有权 | 故障注入后按序收齐，覆盖跳号断链、过载关闭和槽位唤醒，记录小包和压缩分配基线。 |
-| M3 两端与恢复 | 令牌校验与回调、重拨退避、两阶段绑定、到期回收、关闭和聚合统计 | 原端点恢复、候选断点、过期回收、停服及接入限流通过，记录挂起内存峰值。 |
-| M4 压测与发布 | `wenetbench`、回显示例、指标、可复现基线 | `go test -race ./...`、fuzz、goleak 通过；固定机器跑 1,000 玩家 × 20 msg/s 与慢消费场景，指标写入发布说明。 |
+| Manager | 一个 `RWMutex` 保护双索引，原子计数分配 ID | 扫描时还会调用获取 Session 锁的方法。避免反过来持 Session 锁请求 Manager 锁 |
+| Session | `mu` 保护连接、身份、队列提交、时间和多步状态转换。状态允许原子读取 | 单读 `State()` 不能保证下一步动作还有效。恢复时锁覆盖响应、重放和提交 |
+| Reliable | `Sequence`、`RecvTracker`、`SendBuffer` 各自有锁 | 单方法安全，多个方法的先后关系仍由调用方保证 |
+| Go Client | `sendMu` 串行发送和恢复提交，`connMu` 保护连接引用，原子状态和回调 | `readLoop` 同步执行 `repair`。`sendLoop` 写失败只记录日志，心跳循环在已连接时排队 |
+| 业务回调 | 在触发它的协程直接执行 | 不同连接可并行。新建在握手协程，销毁可能在清理协程、替换登录协程或停机调用方 |
 
-## 14. 关键取舍
+客户端 `Connect` 是阻塞认证调用，与 `Close` 不可并发。成功后开读、写、心跳三个工作协程以及一个等待退出的清理协程。不要在读协程回调里同步调用等待该读协程退出的 `Close`，也不要从服务端连接回调同步等待 `Stop`。可以给生命周期管理者发出退出请求，由它负责等待。
 
-- **协议版本**。每条链路都使用 `we-net/11`，拒绝未知版本，不自动回退。
-- **逐消息 LZ4** 允许独立重发。启用 AES-GCM 时，未压缩 DATA 固定开销为 36 B（20 B 公共头和 16 B 标签），压缩 DATA 为 38 B 加 LZ4 块长度，两者均另计适配器封装。
-- **网关身份**。TCP、WS、KCP 和 WSS 共用同一个 Ed25519 验签公钥。WSS 可额外用 TLS 保护 HTTP 层。
-- **内存恢复** 依赖原进程仍持有队列、身份和水位。宽限期到期或应用关闭结束这项保证。
-- **单写者与批量 API** 保留每条消息独立的序号、ACK 提交点和压缩决策，`SendBatch` 一次提交多条业务载荷。
+### 3.5 当前失败处理的差异
+
+| 失败位置 | 服务端 | Go Client |
+| --- | --- | --- |
+| `ReadPacket` 返回 EOF、截断、非法标志、解压失败等 | `Disconnect`，保留 Session | 若尚未主动关闭，进入 `repair` |
+| `HandlePacket` 发现非法 ACK、APP 重复或缺号 | `Close`，终止恢复资格 | `shutdown` |
+| APP 外层类型未知或 Protobuf 错误 | 处理失败，关闭会话 | 进度已推进，警告并跳过 |
+| 普通异步写失败，包括本地编码超长 | 断开，超长包可能在补发时再失败 | 记日志，不直接发起恢复 |
+| APP 可靠历史满或投递队列满 | 关闭并返回错误 | 返回严重错误，由调用方安排关闭。序号可能已分配，包也可能已入历史 |
+| 心跳投递队列满 | 响应入队失败，处理包出错后关闭 | 丢弃这次心跳并警告 |
+| 终态继续 `Send` | 当前仍可能成功入缓冲，但无法恢复 | 拒绝。客户端只允许已连接或断线保留态发送 |
+
+这些差异说明错误处理取决于错误从哪一层返回。新项目若仅把格式校验从 Session 搬到 Codec，就有可能改变错误后的恢复行为。建议将错误原因与生命周期策略显式对应。
+
+**源码入口**　[收发与关闭](../internal/session/session.go#L157) · [写循环](../internal/session/session.go#L352) · [清理](../internal/session/manager.go#L179) · [客户端](../internal/client/client.go#L159) · [库默认值](../config.go) · [Gate 回退值](../../gate/internal/server/csnet.go#L24) · [Gate 配置](../../gate/configs/config.yaml) · [线程模型](thread_model.md)
+
+## 4 Codec 帧格式与测试向量
+
+### 4.1 分清帧、容器和业务消息
+
+```text
+Conn 字节流
+└── Packet = 固定 16 字节包头 + 线上 Payload
+    ├── SESSION / HEARTBEAT → 对应控制消息的 Protobuf
+    ├── ACK → 直接用头部 Ack
+    └── APP / MsgID=0 → 可选压缩 → 解压后为 GameData 的 Protobuf
+        ├── data_type  int32   业务类型，例如 Login=1、GetRoleInfo=11
+        └── payload    bytes   业务层序列化结果，可为空
+```
+
+`Type` 选择大类，`MsgID` 在大类内选择外层消息，`data_type` 选择游戏业务协议。三个字段允许重复使用数值 0，含义各自独立。新增一个游戏指令一般只需要扩展业务协议和处理者。服务端的 `MessageFactory` 用读写锁保护 `uint16 → reflect.Type`，按 APP MsgID 构造新对象。当前只注册了 `GameData`。Client 直接解码这一种对象，Server 也有对应类型判断，扩容外层类型需要两端一起改。
+
+### 4.2 固定头与长度计算
+
+以下多字节**帧头整数**使用大端序。Protobuf 内部按各自字段编码，不能把整个 Protobuf 载荷也按大端整数读取。
+
+| 字节范围，左闭右开 | 宽度 | 字段 | 使用方式 |
+| --- | ---: | --- | --- |
+| `[0,4)` | 4 | `Length` | 值为 `12 + len(wirePayload)`，不含自身 |
+| `[4,8)` | 4 | `Seq` | 本方向 APP 序号，控制帧构造时为 0 |
+| `[8,12)` | 4 | `Ack` | 本端连续收到的对向 APP 序号，初始 0 |
+| `[12,13)` | 1 | `Type` | 0 APP、1 ACK、2 HEARTBEAT、3 SESSION |
+| `[13,14)` | 1 | `Flags` | bit 0 压缩标志，bit 1 至 7 保留，必须为 0 |
+| `[14,16)` | 2 | `MsgID` | 由 Type 决定编号空间 |
+| `[16,4+Length)` | 变长 | `Payload` | 原始消息字节或压缩封装 |
+
+```text
+空载荷时        Length = 12                    实际帧长 = 16
+最大 Length     64 × 1024 = 65,536             实际帧长 = 65,540
+原始载荷上限    65,536 − (16 − 4) = 65,524    包括 GameData 的标签和长度字段
+```
+
+若业务 `data_type=11`，非空内层 `payload` 大到需要 3 字节编码长度，外层另需 `08 0b` 两字节、`12` 一字节、长度三字节。此时内层至多 **65,518 字节**。不同 `data_type` 和字段会改变量，稳妥做法是检查实际序列化后的外层长度。先检查原始大小，禁止把过大载荷靠压缩塞进一帧。
+
+### 4.3 控制消息与合法方向
+
+| Type | MsgID | 方向与阶段 | 载荷要点 |
+| --- | --- | --- | --- |
+| `SESSION=3` | `AUTH=0` | 客户端 → 服务端，首帧 | `method`、`payload`、`client_version`、`metadata` |
+| `SESSION=3` | `AUTH_ACK=1` | 服务端 → 客户端 | `success`、`reason`、`session_token`、`heartbeat_interval` 毫秒 |
+| `SESSION=3` | `RESUME=2` | 客户端 → 服务端，新连接首帧 | `session_token` 和 `last_ack`，后者是客户端收下行的位置 |
+| `SESSION=3` | `RESUME_ACK=3` | 服务端 → 客户端 | `success`、`reason`、`server_ack`，后者是服务端收上行的位置 |
+| `SESSION=3` | `KICKOUT=4` | 服务端 → 客户端，数据阶段 | 原因枚举与消息文本，不参与 APP 补发 |
+| `HEARTBEAT=2` | `REQ=0` / `RESP=1` | 客户端请求，服务端应答 | 毫秒时间戳和回显，头部可捎带 ACK |
+| `ACK=1` | 无业务编号 | 两端数据阶段均可处理 | 确认信息位于头部，正常路径靠 APP 和心跳捎带 |
+| `APP=0` | `GAME_DATA=0` | 双向数据阶段 | `GameData`，唯一消耗 Seq、进入可靠历史、允许压缩的包类 |
+
+这张表描述正常发送约定。`Packet.Validate` 只验证非空对象、已知类型、保留位以及仅 APP 可置压缩标志。阶段、方向、消息号和序号由更上层处理。部分控制帧字段没有严格校验。新项目可直接用该表生成按阶段、方向校验的测试矩阵。
+
+### 4.4 编码、读取、压缩和内存所有权
+
+**写方向**　`EncodePacket` 校验原始包，浅复制 Packet，清除副本的压缩位，按配置重新判断是否压缩，再组装大端帧并检查总长。`WritePacket` 循环处理短写，`n=0` 且无错误时返回 `io.ErrShortWrite`。一帧只写出一部分就出错，应结束这条流，新连接从完整逻辑包开始重放。
+
+**读方向**　`ReadPacket` 先 `io.ReadFull` 取 4 字节，检查上限，再读满 Length 指定的其余字节。`DecodePacket` 解析固定头并检查标志，必要时解压。半包要等后面的字节，粘包每次只取一帧。短于 16 字节的整帧在解码时报错。直接调用 `DecodePacket([]byte)` 时没有复验声明长度和实际切片长度，`Packet.Encode()` 也只负责组装字节。对外接入应经过完整的读取和编码路径。
+
+**压缩格式**
+
+```text
+wirePayload = uint32_be(rawPayloadBytes) | LZ4 Block
+```
+
+- 发送端默认关闭。启用后，仅 APP 且原始载荷达到 `MinBytes`（默认 1,024 字节）才尝试。仅当 4 字节长度前缀加压缩块小于原文时，才把 `Flags` 的最低位置为 1。
+- 接收端始终支持解压，先检查声明的原始长度不超过 65,524，再分配空间，最后核对实际解压长度。这里使用 LZ4 块格式，互操作时应直接按块解码。
+- SendBuffer 保留未压缩的外层 Protobuf 字节。补发时可以取最新 ACK 重新编码。网络流量下降不等于历史缓冲占用下降。
+- 未压缩的解码结果引用输入切片。解压结果有独立切片，Packet 上仍保留收到的压缩位。引入内存池时，入站数据要等到解析或转交完成才能复用，出站数据则要等到可靠历史和所有在途写操作都释放引用。
+
+### 4.5 三组可用于跨语言对齐的帧
+
+每一行依次是 `Length | Seq | Ack | Type | Flags | MsgID | Payload`。分隔符和空格只用于阅读。三组帧都用本仓库 Go 的 `proto.Marshal`、`PacketCodec.EncodePacket` 和 `ReadPacket` 核对过。第一组中内层登录字节按业务 schema 构造。测试向量用于编解码校验，业务授权和角色是否存在由 Game 判断。
+
+**A　Login 选择角色 7 和 game-1，31 字节**
+
+```text
+00 00 00 1b | 00 00 00 01 | 00 00 00 00 | 00 | 00 | 00 00 | 08 01 12 0b 0a 01 37 12 06 67 61 6d 65 2d 31
+```
+
+`08 01` 表示 `data_type=1`，`12 0b` 后有 11 字节业务数据。`0a 01 37` 是字符串 `"7"`，`12 06` 后面是 `"game-1"`。外层 15 字节，Length 为 27。
+
+**B　GetRoleInfo，18 字节**
+
+```text
+00 00 00 0e | 00 00 00 2b | 00 00 00 67 | 00 | 00 | 00 00 | 08 0b
+```
+
+`Seq=43`、`Ack=103`。内层消息为空，外层只有 `data_type=11` 两个字节。Length 为 14。不能因为内层为空而在网络层拒绝合法业务。
+
+**C　恢复成功并报告已收 C42，20 字节**
+
+```text
+00 00 00 10 | 00 00 00 00 | 00 00 00 00 | 03 | 00 | 00 03 | 08 01 18 2a
+```
+
+头部 `Ack=0`，`08 01` 表示成功，`18 2a` 表示 Protobuf 第三个字段 `server_ack=42`。如果客户端误用头部 Ack，可能会从开头重发或错误拒绝恢复。
+
+**源码入口**　[帧定义](../internal/codec/packet.go#L10) · [编解码](../internal/codec/packet_codec.go#L30) · [压缩](../internal/codec/compression.go) · [工厂](../internal/codec/message_factory.go) · [控制协议](../proto/message.proto) · [业务协议](../../protocol/game/game.proto)
+
+## 5 Reliable 双向进度
+
+### 5.1 四个数描述一个端点
+
+底层 TCP、KCP 流或 WebSocket 提供当前连接内的有序读写。连接中断后，应用无法仅凭一次成功的写入知道对端到底读到了哪个逻辑包。Reliable 在连接上方保留会话级历史，解决换连接后的连续交付。它没有定时重传、拥塞控制、选择确认或乱序整理逻辑，也不主动拨号。
+
+| 端点上的量 | 对应代码 | 如何更新 |
+| --- | --- | --- |
+| 下一发送序号 | `Sequence.next` | 每次 `Next` 取当前值并推进 |
+| 已进入本地可靠历史的末号 | `SendBuffer.lastSeq` | `Push` 成功后更新。可以领先于 socket 实际写入 |
+| 已知对端确认到哪里 | `SendBuffer.ackSeq` | 收到对端有效累计 ACK 后更新，只能前进 |
+| 自己连续收到对方哪里 | `RecvTracker.lastSeq` | 每收到下一条合法序号的 APP 时更新，用于向对方报告 |
+
+```text
+                         上行 C → S
+客户端 Sequence + 历史 ── C43，头部 Seq=43 ───► 服务端 RecvTracker
+客户端 Ack(43)         ◄── 服务端下一包 Ack=43 ── 服务端报告上行进度
+
+                         下行 S → C
+客户端 RecvTracker      ◄── S104，头部 Seq=104 ── 服务端 Sequence + 历史
+客户端报告下行进度       ── 客户端下一包 Ack=104 ─► 服务端 Ack(104)
+```
+
+**记法**　发包时 `Seq` 取自我的发送方向，`Ack` 取自我的接收方向。收包时用对方的 `Ack` 删我的发送历史，用对方的 `Seq` 推我的接收进度。两者没有数值大小关系。上行很少而下行很多也完全合法。
+
+### 5.2 顺序与回绕
+
+- `Sequence` 从 1 发号，0 代表没有进度。`Current` 在未发号时返回 0。新建连接并重新认证时重置，恢复原会话时保留。
+- `RecvTracker` 只接受 `nextSeq(lastSeq)`。若已收 42，只有 43 能通过。重复 42、跳到 44、收到 0 都报错，原进度保持 42。当前两端对这类错误终止会话，重放已经收到的包会造成实际故障。
+- `uint32` 最大值记作 M，`M−1 → M → 1 → 2`，跳过 0。`nextSeq(0)` 也返回 1。判断先后采用 `int32(a-b) > 0`，适用于彼此距离小于半个序号空间的值。`SeqBetween(x,a,b)` 表示环上的 `(a,b]`。
+- 例如窗口为 `[M,1,2]`，收到 `Ack=M` 后留下 `[1,2]`。用普通整数 `<=` 会误删 `1,2`。初始哨兵 0 与回绕前的 M 有相同的后继，不能单凭后继相同推断存在过相同历史。新协议若无兼容负担，可改用更长的单调编号，或在内部保留轮次并检查真实历史。
+
+### 5.3 SendBuffer 的五个操作
+
+| 操作 | 前置条件和效果 | 成本与注意事项 |
+| --- | --- | --- |
+| `Push(p)` | 拒绝 nil、零序号、满窗口。已有发送历史则要求 `p.Seq == nextSeq(lastSeq)`。成功后追加 | 首项本身允许任意非零值，正常起点由 Sequence 保证。满时不会覆盖最旧项 |
+| `Ack(x)` | 有效新确认移除已确认前缀，更新 `ackSeq` 和 `minSeq` | 当前实现扫描并原地压缩切片，推进一次最坏 O(窗口长度) |
+| `CanResumeFrom(x)` | 判断是否还持有对端接下来需要的完整后缀 | 只查边界，不改变窗口 |
+| `GetUnacked(x)` | 按原顺序取环上晚于 x 的项 | 线性遍历，返回新切片，里面仍是原包指针 |
+| `Clear()` | 重置逻辑长度、`minSeq`、`lastSeq`、`ackSeq` | 用于全新会话。裁短切片可能保留底层数组中的旧指针 |
+
+`MinSeq()` 与 `MaxSeq()` 描述**现存未确认项**。全部确认后两者都为 0，但 `lastSeq` 和 `ackSeq` 仍可能等于 106。若此时对方恢复时报告 105，发送方已经找不到 106，无法接续。
+
+普通 `Ack(x)` 的顺序如下。0 直接忽略。没有发过消息却收到非零确认，或按环形比较超出 `lastSeq`，返回错误。重复或更旧的合法确认不回退状态。其余有效确认会释放相应前缀。这里的上界是最后入缓冲序号，无法证明这些包已经实际写出。
+
+### 5.4 旧 ACK 可以忽略，旧恢复进度为什么必须拒绝
+
+正常收包时，已经处理过 `Ack=100` 又收到 `Ack=99`，只需维持在 100。恢复时若对方说只收到了 99，它要求下一条是 100。若本地已经删除了 100，从 101 开始会造成永久缺口。
+
+`CanResumeFrom(x)` 区分三种历史。
+
+1. 从未发过，只有 `x=0` 合法。
+2. 发过且全部确认，只有 `x=ackSeq` 合法。
+3. 历史非空，要求 `nextSeq(x)` 落在 `[第一条保留的 Seq, nextSeq(最后一条保留的 Seq)]`，按环形顺序，两端均含。右端表示已经追平。
+
+假定没有回绕，本端已确认到 100，保留 `S101…S106`。表格每行独立计算。
+
+| 对端声明 x | 普通 Ack(x) | 恢复能否接续 | 需补发的下行 |
+| ---: | --- | --- | --- |
+| 99 | 旧值，忽略 | 拒绝，缺 S100 | 无法补全 |
+| 100 | 重复，忽略 | 可以 | S101…S106 |
+| 103 | 删除 S101…S103 | 可以 | S104…S106 |
+| 106 | 删除全部 | 可以 | 无 |
+| 107 | 越界错误 | 拒绝 | 不能接受超前进度 |
+
+在这个例子中，先 `CanResumeFrom` 再 `GetUnacked` 才能得出可靠的重放清单。单独 `GetUnacked(99)` 仍能返回 101 到 106，看起来有包可发，却无法交付第一条需要的 100。
+
+**源码入口**　[Sequence](../internal/reliable/sequence.go) · [RecvTracker](../internal/reliable/recv_tracker.go) · [SendBuffer](../internal/reliable/buffer.go) · [环绕及确认测试](../internal/reliable/buffer_test.go#L145)
+
+## 6 两次断线的完整推演
+
+### 6.1 断线前，普通 ACK 落后于实际接收位置
+
+| 端点 | 本端最后入历史 | 本端已知的对方确认 | 仍在本端历史中 | 本端实际连续收到 |
+| --- | --- | --- | --- | --- |
+| Client | C46 | C40 | C41…C46 | S103 |
+| Server | S106 | S100 | S101…S106 | C42 |
+
+一种可行的顺序是服务端先排队 S101…S106，当时只收到 C40。客户端收到 S103 后排了 C43 等新包，服务端只来得及收到先前的 C41、C42。双方各自有 6 个未确认项，但其中一部分早已被对方接收。
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Server 与原 Session
+    Note over C,S: 连接 A 断开，两端保留序号与历史
+    C->>S: 连接 B，RESUME(token, last_ack=103)
+    S->>S: 验证令牌、索引、Disconnected 和下行窗口
+    S->>C: RESUME_ACK(success, server_ack=42)
+    par 下行重放
+        S->>C: S104、S105、S106，头部 Ack=42
+        S->>S: 裁剪至 103，清旧队列，提交 B
+    and 上行重放
+        C->>C: 校验上行窗口，裁剪至 42，清旧队列
+        C->>S: C43、C44、C45、C46，头部 Ack=103
+        C->>C: 提交 B，触发 OnReconnect
+    end
+    Note over C,S: 各自恢复读取，按原序号消费补发包
+    C->>S: 后续 APP 或心跳 Ack=106
+    S->>C: 后续 APP 或心跳 Ack=46
+```
+
+两条恢复字段都取自各自的 `recvTracker.LastSeq()`。客户端报告自己收到的 **S103**，所以服务端从 S104 开始。服务端报告自己收到的 **C42**，所以客户端从 C43 开始。先前的 C41、C42 和 S101…S103 无需再发。若断线期间服务端又接受一个推送 S107，则该轮下行补发延长到 S107，无须改变上行范围。
+
+| 时点 | Client 待确认 | Server 待确认 | 理由 |
+| --- | --- | --- | --- |
+| 原连接断开 | C41…C46 | S101…S106 | 各自只知道已经返回的普通 ACK |
+| 成功交换进度并各自补发写完 | C43…C46 | S104…S106 | 对方只证明已收到 C42 和 S103 |
+| 两端都读完补发，但后续确认尚在路上 | C43…C46 | S104…S106 | 写完、读完均不会自动释放本端发送历史 |
+| 新的累计确认到达双方 | 空 | 空 | 分别确认到 C46 和 S106。后续从 C47 和 S107 继续 |
+
+### 6.2 服务端和客户端的提交次序不同
+
+**服务端**　`handleResume` 解析请求，验证 Token 后通过 ID 找原 Session。`ResumeWithHandshake` 持有 `Session.mu`，校验状态和窗口，切到 `Resuming`。直接在候选连接上写成功响应，然后同步补发原 Seq 的 APP，逐包刷新头部 Ack。全部写完后才 `Ack(clientAck)`、排空残留 `sendCh`、替换连接、更新时间和状态。解锁后执行内部恢复回调，`handleConn` 继续读新连接。
+
+若成功响应已完整写出，后续补发失败会退回 `Disconnected`，不再向同一流写第二个握手结果。若尚未成功写出，当前调用方会尝试回失败响应。新项目要进一步区分“尚未写”和“已经写了一部分”，后者只能关流。
+
+**客户端**　`readLoop` 读失败后同步进入 `repair`，将状态切到 `Disconnected`，关闭并清空旧连接，触发 `OnDisconnect`。拨号后发送 `RESUME`，读到正确的成功响应，在 `sendMu` 内验证上行历史、**先** `Ack(serverAck)`、排空队列，再直接重放，安装候选连接。随后状态切回 `Connected`，更新时间，触发 `OnReconnect`，最后返回原读循环继续读下行。
+
+`OnReconnect` 触发时下行重放可能还在底层缓冲中。若 UI 需要确认背包、房间或战斗状态已经同步，应等待明确的业务版本或同步结束信号。两端没有共同的原子提交点。
+
+### 6.3 刚收到恢复成功，连接又断了
+
+现在换一个分支。连接 B 上双方都已经完成本地提交，服务端只来得及解析 C43，客户端只来得及解析 S104，随后 B 断开，新 ACK 未送达。第三条连接要从哪里开始？
+
+| 恢复次序 | 客户端 `last_ack` | 服务端 `server_ack` | 客户端补上行 | 服务端补下行 |
+| --- | ---: | ---: | --- | --- |
+| A 断后首次恢复 | 103 | 42 | C43…C46 | S104…S106 |
+| B 断后再次恢复 | 104 | 43 | C44…C46 | S105…S106 |
+
+第二次重算后缀，能同时避免把已收的 C43 和 S104 重复交给严格连续的接收器，并保住尚未收到的尾部。若刚写了一部分 C43，服务端没有读到完整帧，`server_ack` 仍为 42，必须从完整的 C43 重新发。重放以**逻辑包**为单位，旧连接上的字节偏移不能跨到新连接。
+
+### 6.4 恢复失败与退出
+
+| 情况 | 当前行为 | 新项目应明确的选择 |
+| --- | --- | --- |
+| 客户端已检测断线，服务端仍认为旧连接在线 | 服务端拒绝，客户端收到显式拒绝即停止修复 | 将暂时仍在线与永久失效区分开，限制重试时间 |
+| Token 过期、实例重启、历史不完整 | 恢复被拒或客户端本地校验失败 | 全新认证并请求业务快照，旧序号不得接到新历史 |
+| 拨号失败、等待响应时断网、客户端补发失败 | 在剩余次数内重试 | 统一时间预算，支持主动取消，加随机抖动 |
+| 服务端成功响应已发，补发中途中断 | 这一侧可退回断线态，另一侧可能已报告重连成功 | 允许再次恢复，重算两个方向的接收位置 |
+| 收到合法踢出通知 | Client 先回调 `OnKickout` 再关闭 | 将收到原因与只读到 EOF 分开记录 |
+
+Go Client 默认最多尝试 10 次，每次拨号前依次等 0.1、0.2、0.5、1、2 秒，以后每次 5 秒。仅等待合计 28.8 秒，另加拨号、握手与写入。`ConnectTimeout` 默认 10 秒，分别用于拨号和握手响应读取，未覆盖整轮恢复。`MaxReconnectTimes=0` 被补为默认值。收到明确的 `success=false` 会返回 `ErrResumeRejected`，库内不会自动重新认证。
+
+**源码入口**　[服务端恢复请求](../internal/server/server.go#L425) · [服务端恢复与补发](../internal/session/session.go#L476) · [客户端恢复与重试](../internal/client/client.go#L487) · [恢复顺序测试](../internal/server/server_test.go#L678)
+
+## 7 实现契约与伪代码
+
+**本节起是新项目建议。** 可以继续使用上述帧头、消息 ID 和两个恢复位置。这里选择有序流、单实例持有会话、严格连续接收、单连接单写入者、按用户有序投递。原 csNet 的收发和恢复行为见第 3 节与第 6 节。以下伪代码省略语言细节，所有状态检查和相应修改都应在同一个所有者或同一临界区内完成。
+
+### 7.1 哪些保留，哪些调整
+
+| 设计点 | 可沿用的思路 | 新项目首版建议 |
+| --- | --- | --- |
+| 接入 | Server 只接管监听和认证，认证后才向应用发布 | 构造时注入回调，启动时再开后台协程。握手连接单独登记，失败必回收 |
+| 会话 | Session 跨连接保留，两张索引统一替换 | 每次成功接入分配本地 `generation`，终态拒绝新请求，销毁通知有唯一出口 |
+| 编解码 | 固定头、长度限制、控制和业务分离 | 发送前检查外层大小和类型。接收先检查 Length 上下限，单帧切片检查长度相等 |
+| 可靠历史 | 双向独立序号、严格接收、累计确认、保留原始包 | 历史存不可变内容，单写协程按游标取包，每次写时构造独立头部 |
+| 接收确认 | 对端根据连续进度清历史 | 建议外层解析成功且交给有界有序队列后才推进。业务持久化仍需业务确认 |
+| 失败处理 | 能补全才接续，有缺口就拒绝 | 区分暂时不可恢复、凭据失效、历史缺失、主动终止，分别决定重试或重新同步 |
+
+首版如果只有 `GameData` 这一种外层 APP，可以用显式 `switch` 解码。只有在多个外层类型确实需要注册时再增加工厂。认证器、传输适配器等已有多种实现的边界适合保留接口。
+
+### 7.2 接口与状态归属
+
+下面列出建议的最小接口语义。方法名可以按语言变化，失败语义要固定。
+
+| 入口 | 输入 | 成功结果 | 失败后的约束 |
+| --- | --- | --- | --- |
+| `Server.Start` | 监听配置、认证器、应用回调 | 所有目标监听器都已就绪 | 关闭本次已建资源，不能留下半启动实例 |
+| `Manager.Install` | 带可信身份的新 Session | 一次完成双索引替换，返回旧 Session 和有序生命周期事件 | 正在停机时拒绝登记，由接入方回收未发布对象 |
+| `Session.Send` | 不可变消息或当场复制的序列化结果 | 服务已经承担继续发送或明确终止会话的责任 | 明确拒绝则不占 Seq，不写入可重放历史 |
+| `Session.Receive` | 连接代次、已拆帧的包 | 更新确认进度，必要时把 APP 交给有序队列 | 过期连接不能改任何进度。过载不能确认未接收的包 |
+| `Session.TryResume` | 候选连接、已验证身份、对方连续接收位置 | 只允许一个有效候选，成功响应先于任何重放 | 失败释放候选，旧会话终态不能回退 |
+| `RequestClose` / `WaitClosed` | 原因、等待时限 | 前者发出取消，后者等待 I/O、协程与必要回调结束 | 处理回调内部只请求关闭，由独立调用者等待 |
+
+为了减少两个队列状态不同步的问题，下面给出一种适合从零实现的安排。保持 csNet 的两个逻辑职责，只在历史中保存每条 APP 的内容，写协程通过合并唤醒信号查找待发项。控制帧可有独立的有界队列。
+
+```text
+Session  在一次会话的整个有效期内保留
+    userID、sessionID、state、lastReceiveAt、disconnectedAt
+    generation、activeConn、candidateID、candidateConn
+    receiveThrough       已经连续交给本地会话队列的对向 APP 位置
+    acknowledgedThrough  对端已确认的本端 APP 位置
+    acceptedThrough      本端已接受进入可靠历史的最后位置
+    attemptedThrough     本端曾开始写出的最高位置，跨连接保留
+    history              (acknowledgedThrough, acceptedThrough] 连续后缀
+    historyBytes         未确认原始内容的总字节数
+
+每次连接单独创建
+    generation、conn、取消信号、读协程、写协程
+    nextToWrite          这条连接上的下一条待写 APP
+    wake                 容量为 1 的唤醒信号，不承载 APP 内容
+    control              有界的 ACK、心跳、最终通知安排
+```
+
+`acceptedThrough`、`attemptedThrough` 和 `acknowledgedThrough` 可以相距很远。离线时接受的 S107 没上过网，对端不能合法地声明已收 S107。先在锁内登记即将写出的序号，再开始 I/O，这样即使对方的 ACK 比写协程的返回通知更早到达，也能正确处理。`attemptedThrough` 只是拒绝明显超前确认的附加上界，不证明已经交付。需要强业务证明时仍依赖业务层。
+
+以下位置比较均按同一方向的历史顺序。兼容 `uint32` 线上编号时，在内部维护连续的逻辑位置，把对端字段映射到有限的有效区间。0 只代表初始无进度。不要跨回绕直接比较大小或相减估算条数。
+
+### 7.3 发送的唯一接受点
+
+```text
+接受发送(message) → 已接受，或明确的拒绝原因
+    在锁外校验参数、序列化外层、检查原始尺寸，取得独立的只读内容
+    持会话锁
+        若已终止或正在停止接收新消息，拒绝
+        若当前消息不允许离线缓存且连接不可用，拒绝
+        若历史条数、历史字节数或全局预算不足，按过载策略拒绝或终止
+        计算下一位置，原子完成追加历史、更新计数和发布位置
+        取当前连接的唤醒通道，离线时可为空
+    解锁
+    若有写协程则非阻塞唤醒，已有信号就合并
+    返回已接受
+```
+
+先做会失败的参数和容量检查，再分配位置。唤醒丢失不能导致丢包，写协程每次醒来都重新检查历史，直到没有待写项。连接接管成功后主动检查一次历史，因此离线期间不需要堆积唤醒信号。取消使用独立信号，避免关闭仍可能被发送方引用的 `wake`。
+
+```text
+单连接写循环(conn, generation) → 正常结束或带原因的失败
+    等待唤醒、控制帧、确认到期或取消
+    循环选取可写项
+        持会话锁
+            若连接已经失效，退出
+            选择应优先发的控制帧，或按 nextToWrite 取历史
+            若没有待写项，结束内层循环
+            取只读载荷引用，构造独立包头，拷入当前 receiveThrough
+            若是 APP，记录尝试写出的最高位置
+        解锁，设置有界写时限，循环写完整帧
+        失败则按 generation 报告断线，退出本连接写循环
+        成功则在锁内复验 generation，推进此连接的 APP 游标
+        发送历史只能由有效对端 ACK 裁剪，写成功不删除历史
+```
+
+这解决了传统队列的一个边界。旧 `sendLoop` 可能已取走 P，还没开始写。恢复逻辑排空通道无法触及它。把任务绑定到创建它的连接，旧写协程只持有旧 Conn，即使迟到也无法把 P 再写到新连接。若保留原来的包队列，也应给每个任务带上所属代次。
+
+### 7.4 接收、ACK 和回调顺序
+
+```text
+收到帧(generation, packet) → 已处理、旧事件或错误原因
+    锁外检查帧结构和方向，必要时解压并解码外层消息
+    持会话锁
+        核对当前连接和 generation，失效则丢弃结果
+        检查对方 ACK 是否落在可接受的历史范围内
+        APP 还要校验 Seq 是否紧接 receiveThrough
+        若判定协议错误，按本次连接身份结束处理
+        处理有效累计 ACK，释放确认前缀和字节预算
+        APP 尝试非阻塞交给本会话的有界有序队列
+            若队列已满，不推进本条接收位置，进入明确的过载处理
+            成功才推进 receiveThrough，标记 ACK 待发送
+        合法心跳请求安排一次响应，纯 ACK 无须对它再发 ACK
+        更新合法收包时间
+    解锁，业务消费者按顺序处理已接收消息
+```
+
+这一定义把网络 ACK 放在本进程已经接管消息之后。该队列也要跨连接保留，不能在换连接时清掉，或让新读协程越过旧回调。队列满时可在受限时间内暂停读取并等待容量，或关闭当前流让对方随后补发。如果丢掉本条却继续消费下一序号，严格连续校验将立刻失败。
+
+建议优先在出站 APP 和心跳上捎带 ACK。若一直没有反向流量，在累计条数达到阈值或最早未确认接收已等待到上限时，由同一写协程发一个纯 ACK。取较早触发者，发送成功后只清除本次已覆盖的进度。纯 ACK 不进入历史、不占 Seq、不触发 ACK 回送。当前 Go 版本已有接收分支，新增主动发送仍应做互操作测试。
+
+### 7.5 谁能断开或关闭当前连接
+
+```text
+处理连接失败(failedGeneration, cause) → 是否改变了状态
+    持会话锁
+        若状态并非 Connected，或 failedGeneration != generation，返回未改变
+        取走当前 Conn，清空活动引用
+        记录断开时刻，切到 Disconnected，取消本代读写
+    解锁，只关闭取走的 Conn，记录原因
+    返回已改变
+```
+
+同样的检查要覆盖旧连接读到的有效包、协议错误、写失败、读超时以及已经排入队的定时事件。仅在锁外比较一次 `conn == currentConn` 仍留有切换间隙。定时清理还要复验对应的 `lastReceiveAt` 或 `disconnectedAt`，否则早先做出的过期决定可以关闭刚恢复的会话。
+
+Manager 扫描时可以先在短锁内取得对象快照，随后由各 Session 自己复核并转换状态。最终删除索引时再确认索引仍指向目标 Session。同一账号的替换和生命周期通知可按用户排队，在索引提交时确定事件顺序，锁外由一个消费者发布。这样能防止旧 `OnSessionNew` 晚到覆盖新对象，同时避免在全局锁内等业务 I/O。
+
+### 7.6 恢复时允许两端同时读写
+
+当前实现成功响应之后，双方都可能先同步写完自己的全部重放，再返回读循环。如果上下行积压都大于可用的传输缓冲，双方可能互相等待对方读取。服务端有握手 deadline，结果可能是恢复超时。此处是根据控制流推导的风险，未用真实大积压链路复现。
+
+新项目可以在成功响应写完后就启动新连接的正常读写，让写协程先从可靠历史的正确位置开始。这样需要改变当前“同步写完所有补发才提交”的本地语义。保持线上顺序不变，测试应覆盖两端不同版本交叉连接的情况。
+
+| 阶段 | 持有会话锁时决定什么 | 锁外完成什么 | 失败如何处理 |
+| --- | --- | --- | --- |
+| 准备 | 复核身份、状态、实际断线时长、历史范围。登记唯一的候选 ID，冻结旧连接权限，保存上行接收位置 | 验证令牌等耗时操作应在进入临界区前完成 | 没有有效候选就不碰旧状态 |
+| 响应 | 候选只允许握手流程写入，普通写协程无权接触 | 设有界时限并写 `RESUME_ACK`，确保它是第一帧 | 失败关闭候选，仅同一个仍有效的候选可回到断线态 |
+| 提交 | 复验候选 ID、终态、超时与窗口。裁剪已确认前缀，设 `nextToWrite=next(peerReceived)`，安装新连接和代次 | 完成 deadline 交接，启动或放行专属读写协程 | 已被关闭或顶号时丢弃候选，绝不复活旧会话 |
+| 补发与新发 | 每次按 `nextToWrite` 取项。恢复期间新接受的 APP 只能追加到同一历史末尾 | 新连接边读边写，老消息自然排在新消息前面 | 再断线按当前接收位置重算，保留全部未确认历史 |
+
+客户端在读到成功响应后做对称的窗口校验与游标初始化。任何一侧都不能把“我写完恢复响应”当作“对方一定完成接管”。如果应用需要知道何时追完历史，在准备时记录历史末号，另设本地追平事件或业务状态版本，不能用 `OnReconnect` 代替。准备期间允许新消息的前提是同一历史仍有条数和字节预算，且收到旧连接事件不会推进接收进度。
+
+### 7.7 关闭、最终通知和故障分类
+
+建议把 `Kickout` 交给同一连接的写协程。停止接受新 APP，决定未发送普通包的去留，设置**未来的**短写截止时间，在完整帧边界尝试最后通知。若当前帧已部分写入且无法写完，直接关闭。保留发送错误，无论通知是否成功都要终止目标会话。若业务要求对端确认已看到原因，需要专门的响应协议。
+
+停机应有明确的完成条件。先阻止新接入和新会话提交，关闭监听器并取消所有握手、退避、拨号和候选连接，再通知已登记 Session 退出。是否排空已有 APP、等业务队列或只做尽力通知，应由产品明确并设置总时限。最后等待所有接入、读写、清理和必要回调结束，核对活动连接、候选、会话索引及协程计数。停止过程中所有迟到的成功回调都必须复验资格。
+
+| 建议错误类别 | 对本次 Send 或会话的含义 | 上层处理 |
+| --- | --- | --- |
+| 参数错误、原始包过长 | 未接受，未发号 | 修正或拆分业务输入 |
+| 本地过载 | 明确未接受，或显式终止整个会话 | 按业务价值限流、合并、重新拉取或退出 |
+| 网络读写失败 | 断开当前代次，已接受历史仍在 | 在恢复时限内重连 |
+| 原连接仍活跃、恢复候选忙 | 本次接入暂时失败 | 带抖动短暂退避，限制总等待 |
+| Token 失效、原会话丢失、历史缺口 | 原流不可接续 | 重新认证、重新绑定、同步业务状态 |
+| 非法序号、非法帧或方向 | 对当前有效连接执行终止策略 | 记录分类和会话信息，避免无限重连 |
+| 主动退出、踢出、停机 | 不再接受新消息或恢复 | 清理资源并给应用单次终止事件 |
+
+现有 `SessionResumeAck` 只用 `success` 和文本 `reason` 描述拒绝。要让客户端区分“稍后重试”和“需要重新认证”，建议增加稳定的原因枚举并约定未知值回退行为。该项涉及协议兼容，应按稳定的枚举值做决策，避免让错误文本控制客户端行为。
+
+## 8 容量与背压
+
+### 8.1 先看单个方向能保留多久
+
+令 `W` 是历史条数上限，`B` 是新项目配置的原始载荷字节上限，`n₀` 和 `b₀` 是开始时未确认的条数与字节数。`r` 是每秒新接受的可靠 APP 条数，`v` 是每秒对应的序列化字节数。假设这段时间内没有任何新 ACK。
+
+```text
+T 秒内需要的条数       n₀ + ceil(r × T)
+T 秒内需要的载荷字节   b₀ + v × T
+条数预算能支撑的时间   (W − n₀) / r
+字节预算能支撑的时间   (B − b₀) / v
+```
+
+按恒定速率估算时，使用两个时限中较短的一个。速率为 0 时对应维度不再增长。实际到达有突发和大包，还要给短时峰值、断线检测、拨号、重放和下一次 ACK 到达留余量。`T` 应从**最后一次推进确认后**开始算，通常早于服务端把状态改成 `Disconnected` 的时刻。上行和下行分别计算。
+
+沿用第 6 节下行 6 条未确认，假设持续产生 20 条可靠推送/秒，每条序列化后 512 字节，窗口为 1,000 条。仅看下行，忽略其他开销。
+
+| 无新确认的时长 | 若全部保留所需条数 | 所需原始载荷 | 按现有窗口能否容纳 |
+| ---: | ---: | ---: | --- |
+| 0 秒 | 6 | 3 KiB | 可以 |
+| 5 秒 | 106 | 53 KiB | 可以 |
+| 30 秒 | 606 | 303 KiB | 可以 |
+| 49.7 秒 | 1,000 | 500 KiB | 已满，下一条会溢出 |
+| 50 秒 | 1,006 | 503 KiB | 无法容纳，当前服务端会在第 1,001 条时关闭 |
+| 300 秒 | 6,006 | 3,003 KiB | 必须改变流量、容量或恢复目标 |
+
+如果再设每会话 256 KiB 的原始载荷上限，同样 512 字节每条只能容纳 512 条，约 `(512−6)/20 = 25.3` 秒就用完。**配置 300 秒保留期，只能决定何时因断开时间过长而关闭。** 有效的恢复时间还会被 Token 剩余寿命、两端窗口及实际重试策略缩短。
+
+即使一直在线，单向高频推送也可能填满窗口。例如每秒 250 条下行、只有每 5 秒一次反向心跳，恰好在心跳刚过时开始推送，下一次确认前就可能积累约 1,250 条。应按确认间隔设计窗口，或引入延迟上限更短的纯 ACK。单纯增加写通道长度无法解决这个问题。
+
+### 8.2 预留内存与载荷内存分开计算
+
+当前 `NewSendBuffer` 预分配 `cap=1,000` 的切片，`sendCh` 预分配 2,000 个包指针位置。在本机 Go 1.24.10、darwin/arm64 下，`BufferItem` 大小为 16 字节，指针大小为 8 字节。只计算两块存储区的元素空间。
+
+```text
+单个 Session      1,000 × 16 + 2,000 × 8 = 32,000 B = 31.25 KiB
+10,000 个 Session                            约 305.18 MiB
+100,000 个 Session                           约 2.98 GiB
+```
+
+这里没有计算分配器取整、Session 对象、Packet 对象、协程栈、日志、索引、TLS/KCP/WS 内部状态、内核缓冲和真实载荷。连接断开但 Session 尚未销毁时，这些会话级开销继续存在。估算值不能直接当作进程常驻内存。
+
+如果有 10,000 个会话同时积压 606 条、每条 512 字节，**只算有效载荷**还需要约 2.89 GiB。单会话 1,000 条都接近 65,524 字节时，单载荷合计约 62.49 MiB。因此新项目建议同时设条数、字节数及实例总量限制，并测量空闲、正常、集中掉线和恢复峰值四种场景。
+
+按需分配历史、缩小唤醒队列、用环形缓冲替代每次 ACK 扫描都可以降低部分成本。先测真实分布，再决定数据结构。重用数组时要清空已释放项的引用，池化载荷要等所有在途写入结束。不要把一个 Packet 同时在通道和历史中的两个引用重复计为两份载荷。
+
+### 8.3 产品策略先于扩容
+
+| 消息类别 | 示例 | 断线时的建议 | 需要遵守的顺序 |
+| --- | --- | --- | --- |
+| 不可重复的业务操作 | 扣款、领奖、创建订单 | 业务请求号、结果查询、幂等事务。网络历史只解决短时补发 | 同一意图的业务请求号保持不变 |
+| 必须按序消费的增量 | 背包增减、房间事件 | 有界历史，超界后重新拉快照 | 已进入序列的历史不得就地丢弃或覆盖 |
+| 只关心最新值的状态 | 坐标、在线列表、进度 | 在发号前合并，或独立状态流，恢复时取最新版本 | 用版本防止旧更新覆盖新状态 |
+| 过时即无效的提示 | 动画提示、短期特效 | 过期则在进入可靠序列前丢弃，或在独立通道传输 | 不能在同一严格连续序列中任意跳号 |
+| 控制消息 | 心跳、纯 ACK、踢出 | 有界优先发送，心跳可合并，最终通知有截止时间 | 不消耗 APP 序号，整帧写入仍需串行 |
+
+当前 csNet 的所有 APP 共用同一可靠序列。若新项目要删掉积压位置更新，必须在分配 Seq **之前**合并，或设计单独的流和版本。如果已经发号的 S104 被直接丢掉，接收方下一次读到 S105 就会报告协议错误。
+
+## 9 业务与部署
+
+### 9.1 Gate 如何使用 Session
+
+在本仓库，网络层认证得到可信 `userID`，业务 `Login` 决定 Game 和角色。以下是现有使用方式，也是拆分网络服务时需要保留的行为。
+
+| 时点 | 网络层事件 | Gate 的动作 |
+| --- | --- | --- |
+| 新认证 | `OnSessionNew` | 登记用户与当前 Session。此时可以还没有角色 |
+| 客户端发业务包 | `OnGameData` | 复验当前 `sessionID`，只根据共享业务协议的类型和 C2S 方向校验。合法 payload 原样转发，非法类型走协议错误踢出 |
+| 还没有绑定 Game | 消息进入 Gate | 从 `server.game_ids` 轮询选择完整 Game ID。Gate 自身 `server.id` 作为 Gate ID 随请求传递 |
+| Game 调用 `BindUser` | 网络会话身份不变 | 通过 Gate ID 定位 Gate。先建新 `role_id` 订阅，再提交 `server_id / role_id` 和反向索引，最后取消旧订阅 |
+| 绑定后继续通信 | 同一 Session | 上行按绑定的 Game ID 定向。下行按 `role_id` 找回当前 Session 后 `Send` |
+| 暂时掉线 | `Disconnected` | 保留 Game 绑定与角色订阅，已绑定用户继续 Tick，角色推送仍可进入可靠历史 |
+| 成功恢复 | 同一 Session 换 Conn | 不重新建 Session，不要求额外 Login，按原绑定继续收发 |
+| 最终销毁 | `OnSessionDestroyed` | 确认仍为当前 `sessionID` 才清理。已绑定时尽力发布一次 Logout 并取消角色订阅，避免旧事件误删新状态 |
+
+网络心跳回答“对端最近是否还在通信”。业务 Tick 回答“这个角色是否仍处于逻辑在线期”。两者必须各自决定终止时刻。当前客户端主动 `Close` 不发送专用用户退出帧，服务端通常先按断线处理。若产品要求点退出立即结束在线计时，需要单独定义显式退出及服务端确认，并约定退出响应丢失时如何查询状态。
+
+**源码入口**　[Gate 生命周期和转发](../../gate/internal/biz/gate.go#L159) · [业务协议校验](../../gate/internal/biz/protocol.go#L81) · [按会话复验 Tick](../../gate/internal/biz/lifecycle.go#L20) · [断线、恢复与 Logout 集成用例](../../gate/integration/e2e_test.go#L741)
+
+### 9.2 业务请求结果未知时怎么做
+
+回到开头的玩家查询。另设一个与第 6 节收包顺序不同的例子。若查询请求是 C42，服务端在恢复时报告 `server_ack=42`，则客户端无需重发 C42。若响应已作为 S104 进入服务端历史，而客户端报告 `last_ack=103`，服务端会补发 S104。若 Gate 在收到 C42 后向 Game 转发失败，可能根本没有 S104。这两种情况对网络 ACK 而言完全一样。
+
+新项目可以按操作性质处理。
+
+1. **查询**。超时后重新发起读请求，使用请求号关联响应，必要时只接受更新的业务版本。
+2. **修改状态**。客户端首次发起时生成稳定的 `requestID`，超时重试沿用同一 ID。服务端按可信用户、操作类型和请求 ID 查重，校验同一个 ID 的输入一致。业务变更和结果记录在同一次原子提交中生效。重复操作返回已保存结果，避免先查后写的并发空隙。
+3. **连续增量**。业务状态另有 `version`。客户端缺失前置版本时先拉快照，再从快照版本之后接收增量。全新会话从 1 重新发号，业务版本可以继续增长。
+4. **恢复失败**。先停止消费旧会话的回调，重新认证、登录和绑定，再同步快照、查询结果未知的操作。不要把旧发送历史无条件搬进新 Session。
+
+这些机制是业务设计选项。当前 `GameData` 只有类型和字节载荷，没有通用的业务请求号或结果账本。
+
+### 9.3 不同产品需求如何改变方案
+
+| 产品目标 | 首选做法 | 相应成本或限制 |
+| --- | --- | --- |
+| 短暂切网，原实例仍活着 | 会话粘性路由，回原实例执行双向 Resume | 需要让负载均衡能定位原实例，不能只靠源 IP。进程丢失时回退重新登录 |
+| 扩缩容和发布期间允许重登录 | 旧实例停止接收全新 AUTH，保留有限期 RESUME。过期后客户端重建业务状态 | 分开设计新接入和已有会话排空，客户端要能处理永久拒绝 |
+| 进程故障后仍要求接续原消息流 | 保存身份、所有权版本、双向位置、未确认内容以及已接管未处理的入站状态。切换前让旧所有者失效 | 仅共享 Token 密钥或用户到实例映射无法补齐历史。要定义一致性、写入开销和故障切换流程 |
+| 多端同时在线 | 将单个用户索引改为用户到多个设备会话，按设备或登录槽执行替换 | 明确推送发给哪几端、谁能操作角色、哪一端退出才算离线 |
+| 只需最新状态 | 使用快照加版本，在发号前合并无须逐条交付的更新 | 消费者要能跳过已过时的状态版本 |
+| 需要低时延无序数据报 | 独立设计丢包、乱序、重复与过期策略，可靠指令仍走有序流 | 当前 `RecvTracker` 对缺号直接报错，不能直接接入乱序数据报 |
+
+建议使用带身份验证的加密传输保护认证材料和恢复令牌，保留证书校验。Token 包含签名，内部字段仍可读。日志避免打印 Token、原始认证载荷和业务敏感内容。长时间在线的会话需要有凭据续期或重新认证策略。恢复时还应校验用户、实例和当前登录归属，并限制每实例未认证连接数、握手并发和单用户候选数。
+
+### 9.4 日志和指标怎样回答故障问题
+
+当前统计的 `sendPkts` 在正常 APP 入队后增加，`recvPkts` 在 APP 外层解码后、业务回调前增加。同步重放不走普通发送计数。`lost` 是读包错误数，可能包括格式错误或主动关闭造成的读失败。`Total` 是当前索引对象数，可能含恢复中和待清理终态。重复登录直接从 Server 通知销毁，绕过 Manager 的 `destroyed` 计数路径。
+
+| 线上现象 | 推荐观察 | 可以区分的情况 |
+| --- | --- | --- |
+| 收到“发送成功”却没有结果 | APP 接受数、完整写出数、确认推进数、业务投递数、处理结果数 | 卡在队列、传输、对端接收还是业务处理 |
+| 一批人同时重连失败 | 从掉线到发现的耗时、拨号耗时、拒绝原因、原实例命中率、凭据剩余寿命 | 原连接未过期、路由错误、历史缺口、Token 到期 |
+| 成功恢复后立刻再次掉线 | 会话 ID、连接代次、断线原因、触发事件所属代次、候选提交结果 | 旧连接迟到、补发超时、序号不连续 |
+| 内存增长 | 在线与断线保留数、每方向未确认条数与字节、最老未确认年龄、控制队列深度 | 会话数量过多、ACK 太慢、持续推送、释放后仍有引用 |
+| 心跳超时集中出现 | 读循环间隔、业务回调耗时、写阻塞耗时、清理扫描耗时 | 网络异常与本地业务阻塞 |
+
+建议把会话 ID 和连接代次放在可检索日志中，聚合指标按有限的方向、状态、错误类别分组。不要把每个用户或请求编号变成指标标签。
+
+## 10 实验与验收清单
+
+### 10.1 当前实现的核对结果
+
+以下命令在 `csNet/` 目录执行，使用 Go 1.24.10、darwin/arm64。验证范围是网络库相关包。本文没有修改运行代码，也没有把测试失败改成成功预期。
+
+```bash
+go test -count=1 ./internal/codec ./internal/reliable ./internal/session ./internal/server ./internal/client
+go test -race -count=1 ./internal/codec ./internal/reliable ./internal/session ./internal/client
+go test -race -count=1 -run '^TestNewServerAcceptsPartialConfig$' ./serverimpl
+```
+
+| 检查 | 本次观察 | 设计含义 |
+| --- | --- | --- |
+| 第一条命令 | 五个包通过，包括本机监听相关测试 | 确认主要路径与当前测试一致 |
+| 第二条命令 | 四个包通过 | 只覆盖该命令实际执行的并发路径 |
+| 第三条命令 | 竞态检测失败。`Manager.cleanup` 读取销毁回调与 `OnSessionDestroyed` 写入冲突 | 后台循环启动前完成回调装配。只在 `Server.Start` 前注册应用回调仍不足以解决内部初始化顺序 |
+
+另用临时 Go 测试覆盖文件运行了三轮定向实验。实验未加入仓库测试集，下面给出输入、时序和观测，便于在新项目独立复写。故障复现说明相应的时序确实可能发生，未测量真实网络中的发生频率。
+
+| 实验 | 操作 | 结果 |
+| --- | --- | --- |
+| 字节向量 | 用第 4 节三组消息编码，比较十六进制，再交给 `ReadPacket` | 三组分别为 31、18、20 字节，字段往返一致 |
+| 两端窗口 | 分别压入 1…46 与 1…106，累计确认 40 与 100，逐一尝试 39…47 与 99…107 | 可接续区间分别为 40…46 和 100…106。报告 42 和 103 后保留 C43…C46 与 S104…S106 |
+| 旧连接迟到的 EOF | 用通道卡住 `readLoop(A)` 的 `Read`，调用 `Disconnect`，空窗口下在 B 完成 Session 接管，确认 B 活跃后才让 A 返回 EOF | 三轮均观察到 B 被关、Session 再次断线。`readLoop` 当前直接调用不带连接身份的 `Disconnect` |
+| 最终通知 | 用 `net.Pipe` 建立读写对，读取端等待第一帧，另一端调用 `Session.Kickout` | 三轮均为 `Kickout` 返回 `nil`，对端读到 EOF。当前实现把写截止时间设为当前时刻，且忽略写错误。此实验使用内存管道 |
+
+以上结果不包含完整的 Gate、NATS、Game、MongoDB、Redis 链路，也不表示 Unity 已与当前 Go 端互通。批量重连的双向写等待、停机与握手交错、写协程已出队任务重复发送等情形，仍需专门的压力或时序测试。
+
+**定位入口**　[启动清理循环](../internal/session/manager.go#L83) · [写入回调](../internal/session/manager.go#L98) · [读取回调](../internal/session/manager.go#L215) · [旧读循环](../internal/server/server.go#L508) · [断线处理](../internal/session/session.go#L310) · [踢出](../internal/session/session.go#L171)
+
+### 10.2 新项目的回归用例
+
+表中最后一列是建议验收结果，包括现实现尚未满足的目标。并发用例优先用通道、屏障或可控时钟安排时序。检查状态、实际线上字节、业务回调次数和资源归属，单跑竞态检测发现不了全部错误。
+
+| 编号 | 输入或故障注入 | 应当观察到的结果 |
+| --- | --- | --- |
+| S1 | 认证失败、认证器超时、成功响应写失败 | 老会话不被顶掉，临时对象不泄漏，无新建和销毁事件 |
+| S2 | 同一用户两个登录交错，延迟第一次新建通知 | 两张索引与业务层最终一致，旧通知无法覆盖新登录 |
+| S3 | 阻塞握手同时停机，随后放行认证器 | 无迟到登记，无悬挂连接，所有已启动协程按时退出 |
+| S4 | 第二个监听器启动失败 | 第一个监听器和已启动的后台循环均被回收 |
+| L1 | 收包超时后多次重复断线，重连超时前恢复 | 断开起点不刷新，`sessionID` 不变，不重复触发新建 |
+| L2 | A 的 EOF、写失败、完整旧包或协议错误在 B 提交后返回 | B 仍可继续收发，窗口和回调只受 B 影响 |
+| L3 | 清理扫描选中候选后发生合法收包或恢复 | 执行超时动作前复验，旧决定失效 |
+| L4 | 旧任务已出队，恢复补发后才准许它继续 | 新连接只出现一次该 Seq，可靠历史内容未被并发改写 |
+| C1 | 第 4 节向量逐字节读、连续两帧拼接读，Writer 短写或零进展 | 帧边界准确，零进展返回错误，后续包不插入半帧 |
+| C2 | Length 取 11、12、65,536、65,537，原始载荷取 65,524、65,525 | 上下限清晰，超长拒绝发生在分配大块内存或发号之前 |
+| C3 | 保留位、压缩控制帧、解压声明超界、损坏块、实际长度不符 | 拒绝非法输入，压缩关闭的一端仍可接收合法压缩 APP |
+| R1 | 接收重复、跳号、0、跨最大号回绕 | 只接受紧邻后继，拒绝时接收进度不变 |
+| R2 | 重复 ACK、旧 ACK、超前 ACK、从未发送、历史已全部释放 | 确认不倒退，窗口不误删，普通确认和恢复校验各自正确 |
+| R3 | 第 6 节两次断线，另测响应后只收到半帧 | 新连接第一帧是恢复响应。每端只补缺失的完整后缀 |
+| R4 | 恢复中插入新推送、接着再次断线 | 新包排在历史之后，全部保留项无空洞，重放仍用原号 |
+| R5 | 两端积压均超过连接可立即写入的容量 | 双方能够持续读取，或在明确时限内失败并释放候选 |
+| B1 | 只发下行、反向只有心跳，再逐步提高消息率 | 确认时延与未确认年龄可见，先触发规定的背压策略 |
+| B2 | 已关闭发送、满条数、满字节、超长消息 | 明确拒绝不会消耗下一序号，后续恢复也看不到被拒消息 |
+| G1 | 临时掉线、离线推送、恢复、最终过期 | 保留绑定和 Tick，补回推送，无二次 Login，当前会话最终只尝试一次 Logout |
+| G2 | 业务提交后响应丢失，再用原请求号重试 | 业务变更一次，返回同一结果，跨新会话仍有效 |
+
+可以直接对照本仓库的 [Server 用例](../internal/server/server_test.go)、[Session 状态用例](../internal/session/state_test.go)、[Manager 用例](../internal/session/manager_test.go)、[队列用例](../internal/session/send_queue_test.go)、[Codec 边界](../internal/codec/packet_test.go)、[压缩用例](../internal/codec/packet_codec_test.go)、[Reliable 窗口](../internal/reliable/buffer_test.go) 与 [Go Client 用例](../internal/client/client_test.go)。部分用例固定了历史行为，例如 `Closed` 后仍能缓存，迁移时应按新契约重新判断预期。
+
+### 10.3 建议实施顺序
+
+1. **先跑通一条有序流。** 只接一个传输适配器，固定三组字节向量，跑通认证、同一连接的收发和有界关闭。验收 S1、S3、C1 至 C3。
+2. **把两端窗口做成可单测的状态。** 不依赖 socket，验证连续发号、累计确认、回绕、历史不足和拒绝无副作用。验收 R1、R2、B2。
+3. **接入换连接和双向恢复。** 引入代次、候选身份和唯一写入者。用可控连接测试断线、顶号、重放失败、再次断线和停机。验收 S2、S4、L1 至 L4、R3 至 R5。
+4. **连接业务与部署。** 确定临时离线、主动退出、原实例路由、重新认证、状态快照和幂等结果。验收 G1、G2。
+5. **用实际流量定参数。** 观察高分位确认间隔、推送速度、原始包长、并发离线人数及恢复流量。验证 B1，检查条数、字节及总内存预算，再决定其他传输、压缩、池化或窗口结构。
+
+评审时先让团队说明三个具体问题。一个包在什么时刻可以从历史删除？旧连接晚到的任何事件能否影响新连接？恢复不了时，玩家如何知道上一笔操作的最终结果？这三项分别决定可靠窗口、并发状态机和业务恢复设计。
