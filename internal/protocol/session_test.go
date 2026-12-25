@@ -257,7 +257,6 @@ func TestReceiveCommitsOnlyAfterDelivery(t *testing.T) {
 
 func TestSendRejectAndHeartbeat(t *testing.T) {
 	cfg := config()
-	cfg.Limits.SendBytes = 4
 	cfg.Limits.SendMessages = 2
 	cfg.MaxPlain = 5
 	conn := pipe{out: make(chan []byte, 4)}
@@ -269,11 +268,11 @@ func TestSendRejectAndHeartbeat(t *testing.T) {
 	if err := s.Send(ctx, []byte("ok")); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Send(ctx, []byte("x")); !errors.Is(err, session.ErrWouldBlock) {
+	if err := s.Send(ctx, []byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Send(ctx, nil); err != nil {
-		t.Fatal(err)
+	if got := s.Stats().SendBufBytes; got != 7 {
+		t.Fatalf("buffered bytes = %d, want 7", got)
 	}
 	if err := s.Send(ctx, nil); !errors.Is(err, session.ErrWouldBlock) {
 		t.Fatal(err)

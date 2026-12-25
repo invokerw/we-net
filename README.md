@@ -73,15 +73,15 @@ if err != nil { return err }
 | 参数 | 默认值 | 含义 |
 | --- | ---: | --- |
 | `MaxPlain` | 8 KiB | 序列化后、压缩前的整条 `GameData` 大小 |
-| `SendMessages` / `SendBytes` | 64 条 / 512 KiB | 每端每会话未确认的发送历史，同时受两个上限约束 |
+| `SendMessages` | 64 条 | 每端每会话最多保留的未确认消息条数，含离线期间入队的消息 |
 | `ReceiveMessages` | 64 | 有序回调队列容量，含断线与恢复事件 |
 | `HeartbeatInterval` / `HeartbeatTimeout` | 1 秒 / 5 秒 | 客户端请求间隔和两端收包超时 |
 | `GracePeriod` | 120 秒 | 从首次断开起的恢复期限，0 禁用恢复 |
 | `HandshakeTimeout` / `Handshakes` | 10 秒 / 256 | 服务端单次握手时限和总并发上限 |
 
-历史满返回 `session.ErrWouldBlock`，单包超限返回 `session.ErrTooLarge`。两种拒绝都不消耗序号。接收队列满时以 `session.ReceiveQueueFull` 结束会话。`s.(session.Diagnostics).Stats()` 可查看收发计数、连接代次、未确认字节数和最老未确认消息的年龄。
+发送历史使用固定容量的环形缓冲区，收到累计 ACK 后复用已确认的槽位。缓冲区满时返回 `session.ErrWouldBlock`，保留全部未确认消息。单包超限返回 `session.ErrTooLarge`。两种拒绝都不消耗序号。接收队列满时以 `session.ReceiveQueueFull` 结束会话。
 
-发送预算按会话独立计算。服务端限制同时握手的连接数，未限制整个实例的历史总字节数。部署时需把在线会话和仍处在恢复期的离线会话一起计入容量估算。
+`s.(session.Diagnostics).Stats()` 可查看收发计数、连接代次和最老未确认消息的年龄。`SendBufBytes` 仅统计未确认载荷的总字节数。每个会话单向最多保留 `SendMessages × MaxPlain` 字节的序列化载荷，默认值为 512 KiB。估算实例内存时还需计入环形数组本身，以及仍处在恢复期的离线会话。
 
 [协议定义](proto/message.proto) 使用 16 字节大端帧头和 Protobuf 消息体。编解码器支持最长 65,524 字节的原始载荷。每个 `transport.Link` 记录携带一帧，受 65,535 字节记录上限约束，明文 `MaxPlain` 最多 65,519 字节，开启记录加密后最多 65,503 字节。TCP 和 KCP 记录另有两字节长度前缀，WS 和 WSS 使用二进制消息。
 

@@ -38,19 +38,18 @@ type KickoutError struct{ Notify *pb.KickoutNotify }
 
 func (e *KickoutError) Error() string { return "session: kicked out: " + e.Notify.Reason.String() }
 
-// Limits 中的发送预算包括离线新消息和已写出但对端尚未确认的消息。
+// Limits 按消息条数限制每个会话的发送历史和接收队列。
 type Limits struct {
-	SendMessages    int
-	SendBytes       int
-	ReceiveMessages int
+	SendMessages    int // 未确认消息条数上限，包含离线期间入队的消息
+	ReceiveMessages int // 有序回调队列容量，包含断线和恢复事件
 }
 
 func DefaultLimits() Limits {
-	return Limits{SendMessages: 64, SendBytes: 512 << 10, ReceiveMessages: 64}
+	return Limits{SendMessages: 64, ReceiveMessages: 64}
 }
 
 func (l Limits) Validate() error {
-	if l.SendMessages < 1 || l.SendMessages > math.MaxInt32 || l.SendBytes < 1 || l.ReceiveMessages < 1 {
+	if l.SendMessages < 1 || l.SendMessages > math.MaxInt32 || l.ReceiveMessages < 1 {
 		return errors.New("session: invalid queue limits")
 	}
 	return nil

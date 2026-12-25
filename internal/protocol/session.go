@@ -82,7 +82,7 @@ func New(cfg Config) *Session {
 		events:   make(chan event, cfg.Limits.ReceiveMessages),
 		detached: make(chan struct{}, 1),
 		codec:    codec.NewPacketCodec(codec.CompressionConfig{Enabled: cfg.Compression}),
-		history:  reliable.NewSendBuffer(cfg.Limits.SendMessages, cfg.Limits.SendBytes),
+		history:  reliable.NewSendBuffer(cfg.Limits.SendMessages),
 	}
 }
 
