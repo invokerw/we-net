@@ -3,6 +3,8 @@ package secure
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -33,7 +35,7 @@ var (
 // 收发两个方向使用不同的 nonce 前缀，并分别对记录计数。
 type Conn struct {
 	link   RecordLink
-	aes    *AESCipher
+	aead   cipher.AEAD
 	tx, rx direction
 	closed atomic.Bool
 }
@@ -43,12 +45,20 @@ type direction struct {
 	nonce   [nonceSize]byte // 按顺序拼接方向标识和计数器
 }
 
-func newConn(link RecordLink, serverKey []byte, client bool) (*Conn, error) {
-	aesCipher, err := NewAESCipher(serverKey)
+func newGCM(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
 	}
-	c := &Conn{link: link, aes: aesCipher}
+	return cipher.NewGCM(block)
+}
+
+func newConn(link RecordLink, serverKey []byte, client bool) (*Conn, error) {
+	aead, err := newGCM(serverKey)
+	if err != nil {
+		return nil, err
+	}
+	c := &Conn{link: link, aead: aead}
 	up, down := &c.tx, &c.rx
 	if !client {
 		up, down = down, up
@@ -89,7 +99,7 @@ func (c *Conn) WriteRecord(ctx context.Context, frame []byte) (err error) {
 	if err != nil {
 		return err
 	}
-	record := c.aes.Encrypt(nil, nonce, frame, nil)
+	record := c.aead.Seal(nil, nonce, frame, nil)
 	return c.link.WriteRecord(ctx, record)
 }
 
@@ -116,7 +126,7 @@ func (c *Conn) ReadRecord(ctx context.Context) (_ []byte, err error) {
 	if len(record) < tagSize || len(record) > maxRecordSize {
 		return nil, ErrAuthentication
 	}
-	frame, err := c.aes.Decrypt(record[:0], nonce, record, nil)
+	frame, err := c.aead.Open(record[:0], nonce, record, nil)
 	if err != nil {
 		return nil, ErrAuthentication
 	}

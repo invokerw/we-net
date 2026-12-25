@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -142,9 +143,92 @@ func TestCloseDuringResume(t *testing.T) {
 	}
 }
 
+func TestWaitClosedIncludesResumeReply(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, b := start(t, config(), pipe{})
+		s.failed(b, io.EOF)
+		release := make(chan struct{})
+		result := make(chan error, 1)
+		go func() {
+			result <- s.Resume(t.Context(), pipe{}, 0, func(uint32) error {
+				<-release
+				return io.ErrClosedPipe
+			})
+		}()
+		synctest.Wait()
+		s.RequestClose()
+		synctest.Wait()
+		select {
+		case <-s.Done():
+			t.Error("session closed while candidate was still writing RESUME_ACK")
+		default:
+		}
+		close(release)
+		if err := <-result; !errors.Is(err, session.SessionGone) {
+			t.Fatal(err)
+		}
+	})
+}
+
+// 模拟旧连接已经取走了 APP，直到新连接重放成功后才返回写结果。
+type delayedWrite struct {
+	pipe
+	release chan struct{}
+}
+
+func (d delayedWrite) WriteRecord(context.Context, []byte) error {
+	<-d.release
+	return nil
+}
+
+func TestLateWriteAfterReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := config()
+		cfg.Grace = time.Second
+		old := delayedWrite{release: make(chan struct{})}
+		s, b := start(t, cfg, old)
+		if err := s.Send(t.Context(), []byte("first")); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		s.failed(b, io.EOF)
+		next := pipe{out: make(chan []byte, 4)}
+		err := s.Resume(t.Context(), next, 0, nil)
+		synctest.Wait()
+		close(old.release)
+		if err != nil || read(t, next.out).Seq != 1 {
+			t.Fatal("bad replay", err)
+		}
+		time.Sleep(2 * cfg.Grace)
+		if err := s.Send(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if st := s.Stats(); st.Sent != 2 || st.Retransmits != 1 || read(t, next.out).Seq != 2 || len(next.out) != 0 {
+			t.Fatal("old writer changed the new cursor", st)
+		}
+	})
+}
+
 type blocked struct{ session.BuiltinHandler }
 
 func (blocked) OnOpen(ctx context.Context, _ session.Session) { <-ctx.Done() }
+
+func TestResumeBusyBeforeSuccessReply(t *testing.T) {
+	cfg := config()
+	cfg.Handler = blocked{}
+	cfg.Limits.ReceiveMessages = 1
+	s, b := start(t, cfg, pipe{})
+	s.failed(b, io.EOF) // OnDisconnect 占满回调队列。
+	err := s.Resume(t.Context(), pipe{}, 0, func(uint32) error {
+		t.Error("promised recovery without room for OnReconnect")
+		return nil
+	})
+	if !errors.Is(err, session.Busy) || s.State() != session.StateDetached {
+		t.Fatal(err, s.State())
+	}
+}
+
 func TestReceiveCommitsOnlyAfterDelivery(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -207,6 +291,31 @@ func TestSendRejectAndHeartbeat(t *testing.T) {
 	if st := s.Stats(); st.SendBufBytes != 0 || st.Acked != 2 || st.Enqueued != 2 {
 		t.Fatal(st)
 	}
+}
+
+func TestOneWayTrafficBackpressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := config()
+		cfg.Limits.SendMessages = 2
+		conn := pipe{out: make(chan []byte, 4)}
+		s, b := start(t, cfg, conn)
+		for i := uint32(1); i <= 2; i++ {
+			if err := s.Send(t.Context(), []byte{1}); err != nil || read(t, conn.out).Seq != i {
+				t.Fatal("missing push", i, err)
+			}
+			time.Sleep(time.Second)
+		}
+		if err := s.Send(t.Context(), nil); !errors.Is(err, session.ErrWouldBlock) || s.Stats().OldestUnacked != 2*time.Second {
+			t.Fatal("writes released unacknowledged messages", err, s.Stats())
+		}
+		s.receive(b, codec.NewHeartbeatPacket(pb.HeartbeatMsgId_HEARTBEAT_REQ, 1, nil))
+		if read(t, conn.out).Type != pb.PacketType_PACKET_HEARTBEAT || s.Stats().OldestUnacked != time.Second {
+			t.Fatal("heartbeat failed to release the confirmed prefix", s.Stats())
+		}
+		if err := s.Send(t.Context(), nil); err != nil || read(t, conn.out).Seq != 3 {
+			t.Fatal("failed to reuse window capacity", err)
+		}
+	})
 }
 
 func TestDuplexReplay(t *testing.T) {

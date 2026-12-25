@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/invokerw/we-net/client"
@@ -47,14 +49,19 @@ type handler struct {
 	session.BuiltinHandler
 	opened, lost, resumed chan session.Session
 	data                  chan *pb.GameData
+	closed                chan error
 }
 
 func newHandler() *handler {
-	return &handler{opened: make(chan session.Session, 2), lost: make(chan session.Session, 2), resumed: make(chan session.Session, 2), data: make(chan *pb.GameData, 4)}
+	return &handler{
+		opened: make(chan session.Session, 2), lost: make(chan session.Session, 2),
+		resumed: make(chan session.Session, 2), data: make(chan *pb.GameData, 4), closed: make(chan error, 2),
+	}
 }
 func (h *handler) OnOpen(_ context.Context, s session.Session) { h.opened <- s }
 func (h *handler) OnDisconnect(s session.Session, _ error)     { h.lost <- s }
 func (h *handler) OnReconnect(s session.Session)               { h.resumed <- s }
+func (h *handler) OnClose(_ session.Session, err error)        { h.closed <- err }
 func (h *handler) OnGameData(_ context.Context, _ session.Session, m *pb.GameData) error {
 	h.data <- m
 	return nil
@@ -135,10 +142,57 @@ func TestAutomaticResume(t *testing.T) {
 	if len(up.opened) != 0 || len(down.opened) != 0 || srv.Stats().AuthSuccesses != 1 {
 		t.Fatal("re-authenticated")
 	}
+	// 原会话被销毁，后续恢复必须明确失败。只有应用再次 Connect 才开始新的历史。
+	remote.RequestClose()
+	if err := receive(t, down.closed); !errors.Is(err, session.SessionGone) || srv.Stats().AuthSuccesses != 1 {
+		t.Fatal("unexpected recovery after session removal", err)
+	}
+	fresh, err := c.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := fresh.(session.Diagnostics).Stats(); fresh.ID() == local.ID() || st.Received != 0 || st.Enqueued != 0 || st.Generation != 1 {
+		t.Fatal("new login reused old progress", st)
+	}
 	if err := c.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.Connect(ctx); !errors.Is(err, session.ErrClosed) {
 		t.Fatal(err)
 	}
+}
+
+type failedLogin struct {
+	*tcp.Driver
+	transport.Link
+	release chan struct{}
+}
+
+func (d *failedLogin) Dial(context.Context, string) (transport.Link, error) { return d, nil }
+func (*failedLogin) WriteRecord(context.Context, []byte) error              { return io.ErrClosedPipe }
+func (d *failedLogin) Close() error                                         { <-d.release; return nil }
+
+func TestCloseWaitsForLoginCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := &failedLogin{Driver: tcp.New(), release: make(chan struct{})}
+		c, err := client.New("tcp://127.0.0.1:0", client.BuiltinHandler{}, client.WithDriver(d))
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			if _, err := c.Connect(t.Context()); !errors.Is(err, io.ErrClosedPipe) {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := c.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Error("Close returned before failed link was released", err)
+		}
+		close(d.release)
+		if err := c.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

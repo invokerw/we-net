@@ -1,6 +1,5 @@
 // Package kcp 通过 kcp-go 提供的可靠 UDP 字节流传输带长度前缀的记录。
-// 首次写入时在对端创建会话。KCP 没有 FIN，双方通过会话协议的 CLOSE 和 CLOSE_OK 正常关闭，
-// 通过超时检测对端是否失去响应。
+// 首次写入时在对端创建会话。KCP 没有 FIN，会话层通过心跳超时检测对端断线。
 package kcp
 
 import (

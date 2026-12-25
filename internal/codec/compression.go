@@ -17,30 +17,18 @@ type CompressionConfig struct {
 
 const DefaultCompressionMinBytes = 1024
 
-func normalizeCompressionConfig(config CompressionConfig) CompressionConfig {
-	if config.MinBytes <= 0 {
-		config.MinBytes = DefaultCompressionMinBytes
-	}
-	return config
-}
-
-func compressPayloadEnvelope(payload []byte) ([]byte, bool, error) {
-	if len(payload) == 0 {
-		return nil, false, nil
-	}
-	dst := make([]byte, lz4.CompressBlockBound(len(payload)))
-	n, err := lz4.CompressBlock(payload, dst, nil)
+// 压缩后连同长度字段仍小于原文时才返回封装，否则沿用原文。
+func compressPayloadEnvelope(payload []byte) ([]byte, error) {
+	envelope := make([]byte, compressedEnvelopeHeaderSize+lz4.CompressBlockBound(len(payload)))
+	n, err := lz4.CompressBlock(payload, envelope[compressedEnvelopeHeaderSize:], nil)
 	if err != nil {
-		return nil, false, fmt.Errorf("lz4 compress payload: %w", err)
+		return nil, fmt.Errorf("lz4 compress payload: %w", err)
 	}
 	if n == 0 || n+compressedEnvelopeHeaderSize >= len(payload) {
-		return nil, false, nil
+		return nil, nil
 	}
-
-	envelope := make([]byte, compressedEnvelopeHeaderSize+n)
-	binary.BigEndian.PutUint32(envelope[:compressedEnvelopeHeaderSize], uint32(len(payload)))
-	copy(envelope[compressedEnvelopeHeaderSize:], dst[:n])
-	return envelope, true, nil
+	binary.BigEndian.PutUint32(envelope, uint32(len(payload)))
+	return envelope[:compressedEnvelopeHeaderSize+n], nil
 }
 
 func decompressPayloadEnvelope(envelope []byte, maxPayloadSize int) ([]byte, error) {

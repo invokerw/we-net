@@ -31,8 +31,6 @@ func (b *SendBuffer) Bytes() int { return b.bytes }
 
 func (b *SendBuffer) Accepted() uint64 { return b.acked + uint64(len(b.items)) }
 
-func (b *SendBuffer) Attempted() uint64 { return b.attempted }
-
 func (b *SendBuffer) Acked() uint64 { return b.acked }
 
 func (b *SendBuffer) Oldest() time.Time {

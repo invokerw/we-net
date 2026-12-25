@@ -17,10 +17,7 @@ import (
 
 func (s *Server) handshake(ctx context.Context, link protocol.Link) error {
 	if s.keys != nil {
-		if err := secure.ReadStart(ctx, link); err != nil {
-			return err
-		}
-		offer := secure.Hello{Encrypted: true, MaxPlain: uint32(s.limits.MaxPlain), GraceMS: uint32(s.limits.GracePeriod.Milliseconds())}
+		offer := secure.Hello{MaxPlain: uint32(s.limits.MaxPlain), GraceMS: uint32(s.limits.GracePeriod.Milliseconds())}
 		if s.compression {
 			offer.Compression = 1
 		}
@@ -67,7 +64,10 @@ func (s *Server) authenticate(ctx context.Context, payload []byte) (*AuthResult,
 }
 
 func (s *Server) login(ctx context.Context, link protocol.Link, payload []byte) error {
+	// 记录读写自身响应 ctx。只在调用外部认证器期间额外看守连接，避免超时回调越过交接点。
+	stop := context.AfterFunc(ctx, func() { link.Close() })
 	result, err := s.authenticate(ctx, payload)
+	stop()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

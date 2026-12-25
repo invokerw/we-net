@@ -127,7 +127,8 @@ func TestAuthenticationAndReplacement(t *testing.T) {
 	if srv.GetSession(old.ID()) != old || srv.GetSessionByUserID("alice") != old || srv.Stats().AuthSuccesses != 1 {
 		t.Fatal("failed login affected old session")
 	}
-	next, err := login(observe(), req)
+	middleClient := observe()
+	middle, err := login(middleClient, req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,13 +136,21 @@ func TestAuthenticationAndReplacement(t *testing.T) {
 	if err := wait(t, oldClient.closed); !errors.As(err, &kick) || kick.Notify.Reason != pb.KickoutReason_KICKOUT_DUPLICATE_LOGIN {
 		t.Fatal("missing duplicate login notification", err)
 	}
+	// 第一次 OnOpen 尚未返回，第二个登录又被第三个替换。
+	next, err := login(observe(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wait(t, middleClient.closed); !errors.As(err, &kick) || srv.GetSession(middle.ID()) != nil {
+		t.Fatal("middle session was not replaced", err)
+	}
 	if len(h.opened) != 0 || len(h.closed) != 0 {
 		t.Fatal("callbacks overtook previous OnOpen")
 	}
 	close(h.block)
 	wait(t, h.closed)
 	current := wait(t, h.opened)
-	if current.ID() != next.ID() || srv.GetSession(old.ID()) != nil || srv.GetSessionByUserID("alice") != current || srv.Stats().Sessions != 1 {
+	if current.ID() != next.ID() || srv.GetSession(old.ID()) != nil || srv.GetSessionByUserID("alice") != current || srv.Stats().Sessions != 1 || len(h.closed) != 0 {
 		t.Fatal("wrong current session")
 	}
 }
@@ -185,7 +194,8 @@ func TestShutdownAndHandshakeTimeout(t *testing.T) {
 
 type recordingDriver struct {
 	*tcp.Driver
-	addr string
+	addr   string
+	cancel context.CancelFunc
 }
 
 func (d *recordingDriver) Listen(ctx context.Context, ep string) (transport.Listener, error) {
@@ -195,9 +205,26 @@ func (d *recordingDriver) Listen(ctx context.Context, ep string) (transport.List
 	ln, err := d.Driver.Listen(ctx, ep)
 	if err == nil {
 		d.addr = ln.Addr().String()
+		if d.cancel != nil {
+			d.cancel()
+		}
 	}
 	return ln, err
 }
+
+func TestCancelDuringLastListen(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d := &recordingDriver{Driver: tcp.New(), cancel: cancel}
+	s, err := New([]string{endpoint}, BuiltinHandler{}, WithDriver(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Serve(ctx); !errors.Is(err, context.Canceled) || len(s.ListenAddrs()) != 0 {
+		t.Fatal("published listeners after cancellation", err, s.ListenAddrs())
+	}
+}
+
 func TestStartRollback(t *testing.T) {
 	d := &recordingDriver{Driver: tcp.New()}
 	s, err := New([]string{endpoint, endpoint}, BuiltinHandler{}, WithDriver(d))

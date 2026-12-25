@@ -47,21 +47,30 @@ func (s *Session) prepareResume(peerAck uint32) (uint32, error) {
 	case s.stats.State != session.StateDetached:
 		return 0, session.Busy
 	case !time.Now().Before(s.expires):
+		s.finishLocked(session.SessionGone)
 		return 0, session.SessionGone
 	case !s.history.CanResumeFrom(peerAck):
 		return 0, session.CursorMismatch
+	case len(s.events) == cap(s.events):
+		// 离线到接管期间没有其他事件生产者。先给 OnReconnect 留出位置，再应答成功。
+		return 0, session.Busy
 	}
 	s.stats.State = session.StateResuming
+	s.io.Add(1) // 关会话时也要等待候选连接的握手写入退出。
 	return s.recv.LastSeq(), nil
 }
 
 // Resume 独占候选，在锁外先写成功响应。客户端已读到响应，传入 nil。
 // 一旦开始写响应，调用方就不能再向这条流写第二个握手结果。
 func (s *Session) Resume(ctx context.Context, link Link, peerAck uint32, reply func(uint32) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	received, err := s.prepareResume(peerAck)
 	if err != nil {
 		return err
 	}
+	defer s.io.Done()
 	if reply != nil {
 		stop := context.AfterFunc(s.ctx, func() { link.Close() })
 		err = reply(received)
@@ -88,12 +97,12 @@ func (s *Session) Resume(ctx context.Context, link Link, peerAck uint32, reply f
 		s.stats.State = session.StateDetached
 		return err
 	}
-	if !s.enqueueLocked(event{}) {
-		return session.ReceiveQueueFull
-	}
 	s.timer.Stop()
 	s.timer = nil
 	s.bindLocked(link)
+	if !s.enqueueLocked(event{}) {
+		return session.ReceiveQueueFull
+	}
 	return nil
 }
 

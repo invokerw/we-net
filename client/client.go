@@ -22,6 +22,8 @@ import (
 type BuiltinHandler = session.BuiltinHandler
 type Option func(*Client) error
 
+const handshakeTimeout = 10 * time.Second
+
 func WithDriver(d transport.Driver) Option {
 	return func(c *Client) error { c.overrides = append(c.overrides, d); return nil }
 }
@@ -67,7 +69,7 @@ type Client struct {
 
 type connection struct {
 	ready, done chan struct{}
-	cancel      context.CancelFunc
+	stop        func() // 认证期间取消拨号，成功后关闭会话。由 Client.mu 保护。
 	s           *protocol.Session
 	err         error
 }
@@ -99,11 +101,8 @@ func New(endpoint string, h session.EventHandler, opts ...Option) (*Client, erro
 // Connect 并发调用共享首次认证，建立后 ctx 取消不会关闭会话。
 func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil, session.ErrClosed
-	}
-	if a := c.current; a != nil {
+	for !c.closed && c.current != nil {
+		a := c.current
 		c.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -113,18 +112,22 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 		if a.err != nil {
 			return nil, a.err
 		}
-		if a.s.State() == session.StateClosed {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-a.done:
-				return c.Connect(ctx)
-			}
+		if a.s.State() != session.StateClosed {
+			return a.s, nil
 		}
-		return a.s, nil
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-a.done:
+		}
+		c.mu.Lock()
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	a := &connection{ready: make(chan struct{}), done: make(chan struct{}), cancel: cancel}
+	if c.closed {
+		c.mu.Unlock()
+		return nil, session.ErrClosed
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	a := &connection{ready: make(chan struct{}), done: make(chan struct{}), stop: cancel}
 	c.current = a
 	c.mu.Unlock()
 	defer cancel()
@@ -135,13 +138,12 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 	}
 	if err != nil {
 		a.err = err
-		c.current = nil
 		close(a.ready)
 		c.mu.Unlock()
 		if link != nil {
 			link.Close()
 		}
-		close(a.done)
+		c.finish(a)
 		return nil, err
 	}
 	a.s = protocol.New(protocol.Config{
@@ -151,6 +153,7 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 		Timeout:   time.Duration(ack.HeartbeatTimeout) * time.Millisecond,
 		Grace:     time.Duration(ack.GracePeriod) * time.Millisecond,
 	})
+	a.stop = a.s.RequestClose
 	a.s.Start(link, nil, nil)
 	close(a.ready)
 	c.mu.Unlock()
@@ -158,21 +161,25 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 	return a.s, nil
 }
 
+// 拨号失败和会话结束都在资源释放后才允许下一次登录。
+func (c *Client) finish(a *connection) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.current = nil
+	close(a.done)
+}
+
 // Close 永久关闭客户端，同时取消拨号、握手和退避。
 func (c *Client) Close(ctx context.Context) error {
 	c.mu.Lock()
 	c.closed = true
 	a := c.current
-	if a != nil {
-		a.cancel()
-		if a.s != nil {
-			a.s.RequestClose()
-		}
-	}
-	c.mu.Unlock()
 	if a == nil {
+		c.mu.Unlock()
 		return nil
 	}
+	a.stop()
+	c.mu.Unlock()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -194,12 +201,7 @@ func (c *Client) dial(ctx context.Context) (protocol.Link, error) {
 	if c.key == nil {
 		return link, nil
 	}
-	if err := secure.WriteStart(ctx, link); err != nil {
-		link.Close()
-		return nil, err
-	}
-	policy := secure.ClientPolicy{Pinned: c.key}
-	secureLink, _, err := policy.Handshake(ctx, link)
+	secureLink, err := secure.Client(ctx, link, c.key)
 	if err != nil {
 		link.Close()
 		return nil, err

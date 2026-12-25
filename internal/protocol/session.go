@@ -96,10 +96,19 @@ func (s *Session) Start(link Link, previous <-chan struct{}, removed func()) {
 		if previous != nil {
 			<-previous
 		}
-		s.cfg.Handler.OnOpen(s.ctx, s)
-		s.dispatch()
+		// 等待上一个登录退出期间，本次登录可能已被替换或停机取消。
+		// 未向服务端业务发布的会话也不发 OnClose。客户端仍需收到终止原因。
+		s.mu.Lock()
+		publish := s.cfg.Client || s.stats.State != session.StateClosed && s.kick == nil
+		s.mu.Unlock()
+		if publish {
+			s.cfg.Handler.OnOpen(s.ctx, s)
+			s.dispatch()
+		}
 		s.io.Wait()
-		s.cfg.Handler.OnClose(s, s.cause)
+		if publish {
+			s.cfg.Handler.OnClose(s, s.cause)
+		}
 		if removed != nil {
 			removed()
 		}

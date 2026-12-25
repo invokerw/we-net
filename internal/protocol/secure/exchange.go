@@ -14,11 +14,6 @@ import (
 const keySize = 16
 const nonceSize = 12
 
-// ClientPolicy 要求服务端持有预先指定的签名公钥对应的私钥。
-type ClientPolicy struct {
-	Pinned ed25519.PublicKey
-}
-
 func digest(records ...[]byte) []byte {
 	hasher := sha256.New()
 	for _, record := range records {
@@ -27,66 +22,70 @@ func digest(records ...[]byte) []byte {
 	return hasher.Sum(nil)
 }
 
-// Handshake 读取并校验 SERVER_HELLO，完成 KEY_REQ 和 KEY_ACK 交换后返回本次链路的加密通道。
-func (policy *ClientPolicy) Handshake(ctx context.Context, link RecordLink) (RecordLink, Hello, error) {
+// Client 校验预先指定的服务端公钥，完成换钥后返回本次链路的加密通道。
+func Client(ctx context.Context, link RecordLink, pinned ed25519.PublicKey) (RecordLink, error) {
+	if err := link.WriteRecord(ctx, startRecord); err != nil {
+		return nil, err
+	}
 	serverHelloRecord, err := link.ReadRecord(ctx)
 	if err != nil {
-		return nil, Hello{}, err
+		return nil, err
 	}
-	offer, pub, err := policy.acceptHello(serverHelloRecord)
+	pub, err := acceptHello(serverHelloRecord, pinned)
 	if err != nil {
-		return nil, Hello{}, err
+		return nil, err
 	}
 	var clientKey [keySize]byte
 	rand.Read(clientKey[:])
 	defer clear(clientKey[:])
-	rsaCipher := NewRSAEncryptor(pub)
-	wrapped, err := rsaCipher.Encrypt(clientKey[:], digest(serverHelloRecord))
+	wrapped, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, clientKey[:], digest(serverHelloRecord))
 	if err != nil {
-		return nil, Hello{}, session.EncryptionMismatch
+		return nil, session.EncryptionMismatch
 	}
 	keyRequestRecord := append(header(keyReq), wrapped...)
 	if err := link.WriteRecord(ctx, keyRequestRecord); err != nil {
-		return nil, Hello{}, err
+		return nil, err
 	}
 	keyAckRecord, err := link.ReadRecord(ctx)
 	if err != nil {
-		return nil, Hello{}, err
+		return nil, err
 	}
 	serverKey, err := unwrapServerKey(clientKey[:], serverHelloRecord, keyRequestRecord, keyAckRecord)
 	if err != nil {
-		return nil, Hello{}, err
+		return nil, err
 	}
 	defer clear(serverKey)
-	conn, err := newConn(link, serverKey, true)
-	if err != nil {
-		return nil, Hello{}, err
-	}
-	return conn, offer, nil
+	return newConn(link, serverKey, true)
 }
 
 func unwrapServerKey(clientKey, serverHelloRecord, keyRequestRecord, keyAckRecord []byte) ([]byte, error) {
 	if len(keyAckRecord) != headerSize+nonceSize+keySize+tagSize || !bytes.HasPrefix(keyAckRecord, header(keyAck)) {
 		return nil, session.ProtocolError
 	}
-	aesCipher, err := NewAESCipher(clientKey)
+	aead, err := newGCM(clientKey)
 	if err != nil {
 		return nil, err
 	}
 	nonce := keyAckRecord[headerSize : headerSize+nonceSize]
 	ciphertext := keyAckRecord[headerSize+nonceSize:]
 	additionalData := append(digest(serverHelloRecord, keyRequestRecord), keyAckRecord[:headerSize]...)
-	key, err := aesCipher.Decrypt(nil, nonce, ciphertext, additionalData)
+	key, err := aead.Open(nil, nonce, ciphertext, additionalData)
 	if err != nil {
 		return nil, session.EncryptionMismatch
 	}
 	return key, nil
 }
 
-// Server 先发送本端握手参数。启用加密时为每条链路生成独立的 ServerKey，
-// 写出 KEY_ACK 后再将加密通道交给会话握手流程。
+// Server 收到 START 后为每条链路独立换钥，写出 KEY_ACK 后再交给会话握手流程。
 func Server(ctx context.Context, link RecordLink, key *ServerKey, offer Hello) (RecordLink, error) {
-	serverHelloRecord, private, err := encodeHello(offer, key)
+	start, err := link.ReadRecord(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(start, startRecord) {
+		return nil, session.ProtocolError
+	}
+	serverHelloRecord, err := encodeHello(offer, key)
 	if err != nil {
 		return nil, err
 	}
@@ -97,12 +96,12 @@ func Server(ctx context.Context, link RecordLink, key *ServerKey, offer Hello) (
 	if err != nil {
 		return nil, err
 	}
-	clientKey, err := unwrapClientKey(private, serverHelloRecord, keyRequestRecord)
+	clientKey, err := unwrapClientKey(key.private, serverHelloRecord, keyRequestRecord)
 	if err != nil {
 		return nil, err
 	}
 	defer clear(clientKey)
-	aesCipher, err := NewAESCipher(clientKey)
+	aead, err := newGCM(clientKey)
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +113,7 @@ func Server(ctx context.Context, link RecordLink, key *ServerKey, offer Hello) (
 	nonce := keyAckRecord[headerSize:]
 	rand.Read(nonce)
 	additionalData := append(digest(serverHelloRecord, keyRequestRecord), keyAckRecord[:headerSize]...)
-	keyAckRecord = aesCipher.Encrypt(keyAckRecord, nonce, serverKey[:], additionalData)
+	keyAckRecord = aead.Seal(keyAckRecord, nonce, serverKey[:], additionalData)
 	conn, err := newConn(link, serverKey[:], false)
 	if err != nil {
 		return nil, err
@@ -130,8 +129,7 @@ func unwrapClientKey(private *rsa.PrivateKey, serverHelloRecord, keyRequestRecor
 		return nil, session.ProtocolError
 	}
 	wrapped := keyRequestRecord[headerSize:]
-	rsaCipher := NewRSADecryptor(private)
-	key, err := rsaCipher.Decrypt(wrapped, digest(serverHelloRecord))
+	key, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, private, wrapped, digest(serverHelloRecord))
 	if err != nil || len(key) != keySize {
 		return nil, session.EncryptionMismatch
 	}

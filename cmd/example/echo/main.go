@@ -44,7 +44,8 @@ func main() {
 		log.Fatal(err)
 	}
 }
-func run() error {
+
+func run() (err error) {
 	endpoint := flag.String("endpoint", "tcp://127.0.0.1:0", "监听端点，端口 0 自动分配")
 	message := flag.String("message", "hello, we-net", "要回显的内容")
 	auth := flag.Bool("auth", false, "启用示例认证")
@@ -82,16 +83,22 @@ func run() error {
 	if err := srv.Start(); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	defer srv.Shutdown(ctx)
+	// 回显超时时也要给关闭流程独立的等待时间。
+	shutdown := func(stop func(context.Context) error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err = errors.Join(err, stop(ctx))
+	}
+	defer shutdown(srv.Shutdown)
 	u.Host = srv.ListenAddrs()[0]
 	h := receiver{reply: make(chan []byte, 1)}
 	c, err := client.New(u.String(), h, clientOpts...)
 	if err != nil {
 		return err
 	}
-	defer c.Close(ctx)
+	defer shutdown(c.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	s, err := c.Connect(ctx)
 	if err != nil {
 		return err

@@ -24,7 +24,7 @@ var (
 	ErrWouldBlock      = errors.New("session: send history full")
 	ErrClosed          = errors.New("session: closed")
 	AuthDenied         = errors.New("session: authentication denied")
-	Busy               = errors.New("session: connection still active or resuming")
+	Busy               = errors.New("session: temporarily unable to resume")
 	SessionGone        = errors.New("session: unavailable or expired")
 	CursorMismatch     = errors.New("session: missing history or unattempted acknowledgment")
 	ProtocolError      = errors.New("session: invalid packet")
@@ -73,7 +73,8 @@ type Session interface {
 	Close(context.Context) error
 }
 
-// EventHandler 的回调在同一会话内串行执行。OnOpen 和 OnClose 各执行一次。
+// EventHandler 的回调在同一会话内串行执行。每次 OnOpen 对应一次 OnClose。
+// 服务端等待同账号前一个会话退出时，已被替换或终止的登录不再发布回调。
 type EventHandler interface {
 	OnOpen(context.Context, Session)
 	OnMessage(context.Context, Session, []byte) error

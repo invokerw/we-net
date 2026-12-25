@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol"
+	"github.com/invokerw/we-net/internal/protocol/secure"
 	pb "github.com/invokerw/we-net/proto"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
@@ -64,11 +65,9 @@ func WithCompression(enabled bool) Option {
 // WithServerKey 要求在 AUTH 或 RESUME 前完成加密换钥。客户端需配置对应公钥。
 func WithServerKey(key ed25519.PrivateKey) Option {
 	return func(s *Server) error {
-		if len(key) != ed25519.PrivateKeySize {
-			return errors.New("server: invalid Ed25519 key")
-		}
-		s.key = key
-		return nil
+		var err error
+		s.keys, err = secure.NewServerKey(key)
+		return err
 	}
 }
 

@@ -21,10 +21,7 @@ func (c *Client) maintain(a *connection, token []byte) {
 		}
 	}
 	<-a.s.Done()
-	c.mu.Lock()
-	c.current = nil
-	close(a.done)
-	c.mu.Unlock()
+	c.finish(a)
 }
 
 // 离线总时限由会话控制。网络失败和对端仍在线可以重试，凭据失效或窗口不匹配则交给业务重新登录。
@@ -36,7 +33,7 @@ func (c *Client) reconnect(s *protocol.Session, token []byte) {
 			return
 		case <-time.After(delay/2 + rand.N(delay/2)):
 		}
-		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+		attempt, cancel := context.WithTimeout(ctx, handshakeTimeout)
 		err := c.resume(attempt, s, token)
 		cancel()
 		if err == nil {

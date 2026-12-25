@@ -15,14 +15,10 @@ type PacketCodec struct {
 
 // NewPacketCodec creates a packet codec with sender-side compression settings.
 func NewPacketCodec(compression CompressionConfig) *PacketCodec {
-	return &PacketCodec{
-		compression: normalizeCompressionConfig(compression),
+	if compression.MinBytes <= 0 {
+		compression.MinBytes = DefaultCompressionMinBytes
 	}
-}
-
-// Compression returns the normalized sender-side compression config.
-func (c *PacketCodec) Compression() CompressionConfig {
-	return c.compression
+	return &PacketCodec{compression: compression}
 }
 
 // EncodePacket encodes a logical packet into wire bytes.
@@ -37,12 +33,12 @@ func (c *PacketCodec) EncodePacket(p *Packet) ([]byte, error) {
 	wirePacket := *p
 	wirePacket.Flags &^= FlagCompressed
 
-	if c.shouldCompress(&wirePacket) {
-		envelope, ok, err := compressPayloadEnvelope(wirePacket.Payload)
+	if c.compression.Enabled && p.Type == pb.PacketType_PACKET_APP && len(p.Payload) >= c.compression.MinBytes {
+		envelope, err := compressPayloadEnvelope(p.Payload)
 		if err != nil {
 			return nil, err
 		}
-		if ok && len(envelope) < len(wirePacket.Payload) {
+		if envelope != nil {
 			wirePacket.Payload = envelope
 			wirePacket.Flags |= FlagCompressed
 		}
@@ -109,10 +105,4 @@ func (c *PacketCodec) WritePacket(w io.Writer, p *Packet) error {
 	}
 
 	return nil
-}
-
-func (c *PacketCodec) shouldCompress(p *Packet) bool {
-	return c.compression.Enabled &&
-		p.Type == pb.PacketType_PACKET_APP &&
-		len(p.Payload) >= c.compression.MinBytes
 }

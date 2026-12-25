@@ -3,7 +3,6 @@ package server
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"slices"
@@ -30,7 +29,6 @@ type Server struct {
 	auth        map[string]Authenticator
 	limits      Limits
 	compression bool
-	key         ed25519.PrivateKey
 	keys        *secure.ServerKey
 
 	mu        sync.Mutex // 同时保护停机和双索引提交，不在锁内执行 I/O 或业务回调
@@ -72,15 +70,8 @@ func New(listen []string, h session.EventHandler, opts ...Option) (*Server, erro
 			return nil, err
 		}
 	}
-	if s.key != nil {
-		if s.limits.MaxPlain > protocol.MaxEncrypted {
-			return nil, errors.New("server: encrypted message limit exceeded")
-		}
-		s.keys, err = secure.NewServerKey(s.key)
-		s.key = nil
-		if err != nil {
-			return nil, err
-		}
+	if s.keys != nil && s.limits.MaxPlain > protocol.MaxEncrypted {
+		return nil, errors.New("server: encrypted message limit exceeded")
 	}
 	s.slots = make(chan struct{}, s.limits.Handshakes)
 	return s, nil
@@ -98,20 +89,27 @@ func (s *Server) start(parent context.Context) error {
 	s.ctx, s.cancel = context.WithCancel(parent)
 	s.mu.Unlock()
 	var opened []transport.Listener
+	rollback := func(err error) error {
+		s.cancel()
+		for _, l := range opened {
+			l.Close()
+		}
+		close(s.done)
+		return err
+	}
 	for _, ep := range s.endpoints {
 		driver, _ := s.drivers.Lookup(ep)
 		l, err := driver.Listen(s.ctx, ep)
 		if err != nil {
-			s.cancel()
-			for _, prev := range opened {
-				prev.Close()
-			}
-			close(s.done)
-			return fmt.Errorf("listen %s: %w", ep, err)
+			return rollback(fmt.Errorf("listen %s: %w", ep, err))
 		}
 		opened = append(opened, l)
 	}
 	s.mu.Lock()
+	if err := s.ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return rollback(err)
+	}
 	s.listeners = opened
 	s.mu.Unlock()
 	for _, l := range opened {
@@ -157,8 +155,6 @@ func (s *Server) accept(l transport.Listener) {
 				defer func() { <-s.slots }()
 				ctx, cancel := context.WithTimeout(s.ctx, s.limits.HandshakeTimeout)
 				defer cancel()
-				stop := context.AfterFunc(ctx, func() { link.Close() })
-				defer stop()
 				if err := s.handshake(ctx, link); err != nil {
 					link.Close()
 				}
