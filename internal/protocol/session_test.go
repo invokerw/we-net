@@ -16,7 +16,7 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// 无缓冲链路。若两端都先同步写完历史才开始读，第一次 Write 就会卡住。
+// 测试链路由通道容量模拟传输缓冲区，读写都响应取消。
 type pipe struct{ in, out chan []byte }
 
 func (p pipe) ReadRecord(ctx context.Context) ([]byte, error) {
@@ -51,9 +51,12 @@ func start(t *testing.T, cfg Config, link Link) (*Session, *binding) {
 			t.Error(err)
 		}
 	})
+	return s, activeBinding(s)
+}
+func activeBinding(s *Session) *binding {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s, s.active
+	return s.active
 }
 func read(t *testing.T, frames <-chan []byte) *codec.Packet {
 	t.Helper()
@@ -118,8 +121,8 @@ func TestResumeAndStaleIO(t *testing.T) {
 	}
 	s.failed(old, io.EOF)
 	s.failed(old, session.ProtocolError)
-	s.receive(old, codec.NewAppPacket(1, 2, 0, nil))
-	s.receive(old, codec.NewAppPacket(1, 0, 0, []byte{0xff}))
+	s.handlePacket(old, codec.NewAppPacket(1, 2, 0, nil))
+	s.handlePacket(old, codec.NewAppPacket(1, 0, 0, []byte{0xff}))
 	for i := uint32(2); i <= 4; i++ {
 		p := read(t, next.out)
 		if p.Seq != i || p.Ack != 0 || !bytes.Equal(p.Payload, []byte{18, 1, byte(i)}) {
@@ -141,6 +144,30 @@ func TestCloseDuringResume(t *testing.T) {
 	if err := s.Send(t.Context(), nil); !errors.Is(err, session.ErrClosed) {
 		t.Fatal(err)
 	}
+}
+
+func TestCloseInterruptsBlockedReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, b := start(t, config(), pipe{})
+		s.failed(b, io.EOF)
+		if err := s.Send(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+		result := make(chan error, 1)
+		go func() { result <- s.Resume(t.Context(), pipe{}, 0, nil) }()
+		synctest.Wait()
+		if s.State() != session.StateResuming {
+			t.Fatal("missing blocked replay")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := s.Close(ctx); err != nil {
+			t.Fatal("close did not interrupt replay", err)
+		}
+		if err := <-result; !errors.Is(err, session.SessionGone) || s.Stats().Generation != 1 {
+			t.Fatal("candidate revived closed session", err, s.Stats())
+		}
+	})
 }
 
 func TestWaitClosedIncludesResumeReply(t *testing.T) {
@@ -210,45 +237,25 @@ func TestLateWriteAfterReplay(t *testing.T) {
 	})
 }
 
-type blocked struct{ session.BuiltinHandler }
-
-func (blocked) OnOpen(ctx context.Context, _ session.Session) { <-ctx.Done() }
-
-func TestResumeBusyBeforeSuccessReply(t *testing.T) {
-	cfg := config()
-	cfg.Handler = blocked{}
-	cfg.Limits.ReceiveMessages = 1
-	s, b := start(t, cfg, pipe{})
-	s.failed(b, io.EOF) // OnDisconnect 占满回调队列。
-	err := s.Resume(t.Context(), pipe{}, 0, func(uint32) error {
-		t.Error("promised recovery without room for OnReconnect")
-		return nil
-	})
-	if !errors.Is(err, session.Busy) || s.State() != session.StateDetached {
-		t.Fatal(err, s.State())
-	}
-}
-
-func TestReceiveCommitsOnlyAfterDelivery(t *testing.T) {
+func TestInvalidPacketDoesNotAdvanceReceive(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		p    *codec.Packet
 		want error
 	}{
-		{"queue full", codec.NewAppPacket(2, 0, 0, nil), session.ReceiveQueueFull},
 		{"bad protobuf", codec.NewAppPacket(2, 0, 0, []byte{0xff}), session.ProtocolError},
 		{"duplicate", codec.NewAppPacket(1, 0, 0, nil), session.ProtocolError},
 		{"gap", codec.NewAppPacket(3, 0, 0, nil), session.ProtocolError},
 		{"future ack", codec.NewAckPacket(1), session.ProtocolError},
+		{"app with future ack", codec.NewAppPacket(2, 1, 0, nil), session.ProtocolError},
 		{"wrong heartbeat", codec.NewHeartbeatPacket(pb.HeartbeatMsgId_HEARTBEAT_RESP, 0, nil), session.ProtocolError},
 		{"second auth", codec.NewSessionPacket(pb.SessionMsgId_SESSION_AUTH, nil), session.ProtocolError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := config()
-			cfg.Handler = blocked{}
-			cfg.Limits.ReceiveMessages = 1
-			s, b := start(t, cfg, pipe{})
-			if !s.receive(b, codec.NewAppPacket(1, 0, 0, nil)) || s.receive(b, tc.p) || s.Received() != 1 || !errors.Is(s.cause, tc.want) {
+			s, b := start(t, config(), pipe{})
+			s.handlePacket(b, codec.NewAppPacket(1, 0, 0, nil))
+			s.handlePacket(b, tc.p)
+			if s.State() != session.StateClosed || s.Received() != 1 || !errors.Is(s.cause, tc.want) {
 				t.Fatal(s.Stats(), s.cause)
 			}
 		})
@@ -274,14 +281,11 @@ func TestSendRejectAndHeartbeat(t *testing.T) {
 	if got := s.Stats().SendBufBytes; got != 7 {
 		t.Fatalf("buffered bytes = %d, want 7", got)
 	}
-	if err := s.Send(ctx, nil); !errors.Is(err, session.ErrWouldBlock) {
-		t.Fatal(err)
-	}
 	if read(t, conn.out).Seq != 1 || read(t, conn.out).Seq != 2 {
 		t.Fatal("send allocated a gap")
 	}
 	req, _ := proto.Marshal(&pb.HeartbeatReq{Timestamp: 100})
-	s.receive(b, codec.NewHeartbeatPacket(pb.HeartbeatMsgId_HEARTBEAT_REQ, 2, req))
+	s.handlePacket(b, codec.NewHeartbeatPacket(pb.HeartbeatMsgId_HEARTBEAT_REQ, 2, req))
 	p := read(t, conn.out)
 	resp := new(pb.HeartbeatResp)
 	if p.Type != pb.PacketType_PACKET_HEARTBEAT || p.Seq != 0 || proto.Unmarshal(p.Payload, resp) != nil || resp.ClientTimestamp != 100 || resp.ServerTimestamp == 0 {
@@ -292,7 +296,7 @@ func TestSendRejectAndHeartbeat(t *testing.T) {
 	}
 }
 
-func TestOneWayTrafficBackpressure(t *testing.T) {
+func TestHeartbeatReleasesSendHistory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := config()
 		cfg.Limits.SendMessages = 2
@@ -304,51 +308,94 @@ func TestOneWayTrafficBackpressure(t *testing.T) {
 			}
 			time.Sleep(time.Second)
 		}
-		if err := s.Send(t.Context(), nil); !errors.Is(err, session.ErrWouldBlock) || s.Stats().OldestUnacked != 2*time.Second {
-			t.Fatal("writes released unacknowledged messages", err, s.Stats())
+		if err := s.Send(t.Context(), []byte{3}); err != nil || read(t, conn.out).Seq != 3 {
+			t.Fatal("full history blocked send", err)
 		}
-		s.receive(b, codec.NewHeartbeatPacket(pb.HeartbeatMsgId_HEARTBEAT_REQ, 1, nil))
-		if read(t, conn.out).Type != pb.PacketType_PACKET_HEARTBEAT || s.Stats().OldestUnacked != time.Second {
-			t.Fatal("heartbeat failed to release the confirmed prefix", s.Stats())
+		if st := s.Stats(); st.State != session.StateActive || st.OldestUnacked != time.Second || st.Enqueued != 3 || st.Acked != 0 || st.SendBufBytes != 6 {
+			t.Fatal("eviction changed confirmation progress", st)
 		}
-		if err := s.Send(t.Context(), nil); err != nil || read(t, conn.out).Seq != 3 {
-			t.Fatal("failed to reuse window capacity", err)
+		s.handlePacket(b, codec.NewHeartbeatPacket(pb.HeartbeatMsgId_HEARTBEAT_REQ, 1, nil))
+		if read(t, conn.out).Type != pb.PacketType_PACKET_HEARTBEAT || s.Stats().Acked != 1 || s.sendBuffer.MinSeq() != 2 {
+			t.Fatal("late heartbeat ACK changed retained packets", s.Stats())
+		}
+		s.handlePacket(b, codec.NewHeartbeatPacket(pb.HeartbeatMsgId_HEARTBEAT_REQ, 3, nil))
+		s.handlePacket(b, codec.NewAckPacket(2))
+		if st := s.Stats(); st.State != session.StateActive || st.Acked != 3 || st.SendBufBytes != 0 || st.OldestUnacked != 0 {
+			t.Fatal("wrong cumulative ACK after eviction", st)
 		}
 	})
 }
 
 func TestDuplexReplay(t *testing.T) {
-	up, down := make(chan []byte), make(chan []byte)
-	var ends []*Session
-	for i := range 2 {
-		cfg := config()
-		cfg.Client = i == 0
-		old := pipe{out: make(chan []byte, 16)}
-		s, b := start(t, cfg, old)
-		for j := range 16 {
-			if err := s.Send(t.Context(), bytes.Repeat([]byte{byte(j)}, 4096)); err != nil {
+	synctest.Test(t, func(t *testing.T) {
+		const count = 16
+		up, down := make(chan []byte, count), make(chan []byte, count)
+		var ends [2]*Session
+		for i := range ends {
+			cfg := config()
+			cfg.Client = i == 0
+			old := pipe{out: make(chan []byte, count)}
+			s, b := start(t, cfg, old)
+			for j := range count {
+				if err := s.Send(t.Context(), bytes.Repeat([]byte{byte(j)}, 4096)); err != nil {
+					t.Fatal(err)
+				}
+				read(t, old.out)
+			}
+			s.failed(b, io.EOF)
+			ends[i] = s
+		}
+		for i, conn := range []pipe{{down, up}, {up, down}} {
+			if err := ends[i].Resume(t.Context(), conn, 0, nil); err != nil {
 				t.Fatal(err)
 			}
-			read(t, old.out)
 		}
-		s.failed(b, io.EOF)
-		ends = append(ends, s)
-	}
-	for i, conn := range []pipe{{down, up}, {up, down}} {
-		if err := ends[i].Resume(t.Context(), conn, 0, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, s := range ends {
-		deadline := time.After(2 * time.Second)
-		for s.Stats().Acked != 16 || s.Stats().Retransmits != 16 || s.Stats().Received != 16 {
-			select {
-			case <-time.After(time.Millisecond):
-			case <-deadline:
-				t.Fatal("duplex replay stalled", s.Stats())
+		synctest.Wait()
+		for _, s := range ends {
+			if st := s.Stats(); st.Acked != 0 || st.Retransmits != count || st.Received != count {
+				t.Fatal("unexpected progress before heartbeat", st)
 			}
 		}
-	}
+		time.Sleep(config().Heartbeat)
+		synctest.Wait()
+		for _, s := range ends {
+			if st := s.Stats(); st.Acked != count || st.SendBufBytes != 0 {
+				t.Fatal("heartbeat did not confirm both directions", st)
+			}
+		}
+	})
+}
+
+// 两端都要先写后读，传输层没有缓冲时必须由握手时限终止本次恢复。
+func TestDuplexReplayTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		up, down := make(chan []byte), make(chan []byte)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		var ends [2]*Session
+		results := make(chan error, 2)
+		for i, conn := range []pipe{{down, up}, {up, down}} {
+			cfg := config()
+			cfg.Client = i == 0
+			s, old := start(t, cfg, pipe{})
+			s.failed(old, io.EOF)
+			if err := s.Send(t.Context(), []byte("offline")); err != nil {
+				t.Fatal(err)
+			}
+			ends[i] = s
+			go func() { results <- s.Resume(ctx, conn, 0, nil) }()
+		}
+		for range ends {
+			if err := <-results; !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("unbuffered replay should time out", err)
+			}
+		}
+		for _, s := range ends {
+			if st := s.Stats(); st.State != session.StateDetached || st.Generation != 1 || st.Sent != 0 || s.sendBuffer.Size() != 1 {
+				t.Fatal("blocked replay committed the connection or lost history", st)
+			}
+		}
+	})
 }
 
 func TestKickoutEndsSession(t *testing.T) {
@@ -407,7 +454,7 @@ func TestHeartbeatTimeoutAndRepeatedDisconnect(t *testing.T) {
 	s.failed(b, io.EOF)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stats.State != session.StateDetached || !s.expires.Equal(deadline) {
+	if s.State() != session.StateDetached || !s.expires.Equal(deadline) {
 		t.Fatal("duplicate disconnect extended grace period")
 	}
 }

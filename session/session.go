@@ -21,7 +21,7 @@ const (
 
 var (
 	ErrTooLarge        = errors.New("session: serialized GameData too large")
-	ErrWouldBlock      = errors.New("session: send history full")
+	ErrWouldBlock      = errors.New("session: send queue full")
 	ErrClosed          = errors.New("session: closed")
 	AuthDenied         = errors.New("session: authentication denied")
 	Busy               = errors.New("session: temporarily unable to resume")
@@ -29,7 +29,6 @@ var (
 	CursorMismatch     = errors.New("session: missing history or unattempted acknowledgment")
 	ProtocolError      = errors.New("session: invalid packet")
 	EncryptionMismatch = errors.New("session: encryption mismatch")
-	ReceiveQueueFull   = errors.New("session: receive queue full")
 	Shutdown           = errors.New("session: server shutdown")
 )
 
@@ -38,26 +37,27 @@ type KickoutError struct{ Notify *pb.KickoutNotify }
 
 func (e *KickoutError) Error() string { return "session: kicked out: " + e.Notify.Reason.String() }
 
-// Limits 按消息条数限制每个会话的发送历史和接收队列。
+// Limits 按消息条数限制每个会话的恢复历史。
 type Limits struct {
-	SendMessages    int // 未确认消息条数上限，包含离线期间入队的消息
-	ReceiveMessages int // 有序回调队列容量，包含断线和恢复事件
+	SendMessages int // 环形历史保留的最近消息数，发送队列容量为其两倍
 }
 
 func DefaultLimits() Limits {
-	return Limits{SendMessages: 64, ReceiveMessages: 64}
+	return Limits{SendMessages: 1000}
 }
 
 func (l Limits) Validate() error {
-	if l.SendMessages < 1 || l.SendMessages > math.MaxInt32 || l.ReceiveMessages < 1 {
-		return errors.New("session: invalid queue limits")
+	if l.SendMessages < 1 || l.SendMessages > min(math.MaxInt32, math.MaxInt/2) {
+		return errors.New("session: invalid send history limit")
 	}
 	return nil
 }
 
 // Session 跨物理连接保留。Send 将字节包装为 data_type=0 的 GameData。
-// 发送只保证本地接管，容量不足立即返回 ErrWouldBlock。回调中用 RequestClose，
-// 在回调外用 WaitClosed 等待 I/O 和回调退出。Kickout 只允许服务端使用。
+// 发送只保证本地接管。发送队列已满时返回 ErrWouldBlock，不消耗序号，可稍后重试。
+// 恢复历史满时自动淘汰最旧消息。发送和关闭均不等待对端 ACK。
+// 回调中用 RequestClose，回调外用 WaitClosed 等待 I/O 和回调退出。
+// Kickout 只允许服务端使用。
 type Session interface {
 	ID() uint64
 	UserID() string
@@ -72,7 +72,8 @@ type Session interface {
 	Close(context.Context) error
 }
 
-// EventHandler 的回调在同一会话内串行执行。每次 OnOpen 对应一次 OnClose。
+// EventHandler 的回调由同一会话的读协程串行执行。消息回调返回后才读取下一帧，
+// 耗时处理会延迟心跳和后续 ACK。每次 OnOpen 对应一次 OnClose。
 // 服务端等待同账号前一个会话退出时，已被替换或终止的登录不再发布回调。
 type EventHandler interface {
 	OnOpen(context.Context, Session)
@@ -100,6 +101,9 @@ func (BuiltinHandler) OnReconnect(Session) {}
 func (BuiltinHandler) OnClose(Session, error) {}
 
 type Diagnostics interface{ Stats() Stats }
+
+// Stats 中 Acked 只统计对端累计确认的消息，淘汰历史不会推进确认。
+// SendBufBytes 和 OldestUnacked 只统计环形历史中仍保留的包。
 type Stats struct {
 	State                                                    State
 	Generation                                               uint64

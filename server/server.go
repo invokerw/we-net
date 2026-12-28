@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"sync"
-	"sync/atomic"
 
 	"github.com/invokerw/we-net/internal/protocol"
 	"github.com/invokerw/we-net/internal/protocol/secure"
@@ -17,21 +16,20 @@ import (
 )
 
 type Stats struct {
-	Sessions                       int
-	AuthSuccesses, ResumeSuccesses uint64
+	Sessions, Connected, Disconnected int
+	AuthSuccesses, ResumeSuccesses    uint64
 }
 
 type Server struct {
 	endpoints   []string
 	overrides   []transport.Driver
 	drivers     *transport.Registry
-	handler     session.EventHandler
 	auth        map[string]Authenticator
 	limits      Limits
 	compression bool
 	keys        *secure.ServerKey
 
-	mu        sync.Mutex // 同时保护停机和双索引提交，不在锁内执行 I/O 或业务回调
+	mu        sync.Mutex
 	listeners []transport.Listener
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -39,10 +37,7 @@ type Server struct {
 	serveErr  error
 	workers   sync.WaitGroup
 	slots     chan struct{}
-	nextID    atomic.Uint64
-	sessions  map[uint64]*entry
-	users     map[string]*protocol.Session
-	stats     Stats
+	manager   *protocol.Manager
 }
 
 // New 不启动后台协程。未配置认证器时只接受空方法的匿名连接。
@@ -50,8 +45,8 @@ func New(listen []string, h session.EventHandler, opts ...Option) (*Server, erro
 	if len(listen) == 0 || h == nil {
 		return nil, errors.New("server: listener and handler required")
 	}
-	s := &Server{endpoints: slices.Clone(listen), handler: h, limits: DefaultLimits(), auth: make(map[string]Authenticator),
-		sessions: make(map[uint64]*entry), users: make(map[string]*protocol.Session), done: make(chan struct{})}
+	s := &Server{endpoints: slices.Clone(listen), limits: DefaultLimits(), auth: make(map[string]Authenticator),
+		done: make(chan struct{})}
 	for _, opt := range opts {
 		if opt == nil {
 			return nil, errors.New("server: nil option")
@@ -74,6 +69,11 @@ func New(listen []string, h session.EventHandler, opts ...Option) (*Server, erro
 		return nil, errors.New("server: encrypted message limit exceeded")
 	}
 	s.slots = make(chan struct{}, s.limits.Handshakes)
+	s.manager = protocol.NewManager(protocol.ManagerConfig{
+		ReconnectTimeout: s.limits.GracePeriod, HeartbeatTimeout: s.limits.HeartbeatTimeout,
+		HeartbeatInterval: s.limits.HeartbeatInterval, Limits: s.limits.Limits,
+		MaxPlain: s.limits.MaxPlain, Compression: s.compression, Handler: h,
+	})
 	return s, nil
 }
 
@@ -112,6 +112,7 @@ func (s *Server) start(parent context.Context) error {
 	}
 	s.listeners = opened
 	s.mu.Unlock()
+	s.manager.Start()
 	for _, l := range opened {
 		s.workers.Go(func() { s.accept(l) })
 	}
@@ -187,19 +188,7 @@ func (s *Server) stopWhenCanceled() {
 	for _, l := range s.listeners {
 		l.Close()
 	}
-	s.mu.Lock()
-	for _, e := range s.sessions {
-		e.s.Terminate(session.Shutdown)
-	}
-	s.mu.Unlock()
+	s.manager.Close()
 	s.workers.Wait()
 	close(s.done)
-}
-
-func (s *Server) Stats() Stats {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	st := s.stats
-	st.Sessions = len(s.sessions)
-	return st
 }

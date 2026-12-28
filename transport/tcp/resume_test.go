@@ -93,7 +93,10 @@ func TestResumePartialTCPWrite(t *testing.T) {
 	}
 	d := &truncateDriver{Driver: tcp.New(), listening: make(chan string, 1), written: make(chan int, 1)}
 	h := &resumeHandler{opened: make(chan session.Session, 1), messages: make(chan []byte, 1)}
-	s, err := server.New([]string{"tcp://127.0.0.1:0"}, h, server.WithServerKey(key), server.WithDriver(d))
+	limits := server.DefaultLimits()
+	// 整个测试期间没有心跳，补发完成必须独立于对端的下一次 ACK。
+	limits.HeartbeatInterval, limits.HeartbeatTimeout = 10*time.Second, 30*time.Second
+	s, err := server.New([]string{"tcp://127.0.0.1:0"}, h, server.WithServerKey(key), server.WithDriver(d), server.WithLimits(limits))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +156,7 @@ func TestResumePartialTCPWrite(t *testing.T) {
 	}
 	sent := local.(session.Diagnostics)
 	received := remote.(session.Diagnostics)
-	for sent.Stats().Retransmits == 0 || sent.Stats().Acked != 1 {
+	for c.Stats().ResumeSuccesses == 0 || s.Stats().ResumeSuccesses == 0 {
 		select {
 		case <-time.After(time.Millisecond):
 		case <-ctx.Done():

@@ -286,11 +286,16 @@ func TestTwoResumesOnWire(t *testing.T) {
 	bad := append([]byte(nil), auth.SessionToken...)
 	bad[8] ^= 1
 	resume(0, bad, pb.ResumeReject_RESUME_GONE).Close()
-	app, _ := codec.NewPacketCodec(codec.CompressionConfig{}).EncodePacket(codec.NewAppPacket(1, 0, 0, []byte{8, 11}))
+	packetCodec := codec.NewPacketCodec(codec.CompressionConfig{})
+	app, _ := packetCodec.EncodePacket(codec.NewAppPacket(1, 0, 0, []byte{8, 11}))
 	if err := link.WriteRecord(ctx, app); err != nil {
 		t.Fatal(err)
 	}
-	if p, err := protocol.Read(ctx, link); err != nil || p.Type != pb.PacketType_PACKET_ACK || p.Ack != 1 {
+	ping, _ := packetCodec.EncodePacket(codec.NewHeartbeatPacket(pb.HeartbeatMsgId_HEARTBEAT_REQ, 0, nil))
+	if err := link.WriteRecord(ctx, ping); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := protocol.Read(ctx, link); err != nil || p.Type != pb.PacketType_PACKET_HEARTBEAT || p.Ack != 1 {
 		t.Fatal(p, err)
 	}
 	for _, i := range []byte{1, 2} {

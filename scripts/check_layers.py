@@ -17,7 +17,9 @@ for line in packages.splitlines():
     for dep in (path.removeprefix(module) for path in deps if path.startswith(module)):
         if name in {"session", "internal/codec"}:
             forbidden = dep != "proto"
-        elif name in {"proto", "internal/reliable"}:
+        elif name == "internal/reliable":
+            forbidden = dep not in {"internal/codec", "proto"}
+        elif name == "proto":
             forbidden = True
         elif name.split("/")[0] == "transport":
             forbidden = dep.split("/")[0] in {"session", "server", "client"}
