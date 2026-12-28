@@ -114,7 +114,7 @@ func TestAuthenticationAndReplacement(t *testing.T) {
 	}
 	old := wait(t, h.opened)
 	old.SetUserData("binding")
-	if old.ID() != local.ID() || old.AuthData() != "profile" || old.GetUserData() != "binding" || string(local.AuthData().([]byte)) != "welcome" {
+	if old.ID() != local.ID() || local.UserID() != "alice" || old.AuthData() != "profile" || old.GetUserData() != "binding" || string(local.AuthData().([]byte)) != "welcome" {
 		t.Fatal("authentication metadata")
 	}
 	if _, err := login(nil, &pb.SessionAuth{Method: "demo"}); !errors.Is(err, session.AuthDenied) {
@@ -261,18 +261,28 @@ func TestTwoResumesOnWire(t *testing.T) {
 	if err := protocol.ReadControl(ctx, link, pb.SessionMsgId_SESSION_AUTH_ACK, auth); err != nil || !auth.Success {
 		t.Fatal(err)
 	}
+	if auth.HeartbeatIntervalMs != uint32(l.HeartbeatInterval.Milliseconds()) || auth.HeartbeatTimeoutMs != uint32(l.HeartbeatTimeout.Milliseconds()) ||
+		auth.ReconnectTimeoutMs != 500 || auth.MaxPlainBytes != uint32(l.MaxPlain) {
+		t.Fatal("incorrect session limits")
+	}
 	remote := wait(t, h.opened)
-	resume := func(ack uint32, token []byte, reject pb.ResumeReject) transport.Link {
+	resume := func(clientReceived uint32, token []byte, reject pb.ResumeReject) transport.Link {
+		t.Helper()
 		conn := dial()
-		if err := protocol.WriteControl(ctx, conn, pb.SessionMsgId_SESSION_RESUME, &pb.SessionResume{LastAck: ack, SessionToken: token}); err != nil {
+		req := &pb.SessionResume{ClientReceived: clientReceived, SessionToken: token}
+		if err := protocol.WriteControl(ctx, conn, pb.SessionMsgId_SESSION_RESUME, req); err != nil {
 			t.Fatal(err)
 		}
 		resp := new(pb.SessionResumeAck)
 		if err := protocol.ReadControl(ctx, conn, pb.SessionMsgId_SESSION_RESUME_ACK, resp); err != nil {
 			t.Fatal("first frame", err)
 		}
-		if resp.Reject != reject || resp.Success != (reject == 0) || resp.Success && resp.ServerAck != 1 {
-			t.Fatal(resp)
+		want := &pb.SessionResumeAck{Result: &pb.SessionResumeAck_ServerReceived{ServerReceived: 1}}
+		if reject != 0 {
+			want.Result = &pb.SessionResumeAck_Reject{Reject: reject}
+		}
+		if !proto.Equal(resp, want) {
+			t.Fatalf("RESUME_ACK = %v, want %v", resp, want)
 		}
 		return conn
 	}

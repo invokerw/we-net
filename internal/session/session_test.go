@@ -109,7 +109,9 @@ func TestResumeWithHandshake(t *testing.T) {
 		if ack != 1 || s.State() != session.StateResuming {
 			t.Fatal(ack, s.State())
 		}
-		return protocol.WriteControl(ctx, next, pb.SessionMsgId_SESSION_RESUME_ACK, &pb.SessionResumeAck{Success: true, ServerAck: ack})
+		return protocol.WriteControl(ctx, next, pb.SessionMsgId_SESSION_RESUME_ACK, &pb.SessionResumeAck{
+			Result: &pb.SessionResumeAck_ServerReceived{ServerReceived: ack},
+		})
 	})
 	if !replied || err != nil || resumed != 1 || s.sendBuffer.MinSeq() != 2 || len(next.out) != 3 {
 		t.Fatal("incomplete resume", replied, err, resumed)
@@ -161,7 +163,9 @@ func TestResumeFailureKeepsWindow(t *testing.T) {
 		defer cancel()
 		partial := newPipe(2)
 		replied, err := s.ResumeWithHandshake(ctx, partial, 1, func(ack uint32) error {
-			return protocol.WriteControl(ctx, partial, pb.SessionMsgId_SESSION_RESUME_ACK, &pb.SessionResumeAck{Success: true, ServerAck: ack})
+			return protocol.WriteControl(ctx, partial, pb.SessionMsgId_SESSION_RESUME_ACK, &pb.SessionResumeAck{
+				Result: &pb.SessionResumeAck_ServerReceived{ServerReceived: ack},
+			})
 		})
 		if !replied || !errors.Is(err, context.DeadlineExceeded) || read(t, partial).Type != pb.PacketType_PACKET_SESSION || read(t, partial).Seq != 2 {
 			t.Fatal("unexpected resume result", replied, err)
@@ -189,7 +193,8 @@ func TestKickoutEndsSession(t *testing.T) {
 				}
 				synctest.Wait()
 			}
-			err := s.Kickout(&pb.KickoutNotify{Message: "end"})
+			want := &pb.KickoutNotify{Reason: pb.KickoutReason_KICKOUT_MAINTENANCE, Message: "end"}
+			err := s.Kickout(want)
 			if blocked {
 				if err == nil {
 					t.Fatal("expected blocked kickout to fail")
@@ -197,7 +202,7 @@ func TestKickoutEndsSession(t *testing.T) {
 			} else {
 				p := read(t, conn)
 				notice := new(pb.KickoutNotify)
-				if err != nil || p.MsgID != uint16(pb.SessionMsgId_SESSION_KICKOUT) || proto.Unmarshal(p.Payload, notice) != nil || notice.Message != "end" {
+				if err != nil || p.MsgID != uint16(pb.SessionMsgId_SESSION_KICKOUT) || proto.Unmarshal(p.Payload, notice) != nil || !proto.Equal(notice, want) {
 					t.Fatal(p, err)
 				}
 			}

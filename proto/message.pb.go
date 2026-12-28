@@ -21,12 +21,12 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// Type selects the 16-bit MsgID namespace. ACK has no body or MsgID.
+// 帧头 Type 决定如何解释 16 位 MsgID。只有 APP 消耗序号。
 type PacketType int32
 
 const (
 	PacketType_PACKET_APP       PacketType = 0
-	PacketType_PACKET_ACK       PacketType = 1
+	PacketType_PACKET_ACK       PacketType = 1 // 仅使用帧头 Ack，MsgID 为 0，消息体为空
 	PacketType_PACKET_HEARTBEAT PacketType = 2
 	PacketType_PACKET_SESSION   PacketType = 3
 )
@@ -170,7 +170,7 @@ const (
 	SessionMsgId_SESSION_AUTH_ACK   SessionMsgId = 1
 	SessionMsgId_SESSION_RESUME     SessionMsgId = 2
 	SessionMsgId_SESSION_RESUME_ACK SessionMsgId = 3
-	SessionMsgId_SESSION_KICKOUT    SessionMsgId = 4
+	SessionMsgId_SESSION_KICKOUT    SessionMsgId = 4 // 数据阶段由服务端发出
 )
 
 // Enum value maps for SessionMsgId.
@@ -218,14 +218,14 @@ func (SessionMsgId) EnumDescriptor() ([]byte, []int) {
 	return file_proto_message_proto_rawDescGZIP(), []int{3}
 }
 
-// Only BUSY is retryable. Unknown reasons require a new login.
+// 只有 BUSY 允许在恢复期限内重试，未知原因也应终止本次会话。
 type ResumeReject int32
 
 const (
 	ResumeReject_RESUME_UNSPECIFIED ResumeReject = 0
-	ResumeReject_RESUME_BUSY        ResumeReject = 1
-	ResumeReject_RESUME_GONE        ResumeReject = 2
-	ResumeReject_RESUME_HISTORY     ResumeReject = 3
+	ResumeReject_RESUME_BUSY        ResumeReject = 1 // 原连接仍在线或正在恢复
+	ResumeReject_RESUME_GONE        ResumeReject = 2 // 令牌无效、会话已过期或禁用恢复
+	ResumeReject_RESUME_HISTORY     ResumeReject = 3 // 客户端报告的接收位置超出服务端补发窗口
 	ResumeReject_RESUME_SHUTDOWN    ResumeReject = 4
 )
 
@@ -281,6 +281,8 @@ const (
 	KickoutReason_KICKOUT_DUPLICATE_LOGIN KickoutReason = 1
 	KickoutReason_KICKOUT_PROTOCOL_ERROR  KickoutReason = 2
 	KickoutReason_KICKOUT_SHUTDOWN        KickoutReason = 3
+	KickoutReason_KICKOUT_BANNED          KickoutReason = 4
+	KickoutReason_KICKOUT_MAINTENANCE     KickoutReason = 5
 )
 
 // Enum value maps for KickoutReason.
@@ -290,12 +292,16 @@ var (
 		1: "KICKOUT_DUPLICATE_LOGIN",
 		2: "KICKOUT_PROTOCOL_ERROR",
 		3: "KICKOUT_SHUTDOWN",
+		4: "KICKOUT_BANNED",
+		5: "KICKOUT_MAINTENANCE",
 	}
 	KickoutReason_value = map[string]int32{
 		"KICKOUT_UNSPECIFIED":     0,
 		"KICKOUT_DUPLICATE_LOGIN": 1,
 		"KICKOUT_PROTOCOL_ERROR":  2,
 		"KICKOUT_SHUTDOWN":        3,
+		"KICKOUT_BANNED":          4,
+		"KICKOUT_MAINTENANCE":     5,
 	}
 )
 
@@ -326,6 +332,7 @@ func (KickoutReason) EnumDescriptor() ([]byte, []int) {
 	return file_proto_message_proto_rawDescGZIP(), []int{5}
 }
 
+// 双向业务消息。应用按 data_type 定义和解析 payload。
 type GameData struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	DataType      int32                  `protobuf:"varint,1,opt,name=data_type,json=dataType,proto3" json:"data_type,omitempty"`
@@ -378,9 +385,10 @@ func (x *GameData) GetPayload() []byte {
 	return nil
 }
 
+// 心跳时间使用 Unix 毫秒，两个方向的累计确认都放在帧头 Ack 中。
 type HeartbeatReq struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Timestamp     int64                  `protobuf:"varint,1,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	ClientTimeMs  int64                  `protobuf:"varint,1,opt,name=client_time_ms,json=clientTimeMs,proto3" json:"client_time_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -415,19 +423,19 @@ func (*HeartbeatReq) Descriptor() ([]byte, []int) {
 	return file_proto_message_proto_rawDescGZIP(), []int{1}
 }
 
-func (x *HeartbeatReq) GetTimestamp() int64 {
+func (x *HeartbeatReq) GetClientTimeMs() int64 {
 	if x != nil {
-		return x.Timestamp
+		return x.ClientTimeMs
 	}
 	return 0
 }
 
 type HeartbeatResp struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	ClientTimestamp int64                  `protobuf:"varint,1,opt,name=client_timestamp,json=clientTimestamp,proto3" json:"client_timestamp,omitempty"`
-	ServerTimestamp int64                  `protobuf:"varint,2,opt,name=server_timestamp,json=serverTimestamp,proto3" json:"server_timestamp,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ClientTimeMs  int64                  `protobuf:"varint,1,opt,name=client_time_ms,json=clientTimeMs,proto3" json:"client_time_ms,omitempty"` // 原样回显请求时间
+	ServerTimeMs  int64                  `protobuf:"varint,2,opt,name=server_time_ms,json=serverTimeMs,proto3" json:"server_time_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *HeartbeatResp) Reset() {
@@ -460,20 +468,21 @@ func (*HeartbeatResp) Descriptor() ([]byte, []int) {
 	return file_proto_message_proto_rawDescGZIP(), []int{2}
 }
 
-func (x *HeartbeatResp) GetClientTimestamp() int64 {
+func (x *HeartbeatResp) GetClientTimeMs() int64 {
 	if x != nil {
-		return x.ClientTimestamp
+		return x.ClientTimeMs
 	}
 	return 0
 }
 
-func (x *HeartbeatResp) GetServerTimestamp() int64 {
+func (x *HeartbeatResp) GetServerTimeMs() int64 {
 	if x != nil {
-		return x.ServerTimestamp
+		return x.ServerTimeMs
 	}
 	return 0
 }
 
+// 首次登录。应用按 method 定义凭据格式，空方法用于匿名登录。
 type SessionAuth struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Method        string                 `protobuf:"bytes,1,opt,name=method,proto3" json:"method,omitempty"`
@@ -542,21 +551,22 @@ func (x *SessionAuth) GetMetadata() map[string]string {
 	return nil
 }
 
+// 失败时只返回公开的 reason，成功时下发会话身份和连接参数。
 type SessionAuthAck struct {
-	state             protoimpl.MessageState `protogen:"open.v1"`
-	Success           bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
-	Reason            string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
-	SessionToken      []byte                 `protobuf:"bytes,3,opt,name=session_token,json=sessionToken,proto3" json:"session_token,omitempty"`
-	HeartbeatInterval uint32                 `protobuf:"varint,4,opt,name=heartbeat_interval,json=heartbeatInterval,proto3" json:"heartbeat_interval,omitempty"` // milliseconds
-	UserData          []byte                 `protobuf:"bytes,5,opt,name=user_data,json=userData,proto3" json:"user_data,omitempty"`
-	SessionId         uint64                 `protobuf:"varint,6,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	UserId            string                 `protobuf:"bytes,7,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
-	HeartbeatTimeout  uint32                 `protobuf:"varint,8,opt,name=heartbeat_timeout,json=heartbeatTimeout,proto3" json:"heartbeat_timeout,omitempty"` // milliseconds
-	GracePeriod       uint32                 `protobuf:"varint,9,opt,name=grace_period,json=gracePeriod,proto3" json:"grace_period,omitempty"`                // milliseconds, zero disables resume
-	MaxPlain          uint32                 `protobuf:"varint,10,opt,name=max_plain,json=maxPlain,proto3" json:"max_plain,omitempty"`                        // serialized GameData, before compression
-	Compression       bool                   `protobuf:"varint,11,opt,name=compression,proto3" json:"compression,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	Success             bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	Reason              string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	SessionToken        []byte                 `protobuf:"bytes,3,opt,name=session_token,json=sessionToken,proto3" json:"session_token,omitempty"` // 恢复时原样交回服务端
+	HeartbeatIntervalMs uint32                 `protobuf:"varint,4,opt,name=heartbeat_interval_ms,json=heartbeatIntervalMs,proto3" json:"heartbeat_interval_ms,omitempty"`
+	AuthResponse        []byte                 `protobuf:"bytes,5,opt,name=auth_response,json=authResponse,proto3" json:"auth_response,omitempty"` // 认证器返回给客户端的应用数据
+	SessionId           uint64                 `protobuf:"varint,6,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	UserId              string                 `protobuf:"bytes,7,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"` // 匿名登录时为空
+	HeartbeatTimeoutMs  uint32                 `protobuf:"varint,8,opt,name=heartbeat_timeout_ms,json=heartbeatTimeoutMs,proto3" json:"heartbeat_timeout_ms,omitempty"`
+	ReconnectTimeoutMs  uint32                 `protobuf:"varint,9,opt,name=reconnect_timeout_ms,json=reconnectTimeoutMs,proto3" json:"reconnect_timeout_ms,omitempty"` // 0 禁用恢复
+	MaxPlainBytes       uint32                 `protobuf:"varint,10,opt,name=max_plain_bytes,json=maxPlainBytes,proto3" json:"max_plain_bytes,omitempty"`               // 序列化后、压缩前的整条 GameData 上限
+	Compression         bool                   `protobuf:"varint,11,opt,name=compression,proto3" json:"compression,omitempty"`                                          // 允许发送端尝试 LZ4 压缩
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *SessionAuthAck) Reset() {
@@ -610,16 +620,16 @@ func (x *SessionAuthAck) GetSessionToken() []byte {
 	return nil
 }
 
-func (x *SessionAuthAck) GetHeartbeatInterval() uint32 {
+func (x *SessionAuthAck) GetHeartbeatIntervalMs() uint32 {
 	if x != nil {
-		return x.HeartbeatInterval
+		return x.HeartbeatIntervalMs
 	}
 	return 0
 }
 
-func (x *SessionAuthAck) GetUserData() []byte {
+func (x *SessionAuthAck) GetAuthResponse() []byte {
 	if x != nil {
-		return x.UserData
+		return x.AuthResponse
 	}
 	return nil
 }
@@ -638,23 +648,23 @@ func (x *SessionAuthAck) GetUserId() string {
 	return ""
 }
 
-func (x *SessionAuthAck) GetHeartbeatTimeout() uint32 {
+func (x *SessionAuthAck) GetHeartbeatTimeoutMs() uint32 {
 	if x != nil {
-		return x.HeartbeatTimeout
+		return x.HeartbeatTimeoutMs
 	}
 	return 0
 }
 
-func (x *SessionAuthAck) GetGracePeriod() uint32 {
+func (x *SessionAuthAck) GetReconnectTimeoutMs() uint32 {
 	if x != nil {
-		return x.GracePeriod
+		return x.ReconnectTimeoutMs
 	}
 	return 0
 }
 
-func (x *SessionAuthAck) GetMaxPlain() uint32 {
+func (x *SessionAuthAck) GetMaxPlainBytes() uint32 {
 	if x != nil {
-		return x.MaxPlain
+		return x.MaxPlainBytes
 	}
 	return 0
 }
@@ -666,12 +676,13 @@ func (x *SessionAuthAck) GetCompression() bool {
 	return false
 }
 
+// 恢复进度只放在消息体中，帧头 Seq 和 Ack 均为 0。
 type SessionResume struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionToken  []byte                 `protobuf:"bytes,1,opt,name=session_token,json=sessionToken,proto3" json:"session_token,omitempty"`
-	LastAck       uint32                 `protobuf:"varint,2,opt,name=last_ack,json=lastAck,proto3" json:"last_ack,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	SessionToken   []byte                 `protobuf:"bytes,1,opt,name=session_token,json=sessionToken,proto3" json:"session_token,omitempty"`
+	ClientReceived uint32                 `protobuf:"varint,2,opt,name=client_received,json=clientReceived,proto3" json:"client_received,omitempty"` // 客户端连续收到的最后一个下行 APP 序号，0 表示尚未收到
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SessionResume) Reset() {
@@ -711,20 +722,22 @@ func (x *SessionResume) GetSessionToken() []byte {
 	return nil
 }
 
-func (x *SessionResume) GetLastAck() uint32 {
+func (x *SessionResume) GetClientReceived() uint32 {
 	if x != nil {
-		return x.LastAck
+		return x.ClientReceived
 	}
 	return 0
 }
 
 type SessionResumeAck struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
-	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
-	ServerAck     uint32                 `protobuf:"varint,3,opt,name=server_ack,json=serverAck,proto3" json:"server_ack,omitempty"`
-	UserData      []byte                 `protobuf:"bytes,4,opt,name=user_data,json=userData,proto3" json:"user_data,omitempty"`
-	Reject        ResumeReject           `protobuf:"varint,5,opt,name=reject,proto3,enum=wenet.ResumeReject" json:"reject,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 必须选择一项。成功时即使尚未收到上行 APP，也要显式发送 server_received = 0。
+	//
+	// Types that are valid to be assigned to Result:
+	//
+	//	*SessionResumeAck_ServerReceived
+	//	*SessionResumeAck_Reject
+	Result        isSessionResumeAck_Result `protobuf_oneof:"result"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -759,45 +772,51 @@ func (*SessionResumeAck) Descriptor() ([]byte, []int) {
 	return file_proto_message_proto_rawDescGZIP(), []int{6}
 }
 
-func (x *SessionResumeAck) GetSuccess() bool {
+func (x *SessionResumeAck) GetResult() isSessionResumeAck_Result {
 	if x != nil {
-		return x.Success
-	}
-	return false
-}
-
-func (x *SessionResumeAck) GetReason() string {
-	if x != nil {
-		return x.Reason
-	}
-	return ""
-}
-
-func (x *SessionResumeAck) GetServerAck() uint32 {
-	if x != nil {
-		return x.ServerAck
-	}
-	return 0
-}
-
-func (x *SessionResumeAck) GetUserData() []byte {
-	if x != nil {
-		return x.UserData
+		return x.Result
 	}
 	return nil
 }
 
+func (x *SessionResumeAck) GetServerReceived() uint32 {
+	if x != nil {
+		if x, ok := x.Result.(*SessionResumeAck_ServerReceived); ok {
+			return x.ServerReceived
+		}
+	}
+	return 0
+}
+
 func (x *SessionResumeAck) GetReject() ResumeReject {
 	if x != nil {
-		return x.Reject
+		if x, ok := x.Result.(*SessionResumeAck_Reject); ok {
+			return x.Reject
+		}
 	}
 	return ResumeReject_RESUME_UNSPECIFIED
 }
 
+type isSessionResumeAck_Result interface {
+	isSessionResumeAck_Result()
+}
+
+type SessionResumeAck_ServerReceived struct {
+	ServerReceived uint32 `protobuf:"varint,1,opt,name=server_received,json=serverReceived,proto3,oneof"` // 服务端连续收到的最后一个上行 APP 序号
+}
+
+type SessionResumeAck_Reject struct {
+	Reject ResumeReject `protobuf:"varint,2,opt,name=reject,proto3,enum=wenet.ResumeReject,oneof"`
+}
+
+func (*SessionResumeAck_ServerReceived) isSessionResumeAck_Result() {}
+
+func (*SessionResumeAck_Reject) isSessionResumeAck_Result() {}
+
 type KickoutNotify struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Reason        KickoutReason          `protobuf:"varint,1,opt,name=reason,proto3,enum=wenet.KickoutReason" json:"reason,omitempty"`
-	Message       string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
+	Message       string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"` // 可选的用户提示
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -853,12 +872,12 @@ const file_proto_message_proto_rawDesc = "" +
 	"\x13proto/message.proto\x12\x05wenet\"A\n" +
 	"\bGameData\x12\x1b\n" +
 	"\tdata_type\x18\x01 \x01(\x05R\bdataType\x12\x18\n" +
-	"\apayload\x18\x02 \x01(\fR\apayload\",\n" +
-	"\fHeartbeatReq\x12\x1c\n" +
-	"\ttimestamp\x18\x01 \x01(\x03R\ttimestamp\"e\n" +
-	"\rHeartbeatResp\x12)\n" +
-	"\x10client_timestamp\x18\x01 \x01(\x03R\x0fclientTimestamp\x12)\n" +
-	"\x10server_timestamp\x18\x02 \x01(\x03R\x0fserverTimestamp\"\xe1\x01\n" +
+	"\apayload\x18\x02 \x01(\fR\apayload\"4\n" +
+	"\fHeartbeatReq\x12$\n" +
+	"\x0eclient_time_ms\x18\x01 \x01(\x03R\fclientTimeMs\"[\n" +
+	"\rHeartbeatResp\x12$\n" +
+	"\x0eclient_time_ms\x18\x01 \x01(\x03R\fclientTimeMs\x12$\n" +
+	"\x0eserver_time_ms\x18\x02 \x01(\x03R\fserverTimeMs\"\xe1\x01\n" +
 	"\vSessionAuth\x12\x16\n" +
 	"\x06method\x18\x01 \x01(\tR\x06method\x12\x18\n" +
 	"\apayload\x18\x02 \x01(\fR\apayload\x12%\n" +
@@ -866,31 +885,28 @@ const file_proto_message_proto_rawDesc = "" +
 	"\bmetadata\x18\x04 \x03(\v2 .wenet.SessionAuth.MetadataEntryR\bmetadata\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xfa\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa6\x03\n" +
 	"\x0eSessionAuthAck\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\x12#\n" +
-	"\rsession_token\x18\x03 \x01(\fR\fsessionToken\x12-\n" +
-	"\x12heartbeat_interval\x18\x04 \x01(\rR\x11heartbeatInterval\x12\x1b\n" +
-	"\tuser_data\x18\x05 \x01(\fR\buserData\x12\x1d\n" +
+	"\rsession_token\x18\x03 \x01(\fR\fsessionToken\x122\n" +
+	"\x15heartbeat_interval_ms\x18\x04 \x01(\rR\x13heartbeatIntervalMs\x12#\n" +
+	"\rauth_response\x18\x05 \x01(\fR\fauthResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x06 \x01(\x04R\tsessionId\x12\x17\n" +
-	"\auser_id\x18\a \x01(\tR\x06userId\x12+\n" +
-	"\x11heartbeat_timeout\x18\b \x01(\rR\x10heartbeatTimeout\x12!\n" +
-	"\fgrace_period\x18\t \x01(\rR\vgracePeriod\x12\x1b\n" +
-	"\tmax_plain\x18\n" +
-	" \x01(\rR\bmaxPlain\x12 \n" +
-	"\vcompression\x18\v \x01(\bR\vcompression\"O\n" +
+	"\auser_id\x18\a \x01(\tR\x06userId\x120\n" +
+	"\x14heartbeat_timeout_ms\x18\b \x01(\rR\x12heartbeatTimeoutMs\x120\n" +
+	"\x14reconnect_timeout_ms\x18\t \x01(\rR\x12reconnectTimeoutMs\x12&\n" +
+	"\x0fmax_plain_bytes\x18\n" +
+	" \x01(\rR\rmaxPlainBytes\x12 \n" +
+	"\vcompression\x18\v \x01(\bR\vcompression\"]\n" +
 	"\rSessionResume\x12#\n" +
-	"\rsession_token\x18\x01 \x01(\fR\fsessionToken\x12\x19\n" +
-	"\blast_ack\x18\x02 \x01(\rR\alastAck\"\xad\x01\n" +
-	"\x10SessionResumeAck\x12\x18\n" +
-	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\x1d\n" +
-	"\n" +
-	"server_ack\x18\x03 \x01(\rR\tserverAck\x12\x1b\n" +
-	"\tuser_data\x18\x04 \x01(\fR\buserData\x12+\n" +
-	"\x06reject\x18\x05 \x01(\x0e2\x13.wenet.ResumeRejectR\x06reject\"W\n" +
+	"\rsession_token\x18\x01 \x01(\fR\fsessionToken\x12'\n" +
+	"\x0fclient_received\x18\x02 \x01(\rR\x0eclientReceived\"v\n" +
+	"\x10SessionResumeAck\x12)\n" +
+	"\x0fserver_received\x18\x01 \x01(\rH\x00R\x0eserverReceived\x12-\n" +
+	"\x06reject\x18\x02 \x01(\x0e2\x13.wenet.ResumeRejectH\x00R\x06rejectB\b\n" +
+	"\x06result\"W\n" +
 	"\rKickoutNotify\x12,\n" +
 	"\x06reason\x18\x01 \x01(\x0e2\x14.wenet.KickoutReasonR\x06reason\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage*V\n" +
@@ -918,12 +934,14 @@ const file_proto_message_proto_rawDesc = "" +
 	"\vRESUME_BUSY\x10\x01\x12\x0f\n" +
 	"\vRESUME_GONE\x10\x02\x12\x12\n" +
 	"\x0eRESUME_HISTORY\x10\x03\x12\x13\n" +
-	"\x0fRESUME_SHUTDOWN\x10\x04*w\n" +
+	"\x0fRESUME_SHUTDOWN\x10\x04*\xa4\x01\n" +
 	"\rKickoutReason\x12\x17\n" +
 	"\x13KICKOUT_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17KICKOUT_DUPLICATE_LOGIN\x10\x01\x12\x1a\n" +
 	"\x16KICKOUT_PROTOCOL_ERROR\x10\x02\x12\x14\n" +
-	"\x10KICKOUT_SHUTDOWN\x10\x03B\"Z github.com/invokerw/we-net/protob\x06proto3"
+	"\x10KICKOUT_SHUTDOWN\x10\x03\x12\x12\n" +
+	"\x0eKICKOUT_BANNED\x10\x04\x12\x17\n" +
+	"\x13KICKOUT_MAINTENANCE\x10\x05B\"Z github.com/invokerw/we-net/protob\x06proto3"
 
 var (
 	file_proto_message_proto_rawDescOnce sync.Once
@@ -971,6 +989,10 @@ func init() { file_proto_message_proto_init() }
 func file_proto_message_proto_init() {
 	if File_proto_message_proto != nil {
 		return
+	}
+	file_proto_message_proto_msgTypes[6].OneofWrappers = []any{
+		(*SessionResumeAck_ServerReceived)(nil),
+		(*SessionResumeAck_Reject)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

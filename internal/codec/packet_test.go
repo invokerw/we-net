@@ -23,7 +23,9 @@ func TestDesignVectors(t *testing.T) {
 	}{
 		{NewAppPacket(1, 0, 0, nil), &pb.GameData{DataType: 1, Payload: []byte("\x0a\x017\x12\x06game-1")}, "0000001b0000000100000000000000000801120b0a0137120667616d652d31"},
 		{NewAppPacket(43, 103, 0, nil), &pb.GameData{DataType: 11}, "0000000e0000002b0000006700000000080b"},
-		{NewSessionPacket(pb.SessionMsgId_SESSION_RESUME_ACK, nil), &pb.SessionResumeAck{Success: true, ServerAck: 42}, "000000100000000000000000030000030801182a"},
+		{NewSessionPacket(pb.SessionMsgId_SESSION_RESUME_ACK, nil), &pb.SessionResumeAck{
+			Result: &pb.SessionResumeAck_ServerReceived{ServerReceived: 42},
+		}, "0000000e000000000000000003000003082a"},
 	} {
 		v.p.Payload, _ = proto.Marshal(v.msg)
 		out := &shortWriter{n: 2}

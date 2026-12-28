@@ -49,7 +49,7 @@ if err := s.Send(&pb.GameData{DataType: 1, Payload: []byte("hello")}); err != ni
 
 默认仅允许空方法的匿名连接。注册 `server.WithAuthenticator(method, fn)` 后，仅已注册的方法可以登录。客户端用 `client.WithAuth(&pb.SessionAuth{Method: method, Payload: ticket})` 传入凭据。
 
-认证器接收带有截止时间的 `context.Context` 和完整的 `SessionAuth`，校验凭据后返回 `*server.AuthResult`。`UserID` 是可信的非空账号标识。服务端的 `s.AuthData()` 返回认证器的 `UserData`，客户端的 `s.AuthData()` 返回认证器发给客户端的 `Response` 字节。业务层可独立使用 `SetUserData` 和 `GetUserData` 保存绑定。
+认证器接收带有截止时间的 `context.Context` 和完整的 `SessionAuth`，校验凭据后返回 `*server.AuthResult`。`UserID` 是可信的非空账号标识。`UserData` 只保存在服务端，`Response` 通过 `SessionAuthAck.auth_response` 发给客户端。两端用 `s.AuthData()` 读取各自的认证数据。业务层可独立使用 `SetUserData` 和 `GetUserData` 保存绑定。
 
 服务端写出成功应答后登记会话。`srv.Manager().GetSession(id)` 按会话 ID 查询，`srv.Manager().GetSessionByUserID(userID)` 按非空用户 ID 查询。同账号重新登录会替换两张索引，随后在锁外踢出旧会话，通知 `OnSessionDestroyed`，再调用 `OnSessionNew`。不同连接的回调可能并发，业务清理绑定时应核对会话 ID。
 
@@ -63,11 +63,14 @@ if err := s.Send(&pb.GameData{DataType: 1, Payload: []byte("hello")}); err != ni
 
 ## 断线恢复
 
-客户端通过 `c.OnDisconnect` 通知断线，随后退避重拨原端点。两端在 `StateDisconnected` 期间仍可发送 APP。`RESUME.last_ack` 报告客户端连续收到的下行序号，`RESUME_ACK.server_ack` 报告服务端连续收到的上行序号。
+客户端通过 `c.OnDisconnect` 通知断线，随后退避重拨原端点。两端在 `StateDisconnected` 期间仍可发送 APP。恢复请求 `SessionResume.client_received` 报告客户端连续收到的最后一个下行序号。服务端在 `SessionResumeAck.result` 中选择一项返回。
+
+- `server_received` 表示恢复成功，值为服务端连续收到的最后一个上行序号。显式的 `0` 表示尚未收到上行 APP。
+- `reject` 表示恢复失败。只有 `RESUME_BUSY` 允许在保留期内重试。缺少结果视为协议错误。
 
 **服务端先写恢复应答，双方再按原序号同步补发未确认消息。** 补发成功后才裁剪缓冲区、清空旧队列并换上新连接。`s.OnResume` 在会话锁外执行，原有身份和业务绑定继续有效，服务端不会再次调用 `OnSessionNew`。恢复期间的 `Send` 可能等待补发结束。
 
-如果两端都积压了超过传输缓冲区容量的数据，双方可能同时等待写入。握手超时会终止本次恢复。暂时仍在线或网络故障时，客户端在保留期内重试。凭据无效、会话已过期或确认位置超出窗口时，需要重新登录并同步业务状态。令牌只在原服务端实例内有效。
+如果两端都积压了超过传输缓冲区容量的数据，双方可能同时等待写入。握手超时会终止本次恢复尝试。遇到网络故障时，客户端在保留期内重试。凭据无效、会话已过期或确认位置超出窗口时，需要重新登录并同步业务状态。令牌只在原服务端实例内有效。
 
 ## 容量与传输
 

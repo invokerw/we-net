@@ -1,17 +1,22 @@
 syntax = "proto3";
 
 package wenet;
+
 option go_package = "github.com/invokerw/we-net/proto";
 
-// Type selects the 16-bit MsgID namespace. ACK has no body or MsgID.
+// 帧头 Type 决定如何解释 16 位 MsgID。只有 APP 消耗序号。
 enum PacketType {
   PACKET_APP = 0;
-  PACKET_ACK = 1;
+  PACKET_ACK = 1; // 仅使用帧头 Ack，MsgID 为 0，消息体为空
   PACKET_HEARTBEAT = 2;
   PACKET_SESSION = 3;
 }
 
-enum AppMsgID { APP_GAME_DATA = 0; }
+enum AppMsgID {
+  APP_GAME_DATA = 0;
+}
+
+// 双向业务消息。应用按 data_type 定义和解析 payload。
 message GameData {
   int32 data_type = 1;
   bytes payload = 2;
@@ -21,10 +26,15 @@ enum HeartbeatMsgId {
   HEARTBEAT_REQ = 0;
   HEARTBEAT_RESP = 1;
 }
-message HeartbeatReq { int64 timestamp = 1; }
+
+// 心跳时间使用 Unix 毫秒，两个方向的累计确认都放在帧头 Ack 中。
+message HeartbeatReq {
+  int64 client_time_ms = 1;
+}
+
 message HeartbeatResp {
-  int64 client_timestamp = 1;
-  int64 server_timestamp = 2;
+  int64 client_time_ms = 1; // 原样回显请求时间
+  int64 server_time_ms = 2;
 }
 
 enum SessionMsgId {
@@ -32,53 +42,65 @@ enum SessionMsgId {
   SESSION_AUTH_ACK = 1;
   SESSION_RESUME = 2;
   SESSION_RESUME_ACK = 3;
-  SESSION_KICKOUT = 4;
+  SESSION_KICKOUT = 4; // 数据阶段由服务端发出
 }
+
+// 首次登录。应用按 method 定义凭据格式，空方法用于匿名登录。
 message SessionAuth {
   string method = 1;
   bytes payload = 2;
   string client_version = 3;
-  map<string,string> metadata = 4;
+  map<string, string> metadata = 4;
 }
+
+// 失败时只返回公开的 reason，成功时下发会话身份和连接参数。
 message SessionAuthAck {
   bool success = 1;
   string reason = 2;
-  bytes session_token = 3;
-  uint32 heartbeat_interval = 4; // milliseconds
-  bytes user_data = 5;
+  bytes session_token = 3; // 恢复时原样交回服务端
+  uint32 heartbeat_interval_ms = 4;
+  bytes auth_response = 5; // 认证器返回给客户端的应用数据
   uint64 session_id = 6;
-  string user_id = 7;
-  uint32 heartbeat_timeout = 8; // milliseconds
-  uint32 grace_period = 9; // milliseconds, zero disables resume
-  uint32 max_plain = 10; // serialized GameData, before compression
-  bool compression = 11;
+  string user_id = 7; // 匿名登录时为空
+  uint32 heartbeat_timeout_ms = 8;
+  uint32 reconnect_timeout_ms = 9; // 0 禁用恢复
+  uint32 max_plain_bytes = 10; // 序列化后、压缩前的整条 GameData 上限
+  bool compression = 11; // 允许发送端尝试 LZ4 压缩
 }
+
+// 恢复进度只放在消息体中，帧头 Seq 和 Ack 均为 0。
 message SessionResume {
   bytes session_token = 1;
-  uint32 last_ack = 2;
+  uint32 client_received = 2; // 客户端连续收到的最后一个下行 APP 序号，0 表示尚未收到
 }
+
 message SessionResumeAck {
-  bool success = 1;
-  string reason = 2;
-  uint32 server_ack = 3;
-  bytes user_data = 4;
-  ResumeReject reject = 5;
+  // 必须选择一项。成功时即使尚未收到上行 APP，也要显式发送 server_received = 0。
+  oneof result {
+    uint32 server_received = 1; // 服务端连续收到的最后一个上行 APP 序号
+    ResumeReject reject = 2;
+  }
 }
-// Only BUSY is retryable. Unknown reasons require a new login.
+
+// 只有 BUSY 允许在恢复期限内重试，未知原因也应终止本次会话。
 enum ResumeReject {
   RESUME_UNSPECIFIED = 0;
-  RESUME_BUSY = 1;
-  RESUME_GONE = 2;
-  RESUME_HISTORY = 3;
+  RESUME_BUSY = 1; // 原连接仍在线或正在恢复
+  RESUME_GONE = 2; // 令牌无效、会话已过期或禁用恢复
+  RESUME_HISTORY = 3; // 客户端报告的接收位置超出服务端补发窗口
   RESUME_SHUTDOWN = 4;
 }
+
 message KickoutNotify {
   KickoutReason reason = 1;
-  string message = 2;
+  string message = 2; // 可选的用户提示
 }
+
 enum KickoutReason {
   KICKOUT_UNSPECIFIED = 0;
   KICKOUT_DUPLICATE_LOGIN = 1;
   KICKOUT_PROTOCOL_ERROR = 2;
   KICKOUT_SHUTDOWN = 3;
+  KICKOUT_BANNED = 4;
+  KICKOUT_MAINTENANCE = 5;
 }

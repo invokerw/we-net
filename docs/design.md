@@ -366,13 +366,13 @@ wirePayload = uint32_be(rawPayloadBytes) | LZ4 Block
 
 `Seq=43`、`Ack=103`。内层消息为空，外层只有 `data_type=11` 两个字节。Length 为 14。不能因为内层为空而在网络层拒绝合法业务。
 
-**C　恢复成功并报告已收 C42，20 字节**
+**C　csNet 恢复成功并报告已收 C42，20 字节**
 
 ```text
 00 00 00 10 | 00 00 00 00 | 00 00 00 00 | 03 | 00 | 00 03 | 08 01 18 2a
 ```
 
-头部 `Ack=0`，`08 01` 表示成功，`18 2a` 表示 Protobuf 第三个字段 `server_ack=42`。如果客户端误用头部 Ack，可能会从开头重发或错误拒绝恢复。
+头部 `Ack=0`，`08 01` 表示成功，`18 2a` 表示 Protobuf 第三个字段 `server_ack=42`。如果客户端误用头部 Ack，可能会从开头重发或错误拒绝恢复。we-net 的恢复应答改用 `oneof`，对应的 18 字节帧见[第 7.6 节](#76-同步补发与连接提交)。
 
 **源码入口**　[帧定义](../internal/codec/packet.go#L10) · [编解码](../internal/codec/packet_codec.go#L30) · [压缩](../internal/codec/compression.go) · [工厂](../internal/codec/message_factory.go) · [控制协议](../proto/message.proto) · [业务协议](../../protocol/game/game.proto)
 
@@ -534,6 +534,8 @@ Go Client 默认最多尝试 10 次，每次拨号前依次等 0.1、0.2、0.5�
 
 [首次认证](../server/handshake.go) 通过后，`Manager.NewSession(conn)` 分配 ID 并启动发送协程。`SetAuth` 设置身份和认证数据，`SetPacketHooks` 安装计数器，`OnMessage` 安装业务分发器。此时只有握手协程持有新会话。写认证应答失败会关闭新会话，原账号索引保持不变。
 
+`SessionAuthAck` 通过 `auth_response` 下发认证器的 `Response`，服务端的 `UserData` 保留在本地。`heartbeat_interval_ms`、`heartbeat_timeout_ms`、`reconnect_timeout_ms` 使用毫秒，恢复期限为 0 时禁用重连。`max_plain_bytes` 限制序列化后、压缩前的 `GameData` 字节数。
+
 `AddSession` 在一个临界区内登记 ID 和非空用户 ID，删除同账号旧 ID 并返回旧会话。服务端在锁外调用旧会话的 `Kickout` 和销毁回调，再通知新会话。多个连接的回调可能交错。业务更新账号绑定时应核对当前会话 ID，避免旧事件误删或覆盖新绑定。
 
 ### 7.2 状态和资源归属
@@ -580,12 +582,20 @@ Send(GameData)
 
 [客户端](../client/resume.go) 在读循环中重拨原端点。服务端验证当前会话的随机令牌。双方调用 `ResumeWithHandshake`，服务端传入应答函数，客户端已读到成功应答，传入 `nil`。
 
+[恢复协议](../proto/message.proto) 中，客户端用 `client_received` 报告已收下行序号。服务端在 `SessionResumeAck.result` 中返回上行接收序号 `server_received` 或拒绝码 `reject`。空应答按协议错误处理。恢复失败时，服务端保留内部错误详情，线上只发送拒绝码。
+
+与第 4.5 节示例 C 对应的 we-net 帧共 18 字节。`08 2a` 表示恢复成功且服务端已收 C42。尚未收到上行 APP 时，成功应答的消息体为 `08 00`。拒绝恢复且允许重试时，消息体为 `10 01`，即 `RESUME_BUSY`。
+
+```text
+00 00 00 0e | 00 00 00 00 | 00 00 00 00 | 03 | 00 | 00 03 | 08 2a
+```
+
 ```text
 持有会话锁
     仅允许从 Disconnected 恢复，校验对端 ACK 是否落在窗口内
     切到 Resuming
     服务端先写 RESUME_ACK，携带本端最后连续接收序号
-    对 GetUnacked(peerAck) 的每条 APP 复制包头，更新 ACK，按原序号写出
+    对 GetUnacked(peerReceived) 的每条 APP 复制包头，更新 ACK，按原序号写出
     如应答或补发失败，退回 Disconnected，保留原窗口和断开时间
     成功后提交 ACK，排空旧队列，换上新连接，更新时间，切到 Connected
 释放会话锁，调用 OnResume
@@ -668,7 +678,7 @@ T 秒内需要的载荷字节   b₀ + v × T
 
 ### 9.2 业务请求结果未知时怎么做
 
-回到开头的玩家查询。另设一个与第 6 节收包顺序不同的例子。若查询请求是 C42，服务端在恢复时报告 `server_ack=42`，则客户端无需重发 C42。若响应已作为 S104 进入服务端历史，而客户端报告 `last_ack=103`，服务端会补发 S104。若 Gate 在收到 C42 后向 Game 转发失败，可能根本没有 S104。这两种情况对网络 ACK 而言完全一样。
+回到开头的玩家查询。另设一个与第 6 节收包顺序不同的例子。若查询请求是 C42，服务端在恢复时报告 `server_received=42`，则客户端无需重发 C42。若响应已作为 S104 进入服务端历史，而客户端报告 `client_received=103`，服务端会补发 S104。若 Gate 在收到 C42 后向 Game 转发失败，可能根本没有 S104。这两种情况对网络 ACK 而言完全一样。
 
 新项目可以按操作性质处理。
 

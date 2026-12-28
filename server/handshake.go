@@ -91,12 +91,16 @@ func (s *Server) login(ctx context.Context, link protocol.Link, payload []byte) 
 		return nil
 	})
 	ack := &pb.SessionAuthAck{
-		Success: true, SessionId: sess.ID(), SessionToken: sess.Token(),
-		UserId: result.UserID, UserData: result.Response,
-		HeartbeatInterval: uint32(s.manager.HeartbeatInterval().Milliseconds()),
-		HeartbeatTimeout:  uint32(s.limits.HeartbeatTimeout.Milliseconds()),
-		GracePeriod:       uint32(s.limits.ReconnectTimeout.Milliseconds()),
-		MaxPlain:          uint32(s.limits.MaxPlain), Compression: s.compression,
+		Success:             true,
+		SessionId:           sess.ID(),
+		SessionToken:        sess.Token(),
+		UserId:              result.UserID,
+		AuthResponse:        result.Response,
+		HeartbeatIntervalMs: uint32(s.manager.HeartbeatInterval().Milliseconds()),
+		HeartbeatTimeoutMs:  uint32(s.limits.HeartbeatTimeout.Milliseconds()),
+		ReconnectTimeoutMs:  uint32(s.limits.ReconnectTimeout.Milliseconds()),
+		MaxPlainBytes:       uint32(s.limits.MaxPlain),
+		Compression:         s.compression,
 	}
 	if err := protocol.WriteControl(ctx, link, pb.SessionMsgId_SESSION_AUTH_ACK, ack); err != nil {
 		sess.Close()
@@ -134,8 +138,9 @@ func (s *Server) resume(ctx context.Context, link protocol.Link, payload []byte)
 	err := session.SessionGone
 	if sess != nil && subtle.ConstantTimeCompare(sess.Token(), req.SessionToken) == 1 &&
 		s.limits.ReconnectTimeout > 0 && !sess.IsReconnectTimeout(s.limits.ReconnectTimeout) {
-		replied, err = sess.ResumeWithHandshake(ctx, link, req.LastAck, func(ack uint32) error {
-			return protocol.WriteControl(ctx, link, pb.SessionMsgId_SESSION_RESUME_ACK, &pb.SessionResumeAck{Success: true, ServerAck: ack})
+		replied, err = sess.ResumeWithHandshake(ctx, link, req.ClientReceived, func(serverReceived uint32) error {
+			ack := &pb.SessionResumeAck{Result: &pb.SessionResumeAck_ServerReceived{ServerReceived: serverReceived}}
+			return protocol.WriteControl(ctx, link, pb.SessionMsgId_SESSION_RESUME_ACK, ack)
 		})
 	}
 	if err == nil {
@@ -150,7 +155,8 @@ func (s *Server) resume(ctx context.Context, link protocol.Link, payload []byte)
 		case errors.Is(err, session.CursorMismatch):
 			code = pb.ResumeReject_RESUME_HISTORY
 		}
-		_ = protocol.WriteControl(ctx, link, pb.SessionMsgId_SESSION_RESUME_ACK, &pb.SessionResumeAck{Reason: err.Error(), Reject: code})
+		ack := &pb.SessionResumeAck{Result: &pb.SessionResumeAck_Reject{Reject: code}}
+		_ = protocol.WriteControl(ctx, link, pb.SessionMsgId_SESSION_RESUME_ACK, ack)
 	}
 	return nil, err
 }

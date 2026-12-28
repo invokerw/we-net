@@ -233,7 +233,9 @@ func (c *Client) login(ctx context.Context) (protocol.Link, *pb.SessionAuthAck, 
 	if c.key != nil {
 		maxSize = protocol.MaxEncrypted
 	}
-	if ack.SessionId == 0 || len(ack.SessionToken) == 0 || ack.HeartbeatInterval == 0 || ack.HeartbeatTimeout <= ack.HeartbeatInterval || ack.MaxPlain == 0 || ack.MaxPlain > maxSize {
+	if ack.SessionId == 0 || len(ack.SessionToken) == 0 ||
+		ack.HeartbeatIntervalMs == 0 || ack.HeartbeatTimeoutMs <= ack.HeartbeatIntervalMs ||
+		ack.MaxPlainBytes == 0 || ack.MaxPlainBytes > maxSize {
 		return link, nil, session.ProtocolError
 	}
 	return link, ack, nil

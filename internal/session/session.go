@@ -93,8 +93,8 @@ func NewClientSession(conn protocol.Link, ack *pb.SessionAuthAck) *SessionImpl {
 	c := codec.NewPacketCodec(codec.CompressionConfig{Enabled: ack.Compression})
 	s := NewSession(ack.SessionId, conn, codec.NewMessageFactory(), c, nil)
 	s.client = true
-	s.maxPlain = int(ack.MaxPlain)
-	s.SetAuth(ack.UserId, ack.UserData)
+	s.maxPlain = int(ack.MaxPlainBytes)
+	s.SetAuth(ack.UserId, ack.AuthResponse)
 	return s
 }
 
@@ -329,10 +329,10 @@ func (s *SessionImpl) disconnectLocked() {
 }
 
 // ResumeWithHandshake 在持锁期间写应答、补发、提交连接。业务恢复回调在锁外执行。
-// 返回 true 表示已开始写成功应答，调用方不能再向该连接写失败应答。
-func (s *SessionImpl) ResumeWithHandshake(ctx context.Context, conn protocol.Link, clientAck uint32, sendResponse func(uint32) error) (bool, error) {
+// peerReceived 是对端连续收到的最后一个 APP 序号。返回 true 表示已开始写成功应答，不能再写失败应答。
+func (s *SessionImpl) ResumeWithHandshake(ctx context.Context, conn protocol.Link, peerReceived uint32, sendResponse func(uint32) error) (bool, error) {
 	s.mu.Lock()
-	responseSent, err := s.resume(ctx, conn, clientAck, sendResponse)
+	responseSent, err := s.resume(ctx, conn, peerReceived, sendResponse)
 	onResume := s.onResume
 	s.mu.Unlock()
 	if err == nil && onResume != nil {
@@ -403,15 +403,15 @@ func (s *SessionImpl) SendHeartbeat() error {
 	if s.State() != session.StateConnected {
 		return nil
 	}
-	payload, err := proto.Marshal(&pb.HeartbeatReq{Timestamp: time.Now().UnixMilli()})
+	payload, err := proto.Marshal(&pb.HeartbeatReq{ClientTimeMs: time.Now().UnixMilli()})
 	if err != nil {
 		return err
 	}
 	return s.enqueue(codec.NewHeartbeatPacket(pb.HeartbeatMsgId_HEARTBEAT_REQ, s.recvTracker.LastSeq(), payload))
 }
 
-func (s *SessionImpl) sendHeartbeatResp(clientTimeStamp int64) error {
-	payload, err := proto.Marshal(&pb.HeartbeatResp{ClientTimestamp: clientTimeStamp, ServerTimestamp: time.Now().UnixMilli()})
+func (s *SessionImpl) sendHeartbeatResp(clientTimeMS int64) error {
+	payload, err := proto.Marshal(&pb.HeartbeatResp{ClientTimeMs: clientTimeMS, ServerTimeMs: time.Now().UnixMilli()})
 	if err != nil {
 		return fmt.Errorf("marshal heartbeat response: %w", err)
 	}
@@ -455,10 +455,10 @@ func (s *SessionImpl) handleHeartbeatPacket(packet *codec.Packet) error {
 	if err := proto.Unmarshal(packet.Payload, req); err != nil {
 		return fmt.Errorf("unmarshal heartbeat request: %w", err)
 	}
-	return s.sendHeartbeatResp(req.Timestamp)
+	return s.sendHeartbeatResp(req.ClientTimeMs)
 }
 
-func (s *SessionImpl) resume(ctx context.Context, conn protocol.Link, clientAck uint32, sendResponse func(uint32) error) (bool, error) {
+func (s *SessionImpl) resume(ctx context.Context, conn protocol.Link, peerReceived uint32, sendResponse func(uint32) error) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -468,8 +468,8 @@ func (s *SessionImpl) resume(ctx context.Context, conn protocol.Link, clientAck 
 	if s.State() != session.StateDisconnected {
 		return false, session.Busy
 	}
-	if !s.sendBuffer.CanResumeFrom(clientAck) {
-		return false, fmt.Errorf("%w: clientAck=%d, bufferMin=%d, bufferMax=%d", session.CursorMismatch, clientAck, s.sendBuffer.MinSeq(), s.sendBuffer.MaxSeq())
+	if !s.sendBuffer.CanResumeFrom(peerReceived) {
+		return false, fmt.Errorf("%w: peerReceived=%d, bufferMin=%d, bufferMax=%d", session.CursorMismatch, peerReceived, s.sendBuffer.MinSeq(), s.sendBuffer.MaxSeq())
 	}
 	s.storeState(session.StateResuming)
 	defer func() {
@@ -483,14 +483,14 @@ func (s *SessionImpl) resume(ctx context.Context, conn protocol.Link, clientAck 
 			return responseSent, fmt.Errorf("resume handshake: %w", err)
 		}
 	}
-	if err := s.resendUnacked(ctx, conn, clientAck); err != nil {
+	if err := s.resendUnacked(ctx, conn, peerReceived); err != nil {
 		return responseSent, fmt.Errorf("resend unacked packets for session %d: %w", s.id, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return responseSent, err
 	}
-	if _, err := s.sendBuffer.Ack(clientAck); err != nil {
-		return responseSent, fmt.Errorf("resume ack %d: %w", clientAck, err)
+	if _, err := s.sendBuffer.Ack(peerReceived); err != nil {
+		return responseSent, fmt.Errorf("resume ack %d: %w", peerReceived, err)
 	}
 	s.drainSendCh()
 	s.conn = conn

@@ -29,13 +29,13 @@ func TestPacketCallbacksAndHeartbeat(t *testing.T) {
 	if p := read(t, conn); p.Seq != 1 || p.Ack != 1 || s.GetUserData() != "reply" || s.sendBuffer.Size() != 1 {
 		t.Fatal(p)
 	}
-	req, _ := proto.Marshal(&pb.HeartbeatReq{Timestamp: 100})
+	req, _ := proto.Marshal(&pb.HeartbeatReq{ClientTimeMs: 100})
 	if err := s.HandlePacket(conn, codec.NewHeartbeatPacket(pb.HeartbeatMsgId_HEARTBEAT_REQ, 1, req)); err != nil {
 		t.Fatal(err)
 	}
 	p := read(t, conn)
 	resp := new(pb.HeartbeatResp)
-	if p.Type != pb.PacketType_PACKET_HEARTBEAT || p.Seq != 0 || p.Ack != 1 || proto.Unmarshal(p.Payload, resp) != nil || resp.ClientTimestamp != 100 || resp.ServerTimestamp == 0 {
+	if p.Type != pb.PacketType_PACKET_HEARTBEAT || p.Seq != 0 || p.Ack != 1 || proto.Unmarshal(p.Payload, resp) != nil || resp.ClientTimeMs != 100 || resp.ServerTimeMs == 0 {
 		t.Fatal(p)
 	}
 	if sent != 1 || received != 1 || s.sendBuffer.Size() != 0 || s.sendSeq.Current() != 1 {
@@ -76,7 +76,7 @@ func TestInvalidPackets(t *testing.T) {
 
 func TestClientSession(t *testing.T) {
 	conn := newPipe(2)
-	s := NewClientSession(conn, &pb.SessionAuthAck{SessionId: 7, MaxPlain: 5})
+	s := NewClientSession(conn, &pb.SessionAuthAck{SessionId: 7, MaxPlainBytes: 5})
 	defer s.Close()
 	if err := s.Send(&pb.GameData{Payload: []byte("long")}); !errors.Is(err, session.ErrTooLarge) {
 		t.Fatal(err)

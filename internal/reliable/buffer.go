@@ -174,17 +174,17 @@ func (b *SendBuffer) MaxSeq() uint32 {
 	return b.items[len(b.items)-1].Seq
 }
 
-// CanResumeFrom 判断 clientAck 是否仍落在当前缓冲窗口内。
-// 当缓冲区为空时，clientAck 也必须追平最后一次已确认的序列号。
-func (b *SendBuffer) CanResumeFrom(clientAck uint32) bool {
+// CanResumeFrom 判断 peerReceived 是否仍落在当前缓冲窗口内。
+// 当缓冲区为空时，peerReceived 也必须追平最后一次已确认的序列号。
+func (b *SendBuffer) CanResumeFrom(peerReceived uint32) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
 	if len(b.items) == 0 {
-		return clientAck == b.ackSeq
+		return peerReceived == b.ackSeq
 	}
-	if clientAck == 0 {
+	if peerReceived == 0 {
 		return b.ackSeq == 0 && b.minSeq == 1
 	}
-	return clientAck == b.ackSeq || clientAck == b.minSeq || SeqBetween(clientAck, b.minSeq, b.lastSeq)
+	return peerReceived == b.ackSeq || peerReceived == b.minSeq || SeqBetween(peerReceived, b.minSeq, b.lastSeq)
 }
