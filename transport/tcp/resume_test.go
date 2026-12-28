@@ -13,6 +13,7 @@ import (
 
 	"github.com/invokerw/we-net/client"
 	"github.com/invokerw/we-net/internal/codec"
+	pb "github.com/invokerw/we-net/proto"
 	"github.com/invokerw/we-net/server"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
@@ -69,21 +70,6 @@ func (c *truncateConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
-type resumeHandler struct {
-	server.BuiltinHandler
-	opened   chan session.Session
-	messages chan []byte
-}
-
-func (h *resumeHandler) OnOpen(_ context.Context, s session.Session) {
-	h.opened <- s
-}
-
-func (h *resumeHandler) OnMessage(_ context.Context, _ session.Session, payload []byte) error {
-	h.messages <- payload
-	return nil
-}
-
 func TestResumePartialTCPWrite(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -92,14 +78,17 @@ func TestResumePartialTCPWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := &truncateDriver{Driver: tcp.New(), listening: make(chan string, 1), written: make(chan int, 1)}
-	h := &resumeHandler{opened: make(chan session.Session, 1), messages: make(chan []byte, 1)}
+	opened := make(chan session.Session, 1)
+	messages := make(chan []byte, 2)
 	limits := server.DefaultLimits()
 	// 整个测试期间没有心跳，补发完成必须独立于对端的下一次 ACK。
 	limits.HeartbeatInterval, limits.HeartbeatTimeout = 10*time.Second, 30*time.Second
-	s, err := server.New([]string{"tcp://127.0.0.1:0"}, h, server.WithServerKey(key), server.WithDriver(d), server.WithLimits(limits))
+	s, err := server.New([]string{"tcp://127.0.0.1:0"}, server.WithServerKey(key), server.WithDriver(d), server.WithLimits(limits))
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.OnSessionNew(func(sess session.Session) { opened <- sess })
+	s.OnGameData(func(_ session.Session, msg *pb.GameData) { messages <- msg.Payload })
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(context.Background()) }()
 	defer func() {
@@ -121,7 +110,7 @@ func TestResumePartialTCPWrite(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	c, err := client.New(ep, client.BuiltinHandler{}, client.WithServerPublicKey(key.Public().(ed25519.PublicKey)), client.WithDriver(d))
+	c, err := client.New(ep, client.WithServerPublicKey(key.Public().(ed25519.PublicKey)), client.WithDriver(d))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,12 +121,12 @@ func TestResumePartialTCPWrite(t *testing.T) {
 	}
 	var remote session.Session
 	select {
-	case remote = <-h.opened:
+	case remote = <-opened:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
 	payload := bytes.Repeat([]byte{7}, 73)
-	if err := local.Send(ctx, payload); err != nil {
+	if err := local.Send(&pb.GameData{Payload: payload}); err != nil {
 		t.Fatal(err)
 	}
 	var n int
@@ -147,15 +136,13 @@ func TestResumePartialTCPWrite(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	select {
-	case m := <-h.messages:
+	case m := <-messages:
 		if !bytes.Equal(m, payload) {
 			t.Fatal(m)
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	sent := local.(session.Diagnostics)
-	received := remote.(session.Diagnostics)
 	for c.Stats().ResumeSuccesses == 0 || s.Stats().ResumeSuccesses == 0 {
 		select {
 		case <-time.After(time.Millisecond):
@@ -164,8 +151,19 @@ func TestResumePartialTCPWrite(t *testing.T) {
 		}
 	}
 	const writeSize = truncatedRecordSize + 2 // TCP 长度前缀
-	if n != writeSize/2 || c.Stats().ResumeSuccesses != 1 || s.Stats().ResumeSuccesses != 1 || sent.Stats().Retransmits != 1 || received.Stats().Duplicates != 0 || local.ID() != remote.ID() {
-		t.Fatal(n, c.Stats(), received.Stats())
+	if n != writeSize/2 || c.Stats().ResumeSuccesses != 1 || s.Stats().ResumeSuccesses != 1 || s.Stats().Received != 1 || local.ID() != remote.ID() {
+		t.Fatal(n, c.Stats(), s.Stats())
 	}
-	t.Logf("original TCP write=%d/%d bytes, C->S delivered=[%d] replay writes=%d, S->C replay writes=%d", n, writeSize, received.Stats().Received, sent.Stats().Retransmits, received.Stats().Retransmits)
+	// 随后的消息必须沿着同一序列继续，不能重复补发或跳号。
+	if err := local.Send(&pb.GameData{Payload: []byte("next")}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case m := <-messages:
+		if string(m) != "next" || s.Stats().Received != 2 {
+			t.Fatal("unexpected replay", m, s.Stats())
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 }

@@ -21,6 +21,9 @@ const MaxEncrypted = MaxPlain - 16
 
 type Link = secure.RecordLink
 
+// Conn 用指针标识一次接入。自定义驱动返回的 Link 值可能无法直接比较。
+type Conn struct{ Link }
+
 var controlCodec = codec.NewPacketCodec(codec.CompressionConfig{})
 
 func Read(ctx context.Context, link Link) (*codec.Packet, error) {

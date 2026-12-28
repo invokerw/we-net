@@ -7,30 +7,88 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol"
+	intsession "github.com/invokerw/we-net/internal/session"
 	pb "github.com/invokerw/we-net/proto"
 	"github.com/invokerw/we-net/session"
 )
 
-func (c *Client) maintain(a *connection, token []byte) {
-	ctx := a.s.Lifetime()
-	for ctx.Err() == nil {
-		select {
-		case <-ctx.Done():
-		case <-a.s.Detached():
-			c.reconnect(a.s, token)
+func (c *Client) maintain(ctx context.Context, cancel context.CancelFunc, a *connection, ack *pb.SessionAuthAck) {
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		defer cancel()
+		ticker := time.NewTicker(time.Duration(ack.HeartbeatInterval) * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-a.s.CloseChan():
+				return
+			case <-ticker.C:
+				if err := a.s.SendHeartbeat(); err != nil {
+					a.s.Close()
+					return
+				}
+			}
 		}
+	}()
+	err := c.readLoop(ctx, a.s, ack)
+	cancel()
+	a.s.Close()
+	<-heartbeatDone
+	if c.onClose != nil {
+		c.onClose(a.s, err)
 	}
-	<-a.s.Done()
 	c.finish(a)
 }
 
-// 离线总时限由会话控制。网络失败和对端仍在线可以重试，凭据失效或窗口不匹配则交给业务重新登录。
-func (c *Client) reconnect(s *protocol.Session, token []byte) {
-	ctx := s.Lifetime()
-	for delay := 100 * time.Millisecond; ctx.Err() == nil; delay = min(2*delay, 2*time.Second) {
+// 读连接、重拨和恢复顺序执行，恢复成功后复用同一会话。
+func (c *Client) readLoop(ctx context.Context, s *intsession.SessionImpl, ack *pb.SessionAuthAck) error {
+	timeout := time.Duration(ack.HeartbeatTimeout) * time.Millisecond
+	grace := time.Duration(ack.GracePeriod) * time.Millisecond
+	for ctx.Err() == nil {
+		conn := s.Conn()
+		readCtx, cancel := context.WithTimeout(ctx, timeout)
+		packet, err := protocol.Read(readCtx, conn)
+		cancel()
+		if ctx.Err() != nil || s.State() == session.StateClosed {
+			return nil
+		}
+		if err == nil {
+			err = s.HandlePacket(conn, packet)
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, session.ErrClosed) {
+				return err
+			}
+		}
+		if grace == 0 || errors.Is(err, session.ProtocolError) {
+			return err
+		}
+		s.Disconnect(conn)
+		retryCtx, stop := context.WithTimeout(ctx, grace)
+		if c.onDisconnect != nil {
+			c.onDisconnect(s, err)
+		}
+		err = c.reconnect(retryCtx, s, ack.SessionToken)
+		stop()
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Client) reconnect(ctx context.Context, s *intsession.SessionImpl, token []byte) error {
+	for delay := 100 * time.Millisecond; ; delay = min(2*delay, 2*time.Second) {
 		select {
 		case <-ctx.Done():
-			return
+			return session.SessionGone
 		case <-time.After(delay/2 + rand.N(delay/2)):
 		}
 		attempt, cancel := context.WithTimeout(ctx, handshakeTimeout)
@@ -40,16 +98,15 @@ func (c *Client) reconnect(s *protocol.Session, token []byte) {
 			c.mu.Lock()
 			c.stats.ResumeSuccesses++
 			c.mu.Unlock()
-			return
+			return nil
 		}
 		if errors.Is(err, session.SessionGone) || errors.Is(err, session.CursorMismatch) || errors.Is(err, session.ProtocolError) || errors.Is(err, session.EncryptionMismatch) || errors.Is(err, session.Shutdown) {
-			s.Terminate(err)
-			return
+			return err
 		}
 	}
 }
 
-func (c *Client) resume(ctx context.Context, s *protocol.Session, token []byte) (err error) {
+func (c *Client) resume(ctx context.Context, s *intsession.SessionImpl, token []byte) (err error) {
 	link, err := c.dial(ctx)
 	if err != nil {
 		return err
@@ -59,7 +116,7 @@ func (c *Client) resume(ctx context.Context, s *protocol.Session, token []byte) 
 			link.Close()
 		}
 	}()
-	req := &pb.SessionResume{SessionToken: token, LastAck: s.Received()}
+	req := &pb.SessionResume{SessionToken: token, LastAck: s.LastSeq()}
 	if err := protocol.WriteControl(ctx, link, pb.SessionMsgId_SESSION_RESUME, req); err != nil {
 		return err
 	}
@@ -79,5 +136,6 @@ func (c *Client) resume(ctx context.Context, s *protocol.Session, token []byte) 
 			return session.SessionGone
 		}
 	}
-	return s.Resume(ctx, link, ack.ServerAck, nil)
+	_, err = s.ResumeWithHandshake(ctx, link, ack.ServerAck, nil)
+	return err
 }

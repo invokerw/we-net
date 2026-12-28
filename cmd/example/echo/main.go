@@ -19,26 +19,6 @@ import (
 	"github.com/invokerw/we-net/transport"
 )
 
-type echo struct{ server.BuiltinHandler }
-
-func (echo) OnMessage(ctx context.Context, s session.Session, payload []byte) error {
-	return s.Send(ctx, payload)
-}
-
-type receiver struct {
-	client.BuiltinHandler
-	reply chan []byte
-}
-
-func (h receiver) OnMessage(ctx context.Context, _ session.Session, payload []byte) error {
-	select {
-	case h.reply <- payload:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
 func main() {
 	if err := run(); err != nil {
 		log.Fatal(err)
@@ -76,10 +56,15 @@ func run() (err error) {
 		serverOpts = append(serverOpts, server.WithServerKey(private))
 		clientOpts = append(clientOpts, client.WithServerPublicKey(public))
 	}
-	srv, err := server.New([]string{*endpoint}, echo{}, serverOpts...)
+	srv, err := server.New([]string{*endpoint}, serverOpts...)
 	if err != nil {
 		return err
 	}
+	srv.OnGameData(func(s session.Session, msg *pb.GameData) {
+		if err := s.Send(msg); err != nil {
+			log.Printf("echo: %v", err)
+		}
+	})
 	if err := srv.Start(); err != nil {
 		return err
 	}
@@ -91,25 +76,31 @@ func run() (err error) {
 	}
 	defer shutdown(srv.Shutdown)
 	u.Host = srv.ListenAddrs()[0]
-	h := receiver{reply: make(chan []byte, 1)}
-	c, err := client.New(u.String(), h, clientOpts...)
+	replies := make(chan []byte, 1)
+	c, err := client.New(u.String(), clientOpts...)
 	if err != nil {
 		return err
 	}
 	defer shutdown(c.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	c.OnGameData(func(_ session.Session, msg *pb.GameData) {
+		select {
+		case replies <- msg.Payload:
+		case <-ctx.Done():
+		}
+	})
 	s, err := c.Connect(ctx)
 	if err != nil {
 		return err
 	}
-	if err := s.Send(ctx, []byte(*message)); err != nil {
+	if err := s.Send(&pb.GameData{Payload: []byte(*message)}); err != nil {
 		return err
 	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case reply := <-h.reply:
+	case reply := <-replies:
 		if !bytes.Equal(reply, []byte(*message)) {
 			return errors.New("unexpected echo")
 		}

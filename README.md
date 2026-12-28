@@ -2,7 +2,7 @@
 
 面向游戏的 Go 长连接库。一个逻辑会话可以跨多次 TCP、WebSocket 或 KCP 连接保留身份、业务上下文和双向收发进度。客户端自动重拨原端点，服务端在原进程中恢复该会话。
 
-实现采用 [设计文档](docs/design.md) 第 4 节的帧格式和第 7 节的会话契约。第 1 至 6 节描述的 csNet 代码和业务服务是设计参考。当前会话协议与旧版 `we-net/11` 不兼容，升级时两端需要一起更新并重新认证。
+[Manager](internal/session/manager.go) 在服务端管理会话索引、心跳超时和断线保留期。客户端和服务端使用同一个 [SessionImpl](internal/session/session.go) 收发 `GameData`，保留未确认的消息。[设计文档](docs/design.md) 第 7 节说明实现细节。
 
 ## 运行回显
 
@@ -17,79 +17,72 @@ go run ./cmd/example/echo -endpoint kcp://127.0.0.1:0
 
 ## 建立会话
 
-`server.New` 和 `client.New` 在构造时接收事件处理器。嵌入 `BuiltinHandler` 即可只实现需要的方法。服务端可以监听多个端点，客户端连接一个端点。
+服务端在 `Start` 前注册回调，客户端在 `Connect` 前注册回调。下面的片段使用 `pb` 作为 `github.com/invokerw/we-net/proto` 的导入别名。完整的错误处理和退出流程见[回显示例](cmd/example/echo/main.go)。
 
 ```go
-type echo struct{ server.BuiltinHandler }
+srv, err := server.New([]string{"tcp://127.0.0.1:0"})
+if err != nil { return err }
+defer srv.Shutdown(context.Background())
+srv.OnGameData(func(s session.Session, msg *pb.GameData) {
+    if err := s.Send(msg); err != nil {
+        log.Print(err)
+    }
+})
+if err := srv.Start(); err != nil { return err }
 
-func (echo) OnMessage(ctx context.Context, s session.Session, payload []byte) error {
-    return s.Send(ctx, payload)
+c, err := client.New("tcp://" + srv.ListenAddrs()[0])
+if err != nil { return err }
+defer c.Close(context.Background())
+c.OnGameData(func(_ session.Session, msg *pb.GameData) {
+    log.Print(string(msg.Payload))
+})
+s, err := c.Connect(ctx)
+if err != nil { return err }
+if err := s.Send(&pb.GameData{DataType: 1, Payload: []byte("hello")}); err != nil {
+    return err
 }
 ```
 
-```go
-srv, err := server.New([]string{"tcp://127.0.0.1:0"}, echo{})
-if err != nil { return err }
-if err := srv.Start(); err != nil { return err }
-defer srv.Shutdown(ctx)
-
-c, err := client.New("tcp://"+srv.ListenAddrs()[0], client.BuiltinHandler{})
-if err != nil { return err }
-defer c.Close(ctx)
-s, err := c.Connect(ctx)
-if err != nil { return err }
-```
-
-`Start` 等全部端点就绪后返回，任一监听失败会关闭之前的监听器。也可用 `Serve(ctx)` 阻塞运行到取消或停机。并发 `Connect` 共享同一次认证。
+`server.New` 创建管理器并启动每秒一次的清理循环。`Start` 等待全部监听端点就绪，失败会关闭已打开的监听器和管理器。也可用 `Serve(ctx)` 阻塞运行到取消或停机。并发 `Connect` 共享同一次认证。
 
 ### 认证和顶号
 
-默认仅允许空方法的匿名连接，适合本地示例。注册 `server.WithAuthenticator(method, fn)` 后，仅已注册的方法可以登录。客户端用 `client.WithAuth(&pb.SessionAuth{Method: method, Payload: ticket})` 传入凭据。`pb` 是 `github.com/invokerw/we-net/proto` 的导入别名。
+默认仅允许空方法的匿名连接。注册 `server.WithAuthenticator(method, fn)` 后，仅已注册的方法可以登录。客户端用 `client.WithAuth(&pb.SessionAuth{Method: method, Payload: ticket})` 传入凭据。
 
-认证器接收带有截止时间的 `context.Context` 和完整的 `SessionAuth`。它应校验凭据并返回 `*server.AuthResult`。`UserID` 是可信的非空账号标识，`UserData` 初始化服务端 `s.Context()`，`Response` 初始化客户端 `s.Context()`。业务可以通过 `s.SetContext` 保存自己的绑定。认证器应响应取消，避免拖延停机。
+认证器接收带有截止时间的 `context.Context` 和完整的 `SessionAuth`，校验凭据后返回 `*server.AuthResult`。`UserID` 是可信的非空账号标识。服务端的 `s.AuthData()` 返回认证器的 `UserData`，客户端的 `s.AuthData()` 返回认证器发给客户端的 `Response` 字节。业务层可独立使用 `SetUserData` 和 `GetUserData` 保存绑定。
 
-成功应答写出后，服务端才按 `ID()` 和 `UserID()` 登记会话。同账号新登录会踢出旧会话，按顺序执行旧会话的 `OnClose` 和新会话的 `OnOpen`。如果等待期间新登录又被替换或终止，服务端跳过这次登录的整组回调。可用 `srv.GetSession(id)` 和 `srv.GetSessionByUserID(userID)` 查找当前会话。`srv.Stats()` 可查看会话总数、在线数 `Connected` 和等待恢复数 `Disconnected`。
+服务端写出成功应答后登记会话。`srv.Manager().GetSession(id)` 按会话 ID 查询，`srv.Manager().GetSessionByUserID(userID)` 按非空用户 ID 查询。同账号重新登录会替换两张索引，随后在锁外踢出旧会话，通知 `OnSessionDestroyed`，再调用 `OnSessionNew`。不同连接的回调可能并发，业务清理绑定时应核对会话 ID。
 
 ### 收发与关闭
 
-- `s.Send(ctx, payload)` 发送 `data_type=0` 的 `GameData`。需要区分业务类型时，使用 `s.SendGameData(ctx, msg)` 并实现 `OnGameData(context.Context, session.Session, *pb.GameData) error`。实现该接口后，APP 只交给 `OnGameData`，否则 `OnMessage` 接收内层字节。
-- **发送成功表示消息已入队并写入本地恢复历史。** 读协程按序接管通过校验的消息，随后在锁外调用业务处理器。ACK 只用于维护断线恢复历史，随 APP 或心跳捎带。两端都能处理收到的纯 ACK，但不会主动发送。业务结果由应用单独确认。
-- `Send` 和 `SendGameData` 只有在发送队列 `sendCh` 已满时才返回 `session.ErrWouldBlock`。这次发送不消耗序号，也不改变恢复历史，业务可以稍后重试。消息回调中应避免阻塞等待容量，直接把错误返回给读协程会终止会话。
-- **同一会话的回调由读协程串行执行。** 回调返回后才读取下一帧。耗时处理会延迟后续消息和心跳，可能导致断线。需要耗时操作时，业务层可以自行安排有序处理。每次 `OnOpen` 对应一次 `OnClose`。消息回调返回错误会终止会话。`OnClose` 可通过 `errors.As` 读取 `*session.KickoutError`。
-- 回调中用 `s.RequestClose()` 请求结束。在回调外使用 `s.WaitClosed(ctx)` 或 `s.Close(ctx)` 等待退出。关闭会立即取消 I/O 并丢弃待发包，需要写完的消息应在关闭前排空。客户端主动关闭后，服务端仍按临时掉线处理，明确退出游戏需要业务协议。
-- `c.Close(ctx)` 永久关闭客户端并取消重连。`srv.Shutdown(ctx)` 停止接入，取消候选握手，结束会话并等待回调退出。应从回调外调用这两个方法。
+- `s.Send(*pb.GameData)` 将序列化后的 APP 放入未确认缓冲区和发送队列。成功仅表示本地接管。累计 ACK 随 APP 或心跳捎带，用于释放已确认的消息。业务处理结果需要应用单独确认。
+- `OnGameData` 在读连接的协程中执行，可以直接调用 `Send`。服务端收到 APP 前须注册该回调。耗时处理会推迟后续读包和心跳。
+- `s.Kickout` 由服务端同步尝试写出通知，然后关闭会话。客户端可以在 `c.OnClose` 中用 `errors.As` 读取 `*session.KickoutError`。
+- `s.Close()` 结束当前会话，关闭 `s.CloseChan()` 并丢弃待发包。服务端在清理循环移除会话时调用 `OnSessionDestroyed`。客户端主动关闭时，服务端仍可能按临时掉线处理。
+- `c.Close(ctx)` 永久关闭客户端并取消重连。`srv.Shutdown(ctx)` 停止接入，取消握手并关闭管理器。两者都需等待相关回调退出，应从回调外调用。
 
 ## 断线恢复
 
-客户端检测到断线后触发 `OnDisconnect` 并退避重拨。离线时两端仍可发送。`RESUME.last_ack` 报告客户端已接收的下行位置，`RESUME_ACK.server_ack` 报告服务端已接收的上行位置。
+客户端通过 `c.OnDisconnect` 通知断线，随后退避重拨原端点。两端在 `StateDisconnected` 期间仍可发送 APP。`RESUME.last_ack` 报告客户端连续收到的下行序号，`RESUME_ACK.server_ack` 报告服务端连续收到的上行序号。
 
-**断线恢复尽力补发，能否接续取决于双方还保留哪些消息。** `sendBuffer` 是环形历史，满时自动淘汰最旧的包，已排队的包仍会正常写出。例如历史只剩 5、6、7，对端已收到 4 就能补发这三条。若只收到 3，第 4 条已缺失，本次恢复返回 `session.CursorMismatch`，业务需要重新登录并同步状态。
+**服务端先写恢复应答，双方再按原序号同步补发未确认消息。** 补发成功后才裁剪缓冲区、清空旧队列并换上新连接。`s.OnResume` 在会话锁外执行，原有身份和业务绑定继续有效，服务端不会再次调用 `OnSessionNew`。恢复期间的 `Send` 可能等待补发结束。
 
-握手交换进度后，两端各自在候选连接上按原序号同步补发。**本端全部写完才切换连接并开始读包。** 如果双向积压都超过传输缓冲区，两端可能互相等待。写入或握手超时会中止本次恢复，原会话在恢复期限内保留未确认历史，供下次重试。
-
-`OnReconnect` 表示新连接已提交，后续仍可能收到补发消息。原会话保留上下文，不再调用 `OnOpen`。若旧回调尚未结束，新连接可以补发，但读协程会等旧回调返回，再依次执行 `OnDisconnect`、`OnReconnect` 并开始读取新连接。对端仍在线、已有恢复候选或上次恢复的连接尚待交接时，客户端在恢复期内重试。令牌失效、会话过期或历史缺失时结束原会话。业务可在 `OnClose` 返回后再次调用 `Connect` 并同步状态。
-
-恢复令牌由本地会话 ID 和随机凭据组成，仅在原实例的当前会话存活时有效。服务端进程重启会丢失历史。多实例部署需要将恢复请求路由回原实例。
+如果两端都积压了超过传输缓冲区容量的数据，双方可能同时等待写入。握手超时会终止本次恢复。暂时仍在线或网络故障时，客户端在保留期内重试。凭据无效、会话已过期或确认位置超出窗口时，需要重新登录并同步业务状态。令牌只在原服务端实例内有效。
 
 ## 容量与传输
 
-用 `server.DefaultLimits()` 和 `session.DefaultLimits()` 取得默认值，再分别通过 `server.WithLimits` 和 `client.WithLimits` 传入。两端独立配置发送历史容量，服务端在认证响应中下发单包上限、心跳和恢复时间。
+`server.DefaultLimits()` 返回服务端默认配置，可修改后传给 `server.WithLimits`。认证应答向客户端下发单包上限、心跳和恢复时间。
 
 | 参数 | 默认值 | 含义 |
 | --- | ---: | --- |
 | `MaxPlain` | 8 KiB | 序列化后、压缩前的整条 `GameData` 大小 |
-| `SendMessages` | 1,000 条 | 每端每会话环形历史保留的最近未确认消息数，包含离线推送 |
 | `HeartbeatInterval` / `HeartbeatTimeout` | 1 秒 / 5 秒 | 客户端请求间隔和两端收包超时 |
-| `GracePeriod` | 120 秒 | 从首次断开起的恢复期限，0 禁用恢复 |
-| `HandshakeTimeout` / `Handshakes` | 10 秒 / 256 | 服务端单次握手时限和总并发上限 |
+| `ReconnectTimeout` | 300 秒 | 首次断开后的恢复期限，0 禁用恢复 |
+| `HandshakeTimeout` / `Handshakes` | 10 秒 / 256 | 服务端单次握手时限和并发上限 |
 
-每个会话保留一个写协程和一个容量为 `2 × SendMessages` 的发送队列。发送队列与 `SendBuffer` 共享完整 APP 包的指针，心跳响应只占队列空间。累计 ACK 会释放已确认的历史前缀。单包超限时 `Send` 返回 `session.ErrTooLarge`，不消耗序号。
+每端每会话最多保留 **1,000 条未确认的 APP**，发送队列固定为 2,000 项，APP 和心跳共用。缓冲区或队列满时，下一次 APP 发送返回错误并关闭会话。即使一直在线，单向推送也应考虑两次 ACK 之间的消息量。单包超限返回 `session.ErrTooLarge`，不消耗序号。
 
-停止发送后，写协程继续写完已入队的消息，**排空发送队列无需等待 ACK**。最后一帧可能已经出队但仍在写入。在无断线、无重传的压测中，生产者停止后可用 `Sent == Enqueued` 判断本地 APP 全部写完。恢复历史可以仍有未确认的包。
-
-单向持续推送时，即使一直没有 ACK，写协程也能继续发送。可按断线时希望补回的消息数设置 `SendMessages`。服务端统一扫描收包和恢复超时，默认每秒检查一次。恢复请求到达时还会单独检查是否过期。
-
-`s.(session.Diagnostics).Stats()` 中的 `Acked` 只统计对端累计确认的消息，淘汰不会推进确认。`SendBufBytes` 和 `OldestUnacked` 只统计环内的载荷字节数和最旧消息的年龄。环内载荷上限为 `SendMessages × MaxPlain`，默认约 7.81 MiB。队列、在途写入和补发快照可能仍引用环外的包。历史和队列在创建时预分配，64 位平台上默认每端每会话这两块元素空间共约 54.7 KiB。
+`srv.Manager().SessionStats()` 统计索引中的会话总数、连接数和断线数。`srv.Stats()` 还提供认证、恢复、顶号、销毁和 APP 收发计数。`Sent` 在入队后增加，`Received` 在解码后增加，心跳和补发不重复计入。
 
 [协议定义](proto/message.proto) 使用 16 字节大端帧头和 Protobuf 消息体。编解码器支持最长 65,524 字节的原始载荷。每个 `transport.Link` 记录携带一帧，受 65,535 字节记录上限约束，明文 `MaxPlain` 最多 65,519 字节，开启记录加密后最多 65,503 字节。TCP 和 KCP 记录另有两字节长度前缀，WS 和 WSS 使用二进制消息。
 

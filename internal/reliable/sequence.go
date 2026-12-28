@@ -72,17 +72,3 @@ func seqAfter(a, b uint32) bool {
 func SeqBetween(seq, start, end uint32) bool {
 	return seqAfter(seq, start) && !seqAfter(seq, end)
 }
-
-// AckPosition 以已尝试写出的最后一条 APP 为基准还原累计确认位置。
-// 0 表示没有确认。序号跳过 0，按半个序号空间区分迟到和越界的 ACK。
-func AckPosition(ack uint32, attempted uint64) (uint64, bool) {
-	if ack == 0 {
-		return 0, true
-	}
-	const period = uint64(^uint32(0))
-	if uint64(ack) > attempted {
-		return 0, false
-	}
-	behind := (attempted - uint64(ack)) % period
-	return attempted - behind, behind <= period/2
-}

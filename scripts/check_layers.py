@@ -25,7 +25,7 @@ for line in packages.splitlines():
             forbidden = dep.split("/")[0] in {"session", "server", "client"}
         elif name == "internal/protocol/secure":
             forbidden = dep not in {"session", "proto"}
-        elif name == "internal/protocol" or name.startswith("internal/protocol/"):
+        elif name in {"internal/session", "internal/protocol"} or name.startswith("internal/protocol/"):
             forbidden = dep.startswith(("transport/tcp", "transport/ws", "transport/kcp", "transport/drivers"))
         else:
             forbidden = False

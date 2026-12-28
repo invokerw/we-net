@@ -2,95 +2,124 @@ package reliable
 
 import (
 	"errors"
+	"fmt"
 	"sync"
-	"time"
 
 	"github.com/invokerw/we-net/internal/codec"
 )
 
 const DefaultBufferSize = 1000
 
-var ErrInvalidAck = errors.New("reliable: acknowledgment outside send history")
+var (
+	ErrBufferFull = errors.New("send buffer full")
+	ErrInvalidAck = errors.New("acknowledgment outside send window")
+)
 
-// BufferItem 和发送队列共享同一个只读 Packet，重发时只复制包头。
+// BufferItem 缓冲区项
 type BufferItem struct {
-	Seq        uint32
-	Packet     *codec.Packet
-	acceptedAt time.Time
+	Seq    uint32
+	Packet *codec.Packet
 }
 
-// SendBuffer 是固定容量的恢复历史。满时只覆盖最旧的引用，已入队的包仍会正常写出。
+// SendBuffer 发送缓冲区，存储未确认的消息
 type SendBuffer struct {
 	mu      sync.RWMutex
 	items   []BufferItem
-	head    int    // 最旧一项的位置
-	size    int    // 环中有效项数
-	baseSeq uint32 // 最旧一项的前驱，随确认或淘汰推进，不代表对端已经确认
-	lastSeq uint32 // 最后入环的序号，即使历史已全部确认仍保留
-	bytes   int
+	maxSize int
+	minSeq  uint32 // 缓冲区中最早的未确认序列号
+	lastSeq uint32 // 最近一次发送的序列号
+	ackSeq  uint32 // 最近一次确认通过的累计 ACK
 }
 
+// NewSendBuffer 创建发送缓冲区
 func NewSendBuffer(maxSize int) *SendBuffer {
 	if maxSize <= 0 {
 		maxSize = DefaultBufferSize
 	}
-	return &SendBuffer{items: make([]BufferItem, maxSize)}
+	return &SendBuffer{
+		items:   make([]BufferItem, 0, maxSize),
+		maxSize: maxSize,
+	}
 }
 
+// Push 添加包到缓冲区
 func (b *SendBuffer) Push(packet *codec.Packet) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if packet == nil || packet.Seq == 0 || b.lastSeq != 0 && packet.Seq != nextSeq(b.lastSeq) {
-		return ErrUnexpectedSeq
+
+	if packet == nil {
+		return errors.New("packet is nil")
 	}
-	if b.lastSeq == 0 {
-		b.baseSeq = packet.Seq - 1
+	if packet.Seq == 0 {
+		return errors.New("invalid packet seq 0")
 	}
-	if b.size == len(b.items) {
-		b.popFront()
+	if len(b.items) >= b.maxSize {
+		return ErrBufferFull
 	}
-	tail := (b.head + b.size) % len(b.items)
-	b.items[tail] = BufferItem{Seq: packet.Seq, Packet: packet, acceptedAt: time.Now()}
-	b.size++
+	if b.lastSeq != 0 {
+		expected := nextSeq(b.lastSeq)
+		if packet.Seq != expected {
+			return fmt.Errorf("non-contiguous packet seq: expected %d, got %d", expected, packet.Seq)
+		}
+	}
+
+	b.items = append(b.items, BufferItem{
+		Seq:    packet.Seq,
+		Packet: packet,
+	})
 	b.lastSeq = packet.Seq
-	b.bytes += len(packet.Payload)
+
+	if len(b.items) == 1 {
+		b.minSeq = packet.Seq
+	}
+
 	return nil
 }
 
-// 调用者持有写锁，且环中至少有一条消息。
-func (b *SendBuffer) popFront() {
-	item := &b.items[b.head]
-	b.baseSeq = item.Seq
-	b.bytes -= len(item.Packet.Payload)
-	*item = BufferItem{}
-	b.head = (b.head + 1) % len(b.items)
-	b.size--
-}
-
-// Ack 返回本次实际释放的历史条数。已淘汰的包仍可收到迟到的 ACK。
+// Ack 确认序列号，移除所有 seq <= ack 的包。
+// 返回 error 表示 ACK 超出了当前已发送窗口。
 func (b *SendBuffer) Ack(ack uint32) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
 	if ack == 0 {
 		return 0, nil
 	}
-	if b.lastSeq == 0 || seqAfter(ack, b.lastSeq) {
-		return 0, ErrInvalidAck
+	if b.lastSeq == 0 {
+		return 0, fmt.Errorf("%w: no packets sent, got %d", ErrInvalidAck, ack)
 	}
-	before := b.size
-	for b.size > 0 && !seqAfter(b.items[b.head].Seq, ack) {
-		b.popFront()
+	if seqAfter(ack, b.lastSeq) {
+		return 0, fmt.Errorf("%w: %d beyond last sent %d", ErrInvalidAck, ack, b.lastSeq)
 	}
-	return before - b.size, nil
+	if b.ackSeq != 0 && (ack == b.ackSeq || seqAfter(b.ackSeq, ack)) {
+		return 0, nil
+	}
+
+	removed := 0
+	for removed < len(b.items) && !seqAfter(b.items[removed].Seq, ack) {
+		removed++
+	}
+	n := copy(b.items, b.items[removed:])
+	clear(b.items[n:])
+	b.items = b.items[:n]
+	b.ackSeq = ack
+
+	if len(b.items) > 0 {
+		b.minSeq = b.items[0].Seq
+	} else {
+		b.minSeq = 0
+	}
+
+	return removed, nil
 }
 
-// GetUnacked 按发送顺序返回指针快照。覆盖环中的槽位不会修改快照里的包。
+// GetUnacked 获取所有未确认的包 (seq > ack)
 func (b *SendBuffer) GetUnacked(afterSeq uint32) []*codec.Packet {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	packets := make([]*codec.Packet, 0, b.size)
-	for i := range b.size {
-		item := &b.items[(b.head+i)%len(b.items)]
+
+	var packets []*codec.Packet
+	for _, item := range b.items {
 		if afterSeq == 0 || seqAfter(item.Seq, afterSeq) {
 			packets = append(packets, item.Packet)
 		}
@@ -98,58 +127,64 @@ func (b *SendBuffer) GetUnacked(afterSeq uint32) []*codec.Packet {
 	return packets
 }
 
-func (b *SendBuffer) GetAll() []*codec.Packet { return b.GetUnacked(0) }
+// GetAll 获取所有缓存的包
+func (b *SendBuffer) GetAll() []*codec.Packet {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 
+	packets := make([]*codec.Packet, len(b.items))
+	for i, item := range b.items {
+		packets[i] = item.Packet
+	}
+	return packets
+}
+
+// Size 获取缓冲区大小
 func (b *SendBuffer) Size() int {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return b.size
+	return len(b.items)
 }
 
-func (b *SendBuffer) Bytes() int {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return b.bytes
-}
-
-func (b *SendBuffer) Oldest() time.Time {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if b.size == 0 {
-		return time.Time{}
-	}
-	return b.items[b.head].acceptedAt
-}
-
+// Clear 清空缓冲区
 func (b *SendBuffer) Clear() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	clear(b.items)
-	b.head, b.size, b.bytes = 0, 0, 0
-	b.baseSeq, b.lastSeq = 0, 0
+	b.items = b.items[:0]
+	b.minSeq = 0
+	b.lastSeq = 0
+	b.ackSeq = 0
 }
 
+// MinSeq 获取最小序列号
 func (b *SendBuffer) MinSeq() uint32 {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	if b.size == 0 {
-		return 0
-	}
-	return b.items[b.head].Seq
+	return b.minSeq
 }
 
+// MaxSeq 获取当前缓冲区中最新的未确认序列号（0 表示空）
 func (b *SendBuffer) MaxSeq() uint32 {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	if b.size == 0 {
+	if len(b.items) == 0 {
 		return 0
 	}
-	return b.lastSeq
+	return b.items[len(b.items)-1].Seq
 }
 
-// CanResumeFrom 要求对端缺少的完整后缀仍在环中。0 仅表示从未接收。
-func (b *SendBuffer) CanResumeFrom(ack uint32) bool {
+// CanResumeFrom 判断 clientAck 是否仍落在当前缓冲窗口内。
+// 当缓冲区为空时，clientAck 也必须追平最后一次已确认的序列号。
+func (b *SendBuffer) CanResumeFrom(clientAck uint32) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return ack == b.baseSeq || ack != 0 && SeqBetween(ack, b.baseSeq, b.lastSeq)
+
+	if len(b.items) == 0 {
+		return clientAck == b.ackSeq
+	}
+	if clientAck == 0 {
+		return b.ackSeq == 0 && b.minSeq == 1
+	}
+	return clientAck == b.ackSeq || clientAck == b.minSeq || SeqBetween(clientAck, b.minSeq, b.lastSeq)
 }

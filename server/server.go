@@ -7,9 +7,13 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
+	"github.com/invokerw/we-net/internal/codec"
 	"github.com/invokerw/we-net/internal/protocol"
 	"github.com/invokerw/we-net/internal/protocol/secure"
+	intsession "github.com/invokerw/we-net/internal/session"
+	pb "github.com/invokerw/we-net/proto"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 	"github.com/invokerw/we-net/transport/drivers"
@@ -18,6 +22,7 @@ import (
 type Stats struct {
 	Sessions, Connected, Disconnected int
 	AuthSuccesses, ResumeSuccesses    uint64
+	Sent, Received, Kicked, Destroyed uint64
 }
 
 type Server struct {
@@ -37,13 +42,21 @@ type Server struct {
 	serveErr  error
 	workers   sync.WaitGroup
 	slots     chan struct{}
-	manager   *protocol.Manager
+	manager   *intsession.Manager
+
+	onGameData         func(session.Session, *pb.GameData)
+	onSessionNew       func(session.Session)
+	onSessionDestroyed func(session.Session)
+
+	authOK, resumeOK  atomic.Uint64
+	sent, received    atomic.Uint64
+	kicked, destroyed atomic.Uint64
 }
 
-// New 不启动后台协程。未配置认证器时只接受空方法的匿名连接。
-func New(listen []string, h session.EventHandler, opts ...Option) (*Server, error) {
-	if len(listen) == 0 || h == nil {
-		return nil, errors.New("server: listener and handler required")
+// New 创建会话管理器。回调应在启动监听前注册。
+func New(listen []string, opts ...Option) (*Server, error) {
+	if len(listen) == 0 {
+		return nil, errors.New("server: listener required")
 	}
 	s := &Server{endpoints: slices.Clone(listen), limits: DefaultLimits(), auth: make(map[string]Authenticator),
 		done: make(chan struct{})}
@@ -69,12 +82,37 @@ func New(listen []string, h session.EventHandler, opts ...Option) (*Server, erro
 		return nil, errors.New("server: encrypted message limit exceeded")
 	}
 	s.slots = make(chan struct{}, s.limits.Handshakes)
-	s.manager = protocol.NewManager(protocol.ManagerConfig{
-		ReconnectTimeout: s.limits.GracePeriod, HeartbeatTimeout: s.limits.HeartbeatTimeout,
-		HeartbeatInterval: s.limits.HeartbeatInterval, Limits: s.limits.Limits,
-		MaxPlain: s.limits.MaxPlain, Compression: s.compression, Handler: h,
+	s.manager = intsession.NewManager(codec.NewMessageFactory(), &intsession.ManagerConfig{
+		ReconnectTimeout:  s.limits.ReconnectTimeout,
+		HeartbeatTimeout:  s.limits.HeartbeatTimeout,
+		HeartbeatInterval: s.limits.HeartbeatInterval,
+		MaxPlain:          s.limits.MaxPlain,
+		PacketCodec:       codec.NewPacketCodec(codec.CompressionConfig{Enabled: s.compression}),
 	})
+	s.manager.OnSessionDestroyed(s.sessionDestroyed)
 	return s, nil
+}
+
+func (s *Server) Manager() *intsession.Manager { return s.manager }
+
+func (s *Server) OnGameData(handler func(session.Session, *pb.GameData)) { s.onGameData = handler }
+
+func (s *Server) OnSessionNew(handler func(session.Session)) { s.onSessionNew = handler }
+
+func (s *Server) OnSessionDestroyed(handler func(session.Session)) { s.onSessionDestroyed = handler }
+
+func (s *Server) sessionDestroyed(sess *intsession.SessionImpl) {
+	s.destroyed.Add(1)
+	if s.onSessionDestroyed != nil {
+		s.onSessionDestroyed(sess)
+	}
+}
+
+func (s *Server) Stats() Stats {
+	st := s.manager.SessionStats()
+	return Stats{Sessions: st.Total, Connected: st.Connected, Disconnected: st.Disconnected,
+		AuthSuccesses: s.authOK.Load(), ResumeSuccesses: s.resumeOK.Load(),
+		Sent: s.sent.Load(), Received: s.received.Load(), Kicked: s.kicked.Load(), Destroyed: s.destroyed.Load()}
 }
 
 // Start 在所有监听器成功绑定后返回。使用端口 0 时通过 ListenAddrs 查询实际地址。
@@ -94,6 +132,7 @@ func (s *Server) start(parent context.Context) error {
 		for _, l := range opened {
 			l.Close()
 		}
+		s.manager.Close()
 		close(s.done)
 		return err
 	}
@@ -112,7 +151,6 @@ func (s *Server) start(parent context.Context) error {
 	}
 	s.listeners = opened
 	s.mu.Unlock()
-	s.manager.Start()
 	for _, l := range opened {
 		s.workers.Go(func() { s.accept(l) })
 	}
@@ -152,26 +190,50 @@ func (s *Server) accept(l transport.Listener) {
 		}
 		select {
 		case s.slots <- struct{}{}:
-			s.workers.Go(func() {
-				defer func() { <-s.slots }()
-				ctx, cancel := context.WithTimeout(s.ctx, s.limits.HandshakeTimeout)
-				defer cancel()
-				if err := s.handshake(ctx, link); err != nil {
-					link.Close()
-				}
-			})
+			s.workers.Go(func() { s.handleConn(link) })
 		default:
 			link.Close()
 		}
 	}
 }
 
-// Shutdown 先阻止新登记，再取消握手并结束已发布会话。可重复调用。
+// handleConn 的握手名额只覆盖认证或恢复。之后每条连接独立读包。
+func (s *Server) handleConn(conn protocol.Link) {
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(s.ctx, s.limits.HandshakeTimeout)
+	sess, link, err := s.handshake(ctx, conn)
+	cancel()
+	<-s.slots
+	if err != nil {
+		return
+	}
+	s.readLoop(link, sess)
+}
+
+func (s *Server) readLoop(conn protocol.Link, sess *intsession.SessionImpl) {
+	for s.ctx.Err() == nil && sess.State() == session.StateConnected {
+		packet, err := protocol.Read(s.ctx, conn)
+		if err != nil {
+			if errors.Is(err, session.ProtocolError) || s.limits.ReconnectTimeout == 0 {
+				sess.CloseConn(conn)
+			} else {
+				sess.Disconnect(conn)
+			}
+			return
+		}
+		if err := sess.HandlePacket(conn, packet); err != nil {
+			sess.CloseConn(conn)
+			return
+		}
+	}
+}
+
+// Shutdown 停止接入，取消握手，关闭所有会话并等待连接协程退出。
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	if s.ctx == nil {
 		s.ctx, s.cancel = context.WithCancel(context.Background())
-		close(s.done)
+		go s.stopWhenCanceled()
 	}
 	s.cancel()
 	s.mu.Unlock()

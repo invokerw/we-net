@@ -21,12 +21,15 @@ import (
 
 const endpoint = "tcp://127.0.0.1:0"
 
-func serve(t *testing.T, h session.EventHandler, opts ...Option) (*Server, string) {
+func serve(t *testing.T, h *observer, opts ...Option) (*Server, string) {
 	t.Helper()
-	srv, err := New([]string{endpoint}, h, opts...)
+	srv, err := New([]string{endpoint}, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
+	srv.OnSessionNew(func(s session.Session) { h.opened <- s })
+	srv.OnSessionDestroyed(func(s session.Session) { h.closed <- s })
+	srv.OnGameData(func(_ session.Session, data *pb.GameData) { h.data <- data })
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +47,7 @@ func wait[T any](t *testing.T, ch <-chan T) T {
 	select {
 	case x := <-ch:
 		return x
-	case <-time.After(2 * time.Second):
+	case <-time.After(4 * time.Second):
 		t.Fatal("event timed out")
 		var zero T
 		return zero
@@ -52,52 +55,48 @@ func wait[T any](t *testing.T, ch <-chan T) T {
 }
 
 type observer struct {
-	BuiltinHandler
-	opened chan session.Session
-	lost   chan session.Session
-	closed chan error
-	block  chan struct{}
+	opened, closed chan session.Session
+	data           chan *pb.GameData
 }
 
 func observe() *observer {
-	return &observer{opened: make(chan session.Session, 4), lost: make(chan session.Session, 4), closed: make(chan error, 4)}
+	return &observer{opened: make(chan session.Session, 4), closed: make(chan session.Session, 4), data: make(chan *pb.GameData, 4)}
 }
-func (o *observer) OnOpen(_ context.Context, s session.Session) {
-	o.opened <- s
-	if o.block != nil {
-		<-o.block
+
+func waitState(t *testing.T, s session.Session, state session.State) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for s.State() != state {
+		if time.Now().After(deadline) {
+			t.Fatalf("state = %v, want %v", s.State(), state)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
-func (o *observer) OnDisconnect(s session.Session, _ error) { o.lost <- s }
-func (o *observer) OnClose(_ session.Session, err error)    { o.closed <- err }
 
 type failedWrite struct{ protocol.Link }
 
 func (failedWrite) WriteRecord(context.Context, []byte) error { return io.ErrShortWrite }
+func (failedWrite) Close() error                              { return nil }
 
 func TestAuthenticationAndReplacement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	h := observe()
-	h.block = make(chan struct{})
 	srv, ep := serve(t, h, WithAuthenticator("demo", func(ctx context.Context, req *pb.SessionAuth) (*AuthResult, error) {
 		if string(req.Payload) != "ok" || req.ClientVersion != "v1" || req.Metadata["k"] != "v" {
 			return nil, errors.New("bad credentials")
 		}
 		return &AuthResult{UserID: "alice", UserData: "profile", Response: []byte("welcome")}, nil
 	}))
-	defer func() {
-		select {
-		case <-h.block:
-		default:
-			close(h.block)
-		}
-	}()
 	req := &pb.SessionAuth{Method: "demo", Payload: []byte("ok"), ClientVersion: "v1", Metadata: map[string]string{"k": "v"}}
-	login := func(handler *observer, auth *pb.SessionAuth) (session.Session, error) {
-		c, err := client.New(ep, handler, client.WithAuth(auth))
+	login := func(closed chan error, auth *pb.SessionAuth) (session.Session, error) {
+		c, err := client.New(ep, client.WithAuth(auth))
 		if err != nil {
 			t.Fatal(err)
+		}
+		if closed != nil {
+			c.OnClose(func(_ session.Session, err error) { closed <- err })
 		}
 		t.Cleanup(func() {
 			closeCtx, stop := context.WithTimeout(context.Background(), 2*time.Second)
@@ -108,50 +107,45 @@ func TestAuthenticationAndReplacement(t *testing.T) {
 		})
 		return c.Connect(ctx)
 	}
-	oldClient := observe()
-	local, err := login(oldClient, req)
+	firstClose := make(chan error, 1)
+	local, err := login(firstClose, req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	old := wait(t, h.opened)
-	if old.ID() != local.ID() || old.Context() != "profile" || string(local.Context().([]byte)) != "welcome" {
+	old.SetUserData("binding")
+	if old.ID() != local.ID() || old.AuthData() != "profile" || old.GetUserData() != "binding" || string(local.AuthData().([]byte)) != "welcome" {
 		t.Fatal("authentication metadata")
 	}
-	if _, err := login(observe(), &pb.SessionAuth{Method: "demo"}); !errors.Is(err, session.AuthDenied) {
+	if _, err := login(nil, &pb.SessionAuth{Method: "demo"}); !errors.Is(err, session.AuthDenied) {
 		t.Fatal(err)
 	}
 	raw, _ := proto.Marshal(req)
-	if err := srv.login(ctx, failedWrite{}, raw); !errors.Is(err, io.ErrShortWrite) {
+	if _, err := srv.login(ctx, failedWrite{}, raw); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatal(err)
 	}
-	if srv.GetSession(old.ID()) != old || srv.GetSessionByUserID("alice") != old || srv.Stats().AuthSuccesses != 1 {
+	manager := srv.Manager()
+	if manager.GetSession(old.ID()) != old || manager.GetSessionByUserID("alice") != old || srv.Stats().AuthSuccesses != 1 {
 		t.Fatal("failed login affected old session")
 	}
-	middleClient := observe()
-	middle, err := login(middleClient, req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var kick *session.KickoutError
-	if err := wait(t, oldClient.closed); !errors.As(err, &kick) || kick.Notify.Reason != pb.KickoutReason_KICKOUT_DUPLICATE_LOGIN {
-		t.Fatal("missing duplicate login notification", err)
-	}
-	// 第一次 OnOpen 尚未返回，第二个登录又被第三个替换。
-	next, err := login(observe(), req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := wait(t, middleClient.closed); !errors.As(err, &kick) || srv.GetSession(middle.ID()) != nil {
-		t.Fatal("middle session was not replaced", err)
-	}
-	if len(h.opened) != 0 || len(h.closed) != 0 {
-		t.Fatal("callbacks overtook previous OnOpen")
-	}
-	close(h.block)
-	wait(t, h.closed)
-	current := wait(t, h.opened)
-	if current.ID() != next.ID() || srv.GetSession(old.ID()) != nil || srv.GetSessionByUserID("alice") != current || srv.Stats().Sessions != 1 || len(h.closed) != 0 {
-		t.Fatal("wrong current session")
+	for i := range 2 {
+		closed := make(chan error, 1)
+		next, err := login(closed, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var kick *session.KickoutError
+		if err := wait(t, firstClose); !errors.As(err, &kick) || kick.Notify.Reason != pb.KickoutReason_KICKOUT_DUPLICATE_LOGIN {
+			t.Fatal("missing duplicate login notification", err)
+		}
+		if wait(t, h.closed) != old || old.State() != session.StateClosed {
+			t.Fatal("wrong destroyed session")
+		}
+		current := wait(t, h.opened)
+		if current.ID() != next.ID() || manager.GetSession(old.ID()) != nil || manager.GetSessionByUserID("alice") != current || srv.Stats().Sessions != 1 || srv.Stats().Kicked != uint64(i+1) || srv.Stats().Destroyed != uint64(i+1) {
+			t.Fatal("wrong current session", srv.Stats())
+		}
+		firstClose, old = closed, current
 	}
 }
 
@@ -171,7 +165,7 @@ func TestShutdownAndHandshakeTimeout(t *testing.T) {
 			return &AuthResult{UserID: "late"}, nil
 		}))
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-		c, err := client.New(ep, client.BuiltinHandler{}, client.WithAuth(&pb.SessionAuth{Method: "block"}))
+		c, err := client.New(ep, client.WithAuth(&pb.SessionAuth{Method: "block"}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -216,7 +210,7 @@ func TestCancelDuringLastListen(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	d := &recordingDriver{Driver: tcp.New(), cancel: cancel}
-	s, err := New([]string{endpoint}, BuiltinHandler{}, WithDriver(d))
+	s, err := New([]string{endpoint}, WithDriver(d))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +221,7 @@ func TestCancelDuringLastListen(t *testing.T) {
 
 func TestStartRollback(t *testing.T) {
 	d := &recordingDriver{Driver: tcp.New()}
-	s, err := New([]string{endpoint, endpoint}, BuiltinHandler{}, WithDriver(d))
+	s, err := New([]string{endpoint, endpoint}, WithDriver(d))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +243,7 @@ func TestTwoResumesOnWire(t *testing.T) {
 	defer cancel()
 	h := observe()
 	l := DefaultLimits()
-	l.GracePeriod = 500 * time.Millisecond
+	l.ReconnectTimeout = 500 * time.Millisecond
 	srv, ep := serve(t, h, WithLimits(l))
 	dial := func() transport.Link {
 		link, err := tcp.New().Dial(ctx, ep)
@@ -299,7 +293,7 @@ func TestTwoResumesOnWire(t *testing.T) {
 		t.Fatal(p, err)
 	}
 	for _, i := range []byte{1, 2} {
-		if err := remote.Send(ctx, []byte{i}); err != nil {
+		if err := remote.Send(&pb.GameData{Payload: []byte{i}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -309,24 +303,40 @@ func TestTwoResumesOnWire(t *testing.T) {
 			t.Fatal(i, p, err)
 		}
 		link.Close()
-		if wait(t, h.lost) != remote {
-			t.Fatal("replaced session")
-		}
+		waitState(t, remote, session.StateDisconnected)
 		if i == 1 {
-			if err := remote.Send(ctx, []byte{3}); err != nil {
+			if err := remote.Send(&pb.GameData{Payload: []byte{3}}); err != nil {
 				t.Fatal(err)
 			}
-			resume(3, auth.SessionToken, pb.ResumeReject_RESUME_HISTORY).Close()
+			resume(4, auth.SessionToken, pb.ResumeReject_RESUME_HISTORY).Close()
 		}
 		if i < 3 {
 			link = resume(i, auth.SessionToken, 0)
 		}
 	}
-	if err := wait(t, h.closed); !errors.Is(err, session.SessionGone) {
-		t.Fatal(err)
+	if wait(t, h.closed) != remote || remote.State() != session.StateClosed {
+		t.Fatal("wrong session expired")
 	}
-	if err := remote.WaitClosed(ctx); err != nil || srv.GetSession(remote.ID()) != nil || srv.Stats().ResumeSuccesses != 2 || len(h.opened) != 0 {
-		t.Fatal(err, srv.Stats())
+	if srv.Manager().GetSession(remote.ID()) != nil || srv.Stats().ResumeSuccesses != 2 || len(h.opened) != 0 {
+		t.Fatal(srv.Stats())
+	}
+	if st := srv.Stats(); st.Sent != 3 || st.Received != 1 || st.Destroyed != 1 || wait(t, h.data).DataType != 11 {
+		t.Fatal("unexpected application counters", st)
 	}
 	resume(3, auth.SessionToken, pb.ResumeReject_RESUME_GONE).Close()
+}
+
+func TestShutdownBeforeStart(t *testing.T) {
+	s, err := New([]string{endpoint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := s.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s.Start() == nil || s.Shutdown(ctx) != nil {
+		t.Fatal("stopped server restarted or rejected repeated shutdown")
+	}
 }

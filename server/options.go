@@ -9,35 +9,31 @@ import (
 
 	"github.com/invokerw/we-net/internal/protocol"
 	"github.com/invokerw/we-net/internal/protocol/secure"
+	intsession "github.com/invokerw/we-net/internal/session"
 	pb "github.com/invokerw/we-net/proto"
-	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 )
 
-type BuiltinHandler = session.BuiltinHandler
-
 type Limits struct {
-	session.Limits
 	MaxPlain                            int           // 序列化后的 GameData 上限
-	GracePeriod                         time.Duration // 0 禁用恢复
+	ReconnectTimeout                    time.Duration // 0 禁用恢复
 	HeartbeatInterval, HeartbeatTimeout time.Duration
 	Handshakes                          int
 	HandshakeTimeout                    time.Duration
 }
 
 func DefaultLimits() Limits {
-	return Limits{Limits: session.DefaultLimits(), MaxPlain: 8 << 10, GracePeriod: 120 * time.Second,
-		HeartbeatInterval: time.Second, HeartbeatTimeout: 5 * time.Second, Handshakes: 256, HandshakeTimeout: 10 * time.Second}
+	defaults := intsession.DefaultManagerConfig()
+	return Limits{MaxPlain: 8 << 10, ReconnectTimeout: defaults.ReconnectTimeout,
+		HeartbeatInterval: defaults.HeartbeatInterval, HeartbeatTimeout: defaults.HeartbeatTimeout,
+		Handshakes: 256, HandshakeTimeout: 10 * time.Second}
 }
 
 func (l Limits) Validate() error {
-	if err := l.Limits.Validate(); err != nil {
-		return err
-	}
 	if l.MaxPlain < 1 || l.MaxPlain > protocol.MaxPlain || l.Handshakes < 1 || l.HandshakeTimeout <= 0 {
 		return errors.New("server: invalid size or handshake limit")
 	}
-	for _, d := range []time.Duration{l.GracePeriod, l.HeartbeatInterval, l.HeartbeatTimeout} {
+	for _, d := range []time.Duration{l.ReconnectTimeout, l.HeartbeatInterval, l.HeartbeatTimeout} {
 		if d < 0 || d > math.MaxUint32*time.Millisecond || d%time.Millisecond != 0 {
 			return errors.New("server: interval must fit in uint32 milliseconds")
 		}

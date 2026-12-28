@@ -47,7 +47,7 @@ func TestBufferWrap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n, err := b.Ack(math.MaxUint32); n != 2 || err != nil || b.Bytes() != 2 || b.CanResumeFrom(0) {
+	if n, err := b.Ack(math.MaxUint32); n != 2 || err != nil || b.Size() != 2 || b.CanResumeFrom(0) {
 		t.Fatal(n, err)
 	}
 	if !b.CanResumeFrom(math.MaxUint32) || !b.CanResumeFrom(1) || b.CanResumeFrom(3) || b.CanResumeFrom(math.MaxUint32-1) {
@@ -106,99 +106,58 @@ func TestTwoDisconnects(t *testing.T) {
 	}
 }
 
-func TestAckPosition(t *testing.T) {
-	const period = uint64(math.MaxUint32)
-	for _, tc := range []struct {
-		ack             uint32
-		attempted, want uint64
-		ok              bool
-	}{
-		{0, 0, 0, true}, {1, 0, 0, false}, {math.MaxUint32, 0, 0, false},
-		{3, 10000, 3, true}, {10000, 10000, 10000, true}, {10001, 10000, 0, false},
-		{0, period + 1, 0, true}, {1, period + 1, period + 1, true}, {2, period + 1, 0, false},
-		{math.MaxUint32, period + 1, period, true}, {1, 2*period + 2, 2*period + 1, true},
-	} {
-		if pos, ok := AckPosition(tc.ack, tc.attempted); ok != tc.ok || ok && pos != tc.want {
-			t.Fatalf("AckPosition(%d, %d) = %d, %t", tc.ack, tc.attempted, pos, ok)
-		}
-	}
-}
-
-func TestSendBufferSingleSlot(t *testing.T) {
+func TestSendBufferFullRetainsUnacked(t *testing.T) {
 	b := NewSendBuffer(1)
 	if _, err := b.Ack(1); err == nil || !b.CanResumeFrom(0) {
 		t.Fatal("empty history")
 	}
-	if b.Push(app(1)) != nil || b.Push(nil) == nil || b.Push(app(0)) == nil || b.Push(app(3)) == nil || b.MinSeq() != 1 || b.Bytes() != 1 {
-		t.Fatal("invalid push evicted the previous packet")
+	one := app(1)
+	if b.Push(one) != nil || b.Push(nil) == nil || b.Push(app(0)) == nil {
+		t.Fatal("invalid push")
 	}
-	if b.Push(app(2)) != nil || b.MinSeq() != 2 || b.CanResumeFrom(0) || !b.CanResumeFrom(1) {
+	if err := b.Push(app(2)); !errors.Is(err, ErrBufferFull) || b.GetAll()[0] != one || b.MinSeq() != 1 || !b.CanResumeFrom(0) {
+		t.Fatal("full buffer overwrote unacknowledged packet", err)
+	}
+	if n, err := b.Ack(1); n != 1 || err != nil || b.Size() != 0 || !b.CanResumeFrom(1) {
+		t.Fatal(n, err)
+	}
+	if b.Push(app(3)) == nil || b.Push(app(2)) != nil || b.CanResumeFrom(0) || !b.CanResumeFrom(1) {
 		t.Fatal("wrong recovery boundary")
-	}
-	if n, err := b.Ack(1); n != 0 || err != nil || b.Size() != 1 {
-		t.Fatal(n, err)
-	}
-	if n, err := b.Ack(2); n != 1 || err != nil || b.Size() != 0 || !b.CanResumeFrom(2) {
-		t.Fatal(n, err)
-	}
-}
-
-func TestSendBufferEvictionAtSequenceWrap(t *testing.T) {
-	b := NewSendBuffer(2)
-	for _, seq := range []uint32{math.MaxUint32 - 1, math.MaxUint32, 1, 2} {
-		if err := b.Push(app(seq)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if b.CanResumeFrom(0) || b.CanResumeFrom(math.MaxUint32-1) || !b.CanResumeFrom(math.MaxUint32) || !b.CanResumeFrom(1) {
-		t.Fatal("incorrect recovery boundary after wrap")
-	}
-	if n, err := b.Ack(math.MaxUint32); n != 0 || err != nil || b.MinSeq() != 1 {
-		t.Fatal(n, err)
-	}
-	if n, err := b.Ack(1); n != 1 || err != nil || b.MinSeq() != 2 {
-		t.Fatal(n, err)
 	}
 }
 
 func TestSendBufferReuse(t *testing.T) {
 	b := NewSendBuffer(3)
-	p := app(3)
-	p.Payload = []byte("old")
-	for _, packet := range []*codec.Packet{app(1), app(2), p} {
-		if err := b.Push(packet); err != nil {
+	for i := uint32(1); i <= 3; i++ {
+		if err := b.Push(app(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	oldest := b.items[2].acceptedAt
-	if n, err := b.Ack(2); n != 2 || err != nil || b.Oldest() != oldest || b.MinSeq() != 3 {
+	before := b.GetAll()
+	if n, err := b.Ack(2); n != 2 || err != nil || b.MinSeq() != 3 {
 		t.Fatal(n, err)
 	}
-	if b.Push(app(4)) != nil || b.Push(app(5)) != nil || b.Bytes() != 5 {
+	if b.Push(app(4)) != nil || b.Push(app(5)) != nil || b.Size() != 3 {
 		t.Fatal("unexpected buffer capacity")
 	}
-	before := b.GetAll()
-	if b.Push(app(6)) != nil || b.Bytes() != 3 || b.Size() != 3 || b.MinSeq() != 4 || b.MaxSeq() != 6 {
-		t.Fatal("failed to overwrite oldest slot")
-	}
 	packets := b.GetAll()
-	if len(packets) != 3 || packets[0].Seq != 4 || packets[1].Seq != 5 || packets[2].Seq != 6 || before[0] != p || string(p.Payload) != "old" {
+	if packets[0] != before[2] || packets[1].Seq != 4 || packets[2].Seq != 5 || before[0].Seq != 1 {
 		t.Fatal("wrong replay or mutated snapshot after reuse")
 	}
 	packets[0] = nil
-	if b.GetAll()[0] != before[1] || b.CanResumeFrom(2) || !b.CanResumeFrom(3) || !b.CanResumeFrom(4) {
+	if b.GetAll()[0] != before[2] || b.CanResumeFrom(1) || !b.CanResumeFrom(2) {
 		t.Fatal("wrong replay window or aliased slice")
 	}
-	if n, err := b.Ack(4); n != 1 || err != nil || b.Bytes() != 2 || b.items[0].Packet != nil {
-		t.Fatal(n, err)
+	if n, err := b.Ack(4); n != 2 || err != nil || b.items[:cap(b.items)][2].Packet != nil {
+		t.Fatal("ack retained packet pointers", n, err)
 	}
 	b.Clear()
-	for _, item := range b.items {
+	for _, item := range b.items[:cap(b.items)] {
 		if item.Packet != nil {
 			t.Fatal("clear retained packet pointers")
 		}
 	}
-	if b.Size() != 0 || b.Bytes() != 0 || !b.Oldest().IsZero() || b.CanResumeFrom(1) || b.Push(app(1)) != nil {
+	if b.Size() != 0 || b.CanResumeFrom(1) || b.Push(app(1)) != nil {
 		t.Fatal("clear did not reset the buffer")
 	}
 }
@@ -215,7 +174,7 @@ func TestConcurrentHistorySnapshots(t *testing.T) {
 			if b.Push(app(seq)) != nil {
 				t.Error("push", seq)
 			}
-			if _, err := b.Ack(seq / 2); err != nil {
+			if _, err := b.Ack(seq); err != nil {
 				t.Error(err)
 			}
 		}

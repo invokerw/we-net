@@ -13,13 +13,13 @@ import (
 
 	"github.com/invokerw/we-net/internal/protocol"
 	"github.com/invokerw/we-net/internal/protocol/secure"
+	intsession "github.com/invokerw/we-net/internal/session"
 	pb "github.com/invokerw/we-net/proto"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 	"github.com/invokerw/we-net/transport/drivers"
 )
 
-type BuiltinHandler = session.BuiltinHandler
 type Option func(*Client) error
 
 const handshakeTimeout = 10 * time.Second
@@ -48,37 +48,31 @@ func WithServerPublicKey(key ed25519.PublicKey) Option {
 	}
 }
 
-func WithLimits(l session.Limits) Option {
-	return func(c *Client) error { c.limits = l; return l.Validate() }
-}
-
 type Stats struct{ DialAttempts, ResumeSuccesses uint64 }
 type Client struct {
-	endpoint  string
-	handler   session.EventHandler
-	driver    transport.Driver
-	overrides []transport.Driver
-	limits    session.Limits
-	auth      *pb.SessionAuth
-	key       ed25519.PublicKey
-	mu        sync.Mutex
-	current   *connection
-	closed    bool
-	stats     Stats
+	endpoint     string
+	onGameData   func(session.Session, *pb.GameData)
+	onDisconnect func(session.Session, error)
+	onClose      func(session.Session, error)
+	driver       transport.Driver
+	overrides    []transport.Driver
+	auth         *pb.SessionAuth
+	key          ed25519.PublicKey
+	mu           sync.Mutex
+	current      *connection
+	closed       bool
+	stats        Stats
 }
 
 type connection struct {
 	ready, done chan struct{}
 	stop        func() // 认证期间取消拨号，成功后关闭会话。由 Client.mu 保护。
-	s           *protocol.Session
+	s           *intsession.SessionImpl
 	err         error
 }
 
-func New(endpoint string, h session.EventHandler, opts ...Option) (*Client, error) {
-	if h == nil {
-		return nil, errors.New("client: handler required")
-	}
-	c := &Client{endpoint: endpoint, handler: h, limits: session.DefaultLimits(), auth: &pb.SessionAuth{}}
+func New(endpoint string, opts ...Option) (*Client, error) {
+	c := &Client{endpoint: endpoint, auth: &pb.SessionAuth{}}
 	for _, opt := range opts {
 		if opt == nil {
 			return nil, errors.New("client: nil option")
@@ -97,6 +91,13 @@ func New(endpoint string, h session.EventHandler, opts ...Option) (*Client, erro
 	}
 	return c, nil
 }
+
+// 回调在首次 Connect 前注册。
+func (c *Client) OnGameData(handler func(session.Session, *pb.GameData)) { c.onGameData = handler }
+
+func (c *Client) OnDisconnect(handler func(session.Session, error)) { c.onDisconnect = handler }
+
+func (c *Client) OnClose(handler func(session.Session, error)) { c.onClose = handler }
 
 // Connect 并发调用共享首次认证，建立后 ctx 取消不会关闭会话。
 func (c *Client) Connect(ctx context.Context) (session.Session, error) {
@@ -146,18 +147,22 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 		c.finish(a)
 		return nil, err
 	}
-	a.s = protocol.New(protocol.Config{
-		ID: ack.SessionId, UserID: ack.UserId, UserData: ack.UserData, Handler: c.handler, Client: true,
-		Limits: c.limits, MaxPlain: int(ack.MaxPlain), Compression: ack.Compression,
-		Heartbeat: time.Duration(ack.HeartbeatInterval) * time.Millisecond,
-		Timeout:   time.Duration(ack.HeartbeatTimeout) * time.Millisecond,
-		Grace:     time.Duration(ack.GracePeriod) * time.Millisecond,
+	a.s = intsession.NewClientSession(link, ack)
+	a.s.OnMessage(func(id uint16, msg proto.Message) error {
+		data, ok := msg.(*pb.GameData)
+		if id != uint16(pb.AppMsgID_APP_GAME_DATA) || !ok {
+			return session.ProtocolError
+		}
+		if c.onGameData != nil {
+			c.onGameData(a.s, data)
+		}
+		return nil
 	})
-	a.stop = a.s.RequestClose
-	a.s.Start(link, nil, nil)
+	lifetime, stop := context.WithCancel(context.Background())
+	a.stop = stop
 	close(a.ready)
 	c.mu.Unlock()
-	go c.maintain(a, ack.SessionToken)
+	go c.maintain(lifetime, stop, a, ack)
 	return a.s, nil
 }
 
@@ -199,7 +204,7 @@ func (c *Client) dial(ctx context.Context) (protocol.Link, error) {
 		return nil, err
 	}
 	if c.key == nil {
-		return link, nil
+		return &protocol.Conn{Link: link}, nil
 	}
 	secureLink, err := secure.Client(ctx, link, c.key)
 	if err != nil {
