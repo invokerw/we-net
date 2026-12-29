@@ -1,4 +1,4 @@
-// Package protocol 在有序记录上传输会话帧。每条记录恰好是一帧。
+// Package protocol 在有序记录上传输握手帧和会话帧。每条记录恰好是一帧。
 package protocol
 
 import (
@@ -17,7 +17,15 @@ import (
 
 // 传输层记录含帧头。启用加密后还要预留 GCM 标签。
 const MaxPlain = transport.MaxRecordSize - codec.HeaderSize
-const MaxEncrypted = MaxPlain - 16
+const MaxEncrypted = MaxPlain - secure.TagSize
+
+// SessionResumeAck.reason 使用固定的公开字符串，避免依赖内部错误文本。
+const (
+	ResumeBusy     = "RESUME_BUSY"
+	ResumeGone     = "RESUME_GONE"
+	ResumeHistory  = "RESUME_HISTORY"
+	ResumeShutdown = "RESUME_SHUTDOWN"
+)
 
 type Link = secure.RecordLink
 
@@ -26,12 +34,17 @@ type Conn struct{ Link }
 
 var controlCodec = codec.NewPacketCodec(codec.CompressionConfig{})
 
-func Read(ctx context.Context, link Link) (*codec.Packet, error) {
+func readRecord(ctx context.Context, link Link) ([]byte, error) {
 	data, err := link.ReadRecord(ctx)
+	if errors.Is(err, transport.ErrRecordTooLarge) || errors.Is(err, secure.ErrAuthentication) {
+		return nil, fmt.Errorf("%w: %w", session.ProtocolError, err)
+	}
+	return data, err
+}
+
+func Read(ctx context.Context, link Link) (*codec.Packet, error) {
+	data, err := readRecord(ctx, link)
 	if err != nil {
-		if errors.Is(err, transport.ErrRecordTooLarge) || errors.Is(err, secure.ErrAuthentication) {
-			return nil, fmt.Errorf("%w: %w", session.ProtocolError, err)
-		}
 		return nil, err
 	}
 	p, err := controlCodec.DecodePacket(data)
@@ -41,15 +54,20 @@ func Read(ctx context.Context, link Link) (*codec.Packet, error) {
 	return p, nil
 }
 
-func WriteControl(ctx context.Context, link Link, id pb.SessionMsgId, msg proto.Message) error {
+func encodeControl(p *codec.Packet, msg proto.Message) ([]byte, error) {
 	if proto.Size(msg) > MaxEncrypted {
-		return session.ErrTooLarge
+		return nil, session.ErrTooLarge
 	}
 	payload, err := proto.Marshal(msg)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	data, err := controlCodec.EncodePacket(codec.NewSessionPacket(id, payload))
+	p.Payload = payload
+	return controlCodec.EncodePacket(p)
+}
+
+func WriteControl(ctx context.Context, link Link, id pb.SessionMsgId, msg proto.Message) error {
+	data, err := encodeControl(codec.NewSessionPacket(id, nil), msg)
 	if err != nil {
 		return err
 	}

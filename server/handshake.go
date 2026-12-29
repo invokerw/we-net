@@ -2,32 +2,30 @@ package server
 
 import (
 	"context"
-	"crypto/subtle"
-	"encoding/binary"
 	"errors"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/invokerw/we-net/internal/protocol"
-	"github.com/invokerw/we-net/internal/protocol/secure"
 	intsession "github.com/invokerw/we-net/internal/session"
 	pb "github.com/invokerw/we-net/proto"
 	"github.com/invokerw/we-net/session"
+	"github.com/invokerw/we-net/transport"
 )
 
-func (s *Server) handshake(ctx context.Context, link protocol.Link) (*intsession.SessionImpl, protocol.Link, error) {
-	if s.keys != nil {
-		offer := secure.Hello{MaxPlain: uint32(s.limits.MaxPlain), GraceMS: uint32(s.limits.ReconnectTimeout.Milliseconds())}
-		if s.compression {
-			offer.Compression = 1
-		}
-		var err error
-		link, err = secure.Server(ctx, link, s.keys, offer)
-		if err != nil {
-			return nil, nil, err
-		}
-	} else {
-		link = &protocol.Conn{Link: link}
+func (s *Server) handshake(ctx context.Context, raw protocol.Link, scheme transport.Scheme) (*intsession.SessionImpl, protocol.Link, error) {
+	hello := &pb.ServerHello{
+		MaxPlainBytes:       uint32(s.limits.MaxPlain),
+		HeartbeatIntervalMs: uint32(s.limits.HeartbeatInterval.Milliseconds()),
+		HeartbeatTimeoutMs:  uint32(s.limits.HeartbeatTimeout.Milliseconds()),
+		ReconnectTimeoutMs:  uint32(s.limits.ReconnectTimeout.Milliseconds()),
+	}
+	if s.compression {
+		hello.Compression = pb.CompressionType_COMPRESSION_LZ4
+	}
+	link, err := protocol.ServerHandshake(ctx, raw, scheme, s.keys, hello)
+	if err != nil {
+		return nil, nil, err
 	}
 	p, err := protocol.Read(ctx, link)
 	if err != nil {
@@ -79,8 +77,7 @@ func (s *Server) login(ctx context.Context, link protocol.Link, payload []byte) 
 		return nil, err
 	}
 
-	sess := s.manager.NewSession(link)
-	sess.SetAuth(result.UserID, result.UserData)
+	sess := s.manager.NewSession(link, result.UserID, result.UserData)
 	sess.SetPacketHooks(func() { s.sent.Add(1) }, func() { s.received.Add(1) })
 	sess.OnMessage(func(msgID uint16, msg proto.Message) error {
 		data, ok := msg.(*pb.GameData)
@@ -91,16 +88,9 @@ func (s *Server) login(ctx context.Context, link protocol.Link, payload []byte) 
 		return nil
 	})
 	ack := &pb.SessionAuthAck{
-		Success:             true,
-		SessionId:           sess.ID(),
-		SessionToken:        sess.Token(),
-		UserId:              result.UserID,
-		AuthResponse:        result.Response,
-		HeartbeatIntervalMs: uint32(s.manager.HeartbeatInterval().Milliseconds()),
-		HeartbeatTimeoutMs:  uint32(s.limits.HeartbeatTimeout.Milliseconds()),
-		ReconnectTimeoutMs:  uint32(s.limits.ReconnectTimeout.Milliseconds()),
-		MaxPlainBytes:       uint32(s.limits.MaxPlain),
-		Compression:         s.compression,
+		Success:      true,
+		SessionToken: sess.Token(),
+		UserData:     result.Response,
 	}
 	if err := protocol.WriteControl(ctx, link, pb.SessionMsgId_SESSION_AUTH_ACK, ack); err != nil {
 		sess.Close()
@@ -130,16 +120,12 @@ func (s *Server) resume(ctx context.Context, link protocol.Link, payload []byte)
 	if proto.Unmarshal(payload, req) != nil {
 		return nil, session.ProtocolError
 	}
-	var sess *intsession.SessionImpl
-	if len(req.SessionToken) == intsession.TokenSize {
-		sess = s.manager.GetSessionImpl(binary.BigEndian.Uint64(req.SessionToken))
-	}
+	sess := s.manager.SessionForResume(req.SessionToken)
 	var replied bool
 	err := session.SessionGone
-	if sess != nil && subtle.ConstantTimeCompare(sess.Token(), req.SessionToken) == 1 &&
-		s.limits.ReconnectTimeout > 0 && !sess.IsReconnectTimeout(s.limits.ReconnectTimeout) {
+	if sess != nil {
 		replied, err = sess.ResumeWithHandshake(ctx, link, req.ClientReceived, func(serverReceived uint32) error {
-			ack := &pb.SessionResumeAck{Result: &pb.SessionResumeAck_ServerReceived{ServerReceived: serverReceived}}
+			ack := &pb.SessionResumeAck{Success: true, ServerReceived: serverReceived}
 			return protocol.WriteControl(ctx, link, pb.SessionMsgId_SESSION_RESUME_ACK, ack)
 		})
 	}
@@ -148,14 +134,16 @@ func (s *Server) resume(ctx context.Context, link protocol.Link, payload []byte)
 		return sess, nil
 	}
 	if !replied {
-		code := pb.ResumeReject_RESUME_GONE
+		reason := protocol.ResumeGone
 		switch {
 		case errors.Is(err, session.Busy):
-			code = pb.ResumeReject_RESUME_BUSY
+			reason = protocol.ResumeBusy
 		case errors.Is(err, session.CursorMismatch):
-			code = pb.ResumeReject_RESUME_HISTORY
+			reason = protocol.ResumeHistory
+		case errors.Is(err, session.Shutdown):
+			reason = protocol.ResumeShutdown
 		}
-		ack := &pb.SessionResumeAck{Result: &pb.SessionResumeAck_Reject{Reject: code}}
+		ack := &pb.SessionResumeAck{Reason: reason}
 		_ = protocol.WriteControl(ctx, link, pb.SessionMsgId_SESSION_RESUME_ACK, ack)
 	}
 	return nil, err

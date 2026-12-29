@@ -114,7 +114,7 @@ func TestAuthenticationAndReplacement(t *testing.T) {
 	}
 	old := wait(t, h.opened)
 	old.SetUserData("binding")
-	if old.ID() != local.ID() || local.UserID() != "alice" || old.AuthData() != "profile" || old.GetUserData() != "binding" || string(local.AuthData().([]byte)) != "welcome" {
+	if old.ID() == 0 || local.ID() != 0 || old.AuthData() != "profile" || old.GetUserData() != "binding" || string(local.AuthData().([]byte)) != "welcome" {
 		t.Fatal("authentication metadata")
 	}
 	if _, err := login(nil, &pb.SessionAuth{Method: "demo"}); !errors.Is(err, session.AuthDenied) {
@@ -142,7 +142,10 @@ func TestAuthenticationAndReplacement(t *testing.T) {
 			t.Fatal("wrong destroyed session")
 		}
 		current := wait(t, h.opened)
-		if current.ID() != next.ID() || manager.GetSession(old.ID()) != nil || manager.GetSessionByUserID("alice") != current || srv.Stats().Sessions != 1 || srv.Stats().Kicked != uint64(i+1) || srv.Stats().Destroyed != uint64(i+1) {
+		if next.ID() != 0 || current.ID() == old.ID() || manager.GetSession(current.ID()) != current || manager.GetSession(old.ID()) != nil || manager.GetSessionByUserID("alice") != current {
+			t.Fatal("incorrect session identity after replacement")
+		}
+		if srv.Stats().Sessions != 1 || srv.Stats().Kicked != uint64(i+1) || srv.Stats().Destroyed != uint64(i+1) {
 			t.Fatal("wrong current session", srv.Stats())
 		}
 		firstClose, old = closed, current
@@ -238,35 +241,80 @@ func TestStartRollback(t *testing.T) {
 	}
 }
 
+func TestLoginWithoutResumeToken(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	limits := DefaultLimits()
+	limits.ReconnectTimeout = 0
+	h := observe()
+	srv, ep := serve(t, h, WithLimits(limits))
+	raw, err := tcp.New().Dial(ctx, ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	link, hello, err := protocol.ClientHandshake(ctx, raw, transport.SchemeTCP, nil)
+	if err != nil || hello.ReconnectTimeoutMs != 0 {
+		t.Fatal("expected resume to be disabled", err)
+	}
+	if err := protocol.WriteControl(ctx, link, pb.SessionMsgId_SESSION_AUTH, &pb.SessionAuth{}); err != nil {
+		t.Fatal(err)
+	}
+	ack := new(pb.SessionAuthAck)
+	if err := protocol.ReadControl(ctx, link, pb.SessionMsgId_SESSION_AUTH_ACK, ack); err != nil || !ack.Success || len(ack.SessionToken) != 0 {
+		t.Fatal("expected success without a token", err)
+	}
+	remote := wait(t, h.opened)
+	if remote.ID() == 0 || srv.Manager().GetSession(remote.ID()) != remote {
+		t.Fatal("server session missing without a resume token")
+	}
+}
+
 func TestTwoResumesOnWire(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	h := observe()
 	l := DefaultLimits()
+	l.HeartbeatInterval = 1500 * time.Millisecond
+	l.HeartbeatTimeout = 6 * time.Second
 	l.ReconnectTimeout = 500 * time.Millisecond
-	srv, ep := serve(t, h, WithLimits(l))
+	srv, ep := serve(t, h, WithLimits(l), WithCompression(true), WithAuthenticator("demo", func(context.Context, *pb.SessionAuth) (*AuthResult, error) {
+		return &AuthResult{UserID: "alice", UserData: "profile", Response: []byte("login only")}, nil
+	}))
 	dial := func() transport.Link {
+		t.Helper()
 		link, err := tcp.New().Dial(ctx, ep)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { link.Close() })
+		p, err := protocol.Read(ctx, link)
+		if err != nil || p.Type != pb.PacketType_PACKET_HANDSHAKE || p.MsgID != uint16(pb.HandshakeMsgId_HANDSHAKE_SERVER_HELLO) {
+			t.Fatal("expected SERVER_HELLO before auth or resume", p, err)
+		}
+		hello := new(pb.ServerHello)
+		want := &pb.ServerHello{
+			MaxPlainBytes: uint32(l.MaxPlain), Compression: pb.CompressionType_COMPRESSION_LZ4,
+			HeartbeatIntervalMs: 1500, HeartbeatTimeoutMs: 6000, ReconnectTimeoutMs: 500,
+		}
+		if err := proto.Unmarshal(p.Payload, hello); err != nil || !proto.Equal(hello, want) {
+			t.Fatal("incorrect link parameters", hello, err)
+		}
 		return link
 	}
 	link := dial()
-	if err := protocol.WriteControl(ctx, link, pb.SessionMsgId_SESSION_AUTH, &pb.SessionAuth{}); err != nil {
+	if err := protocol.WriteControl(ctx, link, pb.SessionMsgId_SESSION_AUTH, &pb.SessionAuth{Method: "demo"}); err != nil {
 		t.Fatal(err)
 	}
 	auth := new(pb.SessionAuthAck)
 	if err := protocol.ReadControl(ctx, link, pb.SessionMsgId_SESSION_AUTH_ACK, auth); err != nil || !auth.Success {
 		t.Fatal(err)
 	}
-	if auth.HeartbeatIntervalMs != uint32(l.HeartbeatInterval.Milliseconds()) || auth.HeartbeatTimeoutMs != uint32(l.HeartbeatTimeout.Milliseconds()) ||
-		auth.ReconnectTimeoutMs != 500 || auth.MaxPlainBytes != uint32(l.MaxPlain) {
-		t.Fatal("incorrect session limits")
-	}
 	remote := wait(t, h.opened)
-	resume := func(clientReceived uint32, token []byte, reject pb.ResumeReject) transport.Link {
+	if len(auth.SessionToken) == 0 || auth.Reason != "" || string(auth.UserData) != "login only" {
+		t.Fatal("incorrect authentication response")
+	}
+	resume := func(clientReceived uint32, token []byte, reason string) transport.Link {
 		t.Helper()
 		conn := dial()
 		req := &pb.SessionResume{ClientReceived: clientReceived, SessionToken: token}
@@ -277,19 +325,21 @@ func TestTwoResumesOnWire(t *testing.T) {
 		if err := protocol.ReadControl(ctx, conn, pb.SessionMsgId_SESSION_RESUME_ACK, resp); err != nil {
 			t.Fatal("first frame", err)
 		}
-		want := &pb.SessionResumeAck{Result: &pb.SessionResumeAck_ServerReceived{ServerReceived: 1}}
-		if reject != 0 {
-			want.Result = &pb.SessionResumeAck_Reject{Reject: reject}
+		// 恢复时不重复下发登录数据，也不暴露服务端保存的认证结果。
+		want := &pb.SessionResumeAck{Success: true, ServerReceived: 1}
+		if reason != "" {
+			want = &pb.SessionResumeAck{Reason: reason}
 		}
 		if !proto.Equal(resp, want) {
 			t.Fatalf("RESUME_ACK = %v, want %v", resp, want)
 		}
 		return conn
 	}
-	resume(0, auth.SessionToken, pb.ResumeReject_RESUME_BUSY).Close()
+	resume(0, auth.SessionToken, "RESUME_BUSY").Close()
+	resume(0, auth.SessionToken[:len(auth.SessionToken)-1], "RESUME_GONE").Close()
 	bad := append([]byte(nil), auth.SessionToken...)
-	bad[8] ^= 1
-	resume(0, bad, pb.ResumeReject_RESUME_GONE).Close()
+	bad[len(bad)-1] ^= 1
+	resume(0, bad, "RESUME_GONE").Close()
 	packetCodec := codec.NewPacketCodec(codec.CompressionConfig{})
 	app, _ := packetCodec.EncodePacket(codec.NewAppPacket(1, 0, 0, []byte{8, 11}))
 	if err := link.WriteRecord(ctx, app); err != nil {
@@ -318,10 +368,10 @@ func TestTwoResumesOnWire(t *testing.T) {
 			if err := remote.Send(&pb.GameData{Payload: []byte{3}}); err != nil {
 				t.Fatal(err)
 			}
-			resume(4, auth.SessionToken, pb.ResumeReject_RESUME_HISTORY).Close()
+			resume(4, auth.SessionToken, "RESUME_HISTORY").Close()
 		}
 		if i < 3 {
-			link = resume(i, auth.SessionToken, 0)
+			link = resume(i, auth.SessionToken, "")
 		}
 	}
 	if wait(t, h.closed) != remote || remote.State() != session.StateClosed {
@@ -333,7 +383,7 @@ func TestTwoResumesOnWire(t *testing.T) {
 	if st := srv.Stats(); st.Sent != 3 || st.Received != 1 || st.Destroyed != 1 || wait(t, h.data).DataType != 11 {
 		t.Fatal("unexpected application counters", st)
 	}
-	resume(3, auth.SessionToken, pb.ResumeReject_RESUME_GONE).Close()
+	resume(3, auth.SessionToken, "RESUME_GONE").Close()
 }
 
 func TestShutdownBeforeStart(t *testing.T) {

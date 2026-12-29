@@ -140,7 +140,7 @@ sequenceDiagram
 
 `AUTH_ACK` 写成功先于 `AddSession` 和 `OnSessionNew`。客户端收到成功只表明认证响应到了，不能据此断言 Gate 已经完成登记或角色已经登录。同一条连接上的 APP 会等服务端回调安装完再读。
 
-`SessionAuth.client_version` 在协议里存在，当前 `Authenticate` 的入参只有上下文、凭据和元数据。`AuthResult.UserData` 保存在内部 `authData`，`Response` 没有写进 `SessionAuthAck.user_data`。当前 `SessionResumeAck.user_data` 也没有填充。新项目若要做版本协商或下发用户数据，需要明确实现这一步。
+`SessionAuth.client_version` 在协议里存在，当前 `Authenticate` 的入参只有上下文、凭据和元数据。`AuthResult.UserData` 保存在内部 `authData`，`Response` 没有写进 `SessionAuthAck.user_data`。参考实现的恢复应答也没有下发业务数据。新项目若要做版本协商或下发用户数据，需要明确实现这一步。
 
 ### 2.3 两张索引和顶号
 
@@ -528,13 +528,32 @@ Go Client 默认最多尝试 10 次，每次拨号前依次等 0.1、0.2、0.5�
 
 本节说明 we-net 的 [Manager](../internal/session/manager.go) 和 [SessionImpl](../internal/session/session.go)。服务端与客户端共用一套收发、断线和恢复逻辑。底层 `protocol.Link` 的一条记录对应一帧，握手和补发都受 `context` 截止时间约束。
 
-### 7.1 创建和登记
+### 7.1 链路握手、创建和登记
 
 [服务端](../server/server.go) 创建共享的 `MessageFactory` 和 `PacketCodec`，注入 `Manager`。`NewManager` 启动清理循环。监听失败会关闭已打开的监听器和管理器。
 
-[首次认证](../server/handshake.go) 通过后，`Manager.NewSession(conn)` 分配 ID 并启动发送协程。`SetAuth` 设置身份和认证数据，`SetPacketHooks` 安装计数器，`OnMessage` 安装业务分发器。此时只有握手协程持有新会话。写认证应答失败会关闭新会话，原账号索引保持不变。
+每条新连接先执行[链路握手](../internal/protocol/handshake.go)。[握手消息](../proto/message.proto) 共用 16 字节帧头，`Type=4`，`Seq`、`Ack`、`Flags` 均为 0。握手帧不压缩，不进入补发历史。链路握手、认证或恢复共用同一个握手时限。
 
-`SessionAuthAck` 通过 `auth_response` 下发认证器的 `Response`，服务端的 `UserData` 保留在本地。`heartbeat_interval_ms`、`heartbeat_timeout_ms`、`reconnect_timeout_ms` 使用毫秒，恢复期限为 0 时禁用重连。`max_plain_bytes` 限制序列化后、压缩前的 `GameData` 字节数。
+| MsgID | 方向 | 消息 | 发送条件 |
+| --- | --- | --- | --- |
+| 0 | 客户端 → 服务端 | `HandshakeStart` | 仅 KCP，客户端首次写入触发远端接入，填充至整帧 576 字节 |
+| 1 | 服务端 → 客户端 | `ServerHello` | 所有链路的首个下行帧，KCP 服务端先检查完整的 START |
+| 2 | 客户端 → 服务端 | `KeyReq` | 启用记录加密且客户端已验证签名 |
+| 3 | 服务端 → 客户端 | `KeyAck` | 服务端已验证请求并生成本次连接的链路密钥 |
+
+TCP、WS 和 WSS 的客户端在收到 Hello 前无需写入。所有握手帧最多 576 字节。KCP 的 `HandshakeStart` 只携带 557 个零字节的填充，确保首轮响应帧不会大于请求帧。
+
+`ServerHello` 中的 `encryption` 指定是否启用 AES-GCM 记录加密，`compression` 指定是否允许尝试 LZ4，`max_plain_bytes` 限制序列化后、压缩前的 `GameData` 字节数。`heartbeat_interval_ms`、`heartbeat_timeout_ms`、`reconnect_timeout_ms` 分别指定心跳间隔、两端收包超时和断线恢复期限，单位均为毫秒。客户端在认证或恢复前检查心跳间隔大于 0、收包超时大于心跳间隔。恢复期限为 0 时禁用重连。
+
+启用记录加密时，服务端用 Ed25519 对通信参数、本次随机数和 RSA 换钥公钥签名。客户端用预置公钥验证签名。`KeyReq` 的 OAEP 标签和 `KeyAck` 的 GCM 附加认证数据按协议定义使用原始帧，包含帧头，排除传输层封装。服务端写完 `KeyAck` 后切换到加密通道，客户端验证它后才能发送加密的 `SessionAuth` 或 `SessionResume`。未启用记录加密时，客户端检查 Hello 后直接进入会话阶段。加密策略不匹配时关闭连接。
+
+[首次认证](../server/handshake.go) 通过后，`Manager.NewSession(conn, userID, authData)` 分配会话 ID，保存服务端认证结果并启动发送协程。`SetPacketHooks` 安装计数器，`OnMessage` 安装业务分发器。此时只有握手协程持有新会话。写认证应答失败会关闭新会话，原账号索引保持不变。
+
+`SessionAuthAck` 用 `success` 表示结果。失败时只附带公开的 `reason`。成功时可附带 `user_data`。启用恢复时，服务端必须下发非空的 `session_token`，客户端保存原始字节，恢复时原样回传。禁用恢复时，服务端省略令牌。
+
+客户端的 `Session.ID()` 始终返回 `0`，恢复成功时复用原会话对象。服务端的 `Session.ID()` 返回本实例分配的会话 ID。令牌格式由服务端 `Manager` 管理，客户端无需了解其长度或内部字段。
+
+认证器的 `UserID` 仅供服务端管理账号索引，公共 `Session` 接口不暴露账号 ID。服务端 `AuthData()` 返回认证器的 `UserData`。客户端 `AuthData()` 返回 `user_data` 字节，由认证器的 `Response` 提供，业务自行定义格式。
 
 `AddSession` 在一个临界区内登记 ID 和非空用户 ID，删除同账号旧 ID 并返回旧会话。服务端在锁外调用旧会话的 `Kickout` 和销毁回调，再通知新会话。多个连接的回调可能交错。业务更新账号绑定时应核对当前会话 ID，避免旧事件误删或覆盖新绑定。
 
@@ -580,14 +599,16 @@ Send(GameData)
 
 ### 7.6 同步补发与连接提交
 
-[客户端](../client/resume.go) 在读循环中重拨原端点。服务端验证当前会话的随机令牌。双方调用 `ResumeWithHandshake`，服务端传入应答函数，客户端已读到成功应答，传入 `nil`。
+[客户端](../client/resume.go) 在读循环中重拨原端点，重新接收 `ServerHello`，加密链路独立换钥。客户端在提交令牌前核对消息上限、压缩方式、心跳参数和恢复期限，任一参数变化都终止恢复。服务端通过 `Manager.SessionForResume` 查找会话并校验完整令牌和恢复期限。双方调用 `ResumeWithHandshake`，服务端传入应答函数，客户端已读到成功应答，传入 `nil`。
 
-[恢复协议](../proto/message.proto) 中，客户端用 `client_received` 报告已收下行序号。服务端在 `SessionResumeAck.result` 中返回上行接收序号 `server_received` 或拒绝码 `reject`。空应答按协议错误处理。恢复失败时，服务端保留内部错误详情，线上只发送拒绝码。
+[恢复协议](../proto/message.proto) 中，客户端用 `client_received` 报告已收下行序号。服务端用 `SessionResumeAck.success` 表示恢复结果。成功时，`server_received` 是服务端连续收到的最后一个上行 APP 序号。恢复后仍沿用原会话的认证数据和业务绑定，`OnResume()` 保持无参。
 
-与第 4.5 节示例 C 对应的 we-net 帧共 18 字节。`08 2a` 表示恢复成功且服务端已收 C42。尚未收到上行 APP 时，成功应答的消息体为 `08 00`。拒绝恢复且允许重试时，消息体为 `10 01`，即 `RESUME_BUSY`。
+失败时服务端仅通过 `reason` 发送公开的原因字符串，内部错误详情留在服务端。只有 `RESUME_BUSY` 允许重试。`RESUME_GONE` 表示令牌无效、会话已过期或恢复已禁用，`RESUME_HISTORY` 表示客户端报告的接收位置超出补发窗口，`RESUME_SHUTDOWN` 表示服务端停机。未知原因也会终止恢复。空应答、成功时携带失败原因、失败时携带非零接收进度均按协议错误处理。
+
+与第 4.5 节示例 C 对应的 we-net 帧共 20 字节。`08 01 18 2a` 表示恢复成功且服务端已收 C42。尚未收到上行 APP 时，`server_received` 默认为 `0`，成功应答的消息体只需 `08 01`。
 
 ```text
-00 00 00 0e | 00 00 00 00 | 00 00 00 00 | 03 | 00 | 00 03 | 08 2a
+00 00 00 10 | 00 00 00 00 | 00 00 00 00 | 03 | 00 | 00 03 | 08 01 18 2a
 ```
 
 ```text
@@ -601,7 +622,7 @@ Send(GameData)
 释放会话锁，调用 OnResume
 ```
 
-握手期间 `Send` 会等待会话锁。开始写成功应答后，即使补发失败，也不能在同一条连接上再写失败应答。如果两个方向都积压到超出传输缓冲区，双方可能同时等待写入。握手超时会终止本次恢复。收到 `RESUME_BUSY` 时客户端在恢复期限内重试，收到凭据失效或窗口错误时结束本次会话。
+握手期间 `Send` 会等待会话锁。开始写成功应答后，即使补发失败，也不能在同一条连接上再写失败应答。如果两个方向都积压到超出传输缓冲区，双方可能同时等待写入。握手超时会终止本次恢复尝试。
 
 ### 7.7 关闭和踢出
 

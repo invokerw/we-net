@@ -10,37 +10,15 @@ import (
 	"errors"
 	"slices"
 
+	pb "github.com/invokerw/we-net/proto"
 	"github.com/invokerw/we-net/session"
 )
 
 const (
-	serverHello      = 1
-	keyReq           = 2
-	keyAck           = 3
-	start            = 4
-	headerSize       = 4
-	packetHeaderSize = 16 // 会话协议帧头。
-	helloPrefix      = headerSize + 2 + 4 + 4 + 32
-	rsaSize          = 3072 / 8
-	derSize          = 422 // PKIX 格式的 RSA-3072 公钥，公钥指数 e = 65537
-	helloDomain      = "we-net/11 hello"
+	rsaSize    = 3072 / 8
+	derSize    = 422 // PKIX 格式的 RSA-3072 公钥，公钥指数 e = 65537
+	randomSize = 32
 )
-
-func header(kind byte) []byte { return []byte{'W', 'N', 11, kind} }
-
-// 使用 KCP 时，客户端必须先写入数据，服务端才能接入该链路。
-// 服务端收到完整的填充记录后，才能对响应签名。
-var startRecord = append(header(start), make([]byte, 576-headerSize)...)
-
-// Hello 保存服务端的固定配置，不含为每条链路单独生成的随机数据。
-type Hello struct {
-	Compression       byte   // 双向 APP 使用的压缩算法编号，0 表示不压缩
-	MaxPlain, GraceMS uint32 // 单条消息压缩前的载荷上限（字节）、断线恢复宽限期（毫秒）
-}
-
-func (h Hello) valid() bool {
-	return h.Compression <= 1 && h.MaxPlain > 0 && h.MaxPlain <= maxRecordSize-tagSize-packetHeaderSize
-}
 
 // ServerKey 保存单个实例的签名密钥和换钥用的 RSA 密钥。
 type ServerKey struct {
@@ -67,58 +45,42 @@ func NewServerKey(signer ed25519.PrivateKey) (*ServerKey, error) {
 	return &ServerKey{signer: slices.Clone(signer), private: key, der: der}, nil
 }
 
-func encodeHello(h Hello, key *ServerKey) ([]byte, error) {
-	if !h.valid() || key == nil {
-		return nil, session.ProtocolError
-	}
-	b := make([]byte, helloPrefix)
-	copy(b, header(serverHello))
-	b[4] = 1
-	b[5] = h.Compression
-	binary.BigEndian.PutUint32(b[6:], h.MaxPlain)
-	binary.BigEndian.PutUint32(b[10:], h.GraceMS)
-	rand.Read(b[14:])
-	b = binary.BigEndian.AppendUint16(b, derSize)
-	b = append(b, key.der...)
-	b = append(b, key.signer.Public().(ed25519.PublicKey)...)
-	sig := ed25519.Sign(key.signer, append([]byte(helloDomain), b...))
-	b = binary.BigEndian.AppendUint16(b, ed25519.SignatureSize)
-	return append(b, sig...), nil
+// 签名输入采用 message.proto 约定的定长字段顺序，避免依赖 Protobuf 序列化顺序。
+func signatureInput(h *pb.ServerHello) []byte {
+	b := []byte("we-net hello")
+	b = binary.BigEndian.AppendUint32(b, uint32(h.Encryption))
+	b = binary.BigEndian.AppendUint32(b, uint32(h.Compression))
+	b = binary.BigEndian.AppendUint32(b, h.MaxPlainBytes)
+	b = binary.BigEndian.AppendUint32(b, h.HeartbeatIntervalMs)
+	b = binary.BigEndian.AppendUint32(b, h.HeartbeatTimeoutMs)
+	b = binary.BigEndian.AppendUint32(b, h.ReconnectTimeoutMs)
+	b = append(b, h.KeyExchange.ServerRandom...)
+	return append(b, h.KeyExchange.PublicKeyDer...)
 }
 
-// acceptHello 校验首包格式、签名身份、签名及换钥公钥。
-func acceptHello(b []byte, pinned ed25519.PublicKey) (*rsa.PublicKey, error) {
-	if len(b) < helloPrefix+4 || !bytes.HasPrefix(b, header(serverHello)) || b[4] > 1 {
+// SignHello 为当前链路附加换钥材料，签名同时保护通信参数。
+func (key *ServerKey) SignHello(h *pb.ServerHello) {
+	h.Encryption = pb.EncryptionType_ENCRYPTION_AES_GCM
+	h.KeyExchange = &pb.KeyExchangeInfo{ServerRandom: make([]byte, randomSize), PublicKeyDer: slices.Clone(key.der)}
+	rand.Read(h.KeyExchange.ServerRandom)
+	h.KeyExchange.Signature = ed25519.Sign(key.signer, signatureInput(h))
+}
+
+func verifyHello(h *pb.ServerHello, pinned ed25519.PublicKey) (*rsa.PublicKey, error) {
+	info := h.KeyExchange
+	if info == nil || len(info.ServerRandom) != randomSize || len(info.PublicKeyDer) != derSize || len(info.Signature) != ed25519.SignatureSize {
 		return nil, session.ProtocolError
 	}
-	h := Hello{Compression: b[5],
-		MaxPlain: binary.BigEndian.Uint32(b[6:]), GraceMS: binary.BigEndian.Uint32(b[10:])}
-	if !h.valid() {
-		return nil, session.ProtocolError
-	}
-	if b[4] != 1 {
+	if len(pinned) != ed25519.PublicKeySize || !ed25519.Verify(pinned, signatureInput(h), info.Signature) {
 		return nil, session.EncryptionMismatch
 	}
-	const derEnd = helloPrefix + 2 + derSize
-	const signedLen = derEnd + ed25519.PublicKeySize
-	if len(b) != signedLen+2+ed25519.SignatureSize || binary.BigEndian.Uint16(b[helloPrefix:]) != derSize || binary.BigEndian.Uint16(b[signedLen:]) != ed25519.SignatureSize {
-		return nil, session.ProtocolError
-	}
-	signer := ed25519.PublicKey(b[derEnd:signedLen])
-	if !bytes.Equal(pinned, signer) {
-		return nil, session.EncryptionMismatch
-	}
-	if !ed25519.Verify(signer, append([]byte(helloDomain), b[:signedLen]...), b[signedLen+2:]) {
-		return nil, session.EncryptionMismatch
-	}
-	der := b[helloPrefix+2 : derEnd]
-	parsed, err := x509.ParsePKIXPublicKey(der)
+	parsed, err := x509.ParsePKIXPublicKey(info.PublicKeyDer)
 	key, ok := parsed.(*rsa.PublicKey)
 	if err != nil || !ok || key.N.BitLen() != rsaSize*8 || key.E != 65537 {
 		return nil, session.EncryptionMismatch
 	}
 	canonical, err := x509.MarshalPKIXPublicKey(key)
-	if err != nil || !bytes.Equal(der, canonical) {
+	if err != nil || !bytes.Equal(info.PublicKeyDer, canonical) {
 		return nil, session.EncryptionMismatch
 	}
 	return key, nil

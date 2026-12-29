@@ -49,7 +49,7 @@ func (c *PacketCodec) EncodePacket(p *Packet) ([]byte, error) {
 
 // DecodePacket decodes wire bytes into a logical packet with raw payload.
 func (c *PacketCodec) DecodePacket(data []byte) (*Packet, error) {
-	packet, err := decodePacket(data)
+	packet, err := DecodeFrame(data)
 	if err != nil {
 		return nil, err
 	}

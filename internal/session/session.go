@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,9 +19,6 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// TokenSize 包含本实例分配的会话 ID 和 32 字节的随机凭据。
-const TokenSize = 8 + 32
-
 // SessionImpl 的入口方法持有 mu，业务回调在锁外执行。
 // 读循环跟随物理连接，发送协程和可靠收发进度跟随会话。
 type SessionImpl struct {
@@ -28,7 +26,7 @@ type SessionImpl struct {
 	writing chan struct{} // 普通发送和同步踢出共用一个写端
 
 	id             uint64
-	token          [TokenSize]byte
+	token          []byte
 	messageFactory *codec.MessageFactory
 	packetCodec    *codec.PacketCodec
 	logger         *slog.Logger
@@ -40,7 +38,7 @@ type SessionImpl struct {
 
 	conn           protocol.Link
 	state          atomic.Int32
-	userID         string
+	userID         string // 仅服务端用于账号索引，登记后不变
 	authData       any
 	userData       any
 	lastRecvTime   time.Time
@@ -89,40 +87,27 @@ func NewSession(id uint64, conn protocol.Link, messageFactory *codec.MessageFact
 	return s
 }
 
-func NewClientSession(conn protocol.Link, ack *pb.SessionAuthAck) *SessionImpl {
-	c := codec.NewPacketCodec(codec.CompressionConfig{Enabled: ack.Compression})
-	s := NewSession(ack.SessionId, conn, codec.NewMessageFactory(), c, nil)
+func NewClientSession(conn protocol.Link, hello *pb.ServerHello, ack *pb.SessionAuthAck) (*SessionImpl, error) {
+	if !ack.Success {
+		return nil, session.AuthDenied
+	}
+	if hello.ReconnectTimeoutMs > 0 && len(ack.SessionToken) == 0 {
+		return nil, session.ProtocolError
+	}
+	c := codec.NewPacketCodec(codec.CompressionConfig{Enabled: hello.Compression == pb.CompressionType_COMPRESSION_LZ4})
+	s := NewSession(0, conn, codec.NewMessageFactory(), c, nil)
 	s.client = true
-	s.maxPlain = int(ack.MaxPlainBytes)
-	s.SetAuth(ack.UserId, ack.AuthResponse)
-	return s
+	s.maxPlain = int(hello.MaxPlainBytes)
+	s.token = bytes.Clone(ack.SessionToken)
+	s.authData = ack.UserData
+	return s, nil
 }
 
 func (s *SessionImpl) ID() uint64 { return s.id }
 
-func (s *SessionImpl) UserID() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.userID
-}
+func (s *SessionImpl) Token() []byte { return bytes.Clone(s.token) }
 
-// SetAuth 在登记前设置认证结果，业务绑定单独保存在 userData。
-func (s *SessionImpl) SetAuth(userID string, authData any) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.userID, s.authData = userID, authData
-}
-
-func (s *SessionImpl) Token() []byte {
-	token := s.token
-	return token[:]
-}
-
-func (s *SessionImpl) AuthData() any {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.authData
-}
+func (s *SessionImpl) AuthData() any { return s.authData }
 
 func (s *SessionImpl) State() session.State        { return session.State(s.state.Load()) }
 func (s *SessionImpl) storeState(st session.State) { s.state.Store(int32(st)) }
@@ -484,7 +469,7 @@ func (s *SessionImpl) resume(ctx context.Context, conn protocol.Link, peerReceiv
 		}
 	}
 	if err := s.resendUnacked(ctx, conn, peerReceived); err != nil {
-		return responseSent, fmt.Errorf("resend unacked packets for session %d: %w", s.id, err)
+		return responseSent, fmt.Errorf("resend unacked packets: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return responseSent, err

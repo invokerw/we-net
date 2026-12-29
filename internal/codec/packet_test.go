@@ -16,17 +16,28 @@ import (
 func TestDesignVectors(t *testing.T) {
 	c := NewPacketCodec(CompressionConfig{})
 	var all bytes.Buffer
-	for _, v := range []struct {
+	vectors := []struct {
 		p    *Packet
 		msg  proto.Message
 		want string
 	}{
 		{NewAppPacket(1, 0, 0, nil), &pb.GameData{DataType: 1, Payload: []byte("\x0a\x017\x12\x06game-1")}, "0000001b0000000100000000000000000801120b0a0137120667616d652d31"},
 		{NewAppPacket(43, 103, 0, nil), &pb.GameData{DataType: 11}, "0000000e0000002b0000006700000000080b"},
+		{NewHandshakePacket(pb.HandshakeMsgId_HANDSHAKE_SERVER_HELLO, nil), &pb.ServerHello{
+			Compression: pb.CompressionType_COMPRESSION_LZ4, MaxPlainBytes: 8192,
+			HeartbeatIntervalMs: 1000, HeartbeatTimeoutMs: 5000, ReconnectTimeoutMs: 300000,
+		}, "0000001b000000000000000004000001100118804028e80730882738e0a712"},
 		{NewSessionPacket(pb.SessionMsgId_SESSION_RESUME_ACK, nil), &pb.SessionResumeAck{
-			Result: &pb.SessionResumeAck_ServerReceived{ServerReceived: 42},
-		}, "0000000e000000000000000003000003082a"},
-	} {
+			Success: true, ServerReceived: 42,
+		}, "000000100000000000000000030000030801182a"},
+		{NewSessionPacket(pb.SessionMsgId_SESSION_RESUME_ACK, nil), &pb.SessionResumeAck{
+			Success: true,
+		}, "0000000e0000000000000000030000030801"},
+		{NewSessionPacket(pb.SessionMsgId_SESSION_RESUME_ACK, nil), &pb.SessionResumeAck{
+			Reason: "RESUME_BUSY",
+		}, "00000019000000000000000003000003120b524553554d455f42555359"},
+	}
+	for _, v := range vectors {
 		v.p.Payload, _ = proto.Marshal(v.msg)
 		out := &shortWriter{n: 2}
 		if err := c.WritePacket(out, v.p); err != nil || hex.EncodeToString(out.Bytes()) != v.want {
@@ -35,14 +46,34 @@ func TestDesignVectors(t *testing.T) {
 		all.Write(out.Bytes())
 	}
 	r := iotest.OneByteReader(&all)
-	for _, seq := range []uint32{1, 43, 0} {
+	for _, v := range vectors {
 		p, err := c.ReadPacket(r)
-		if err != nil || p.Seq != seq {
+		if err != nil || p.Seq != v.p.Seq || p.Type != v.p.Type || p.MsgID != v.p.MsgID || !bytes.Equal(p.Payload, v.p.Payload) {
 			t.Fatal(p, err)
 		}
 	}
 	if err := c.WritePacket(&shortWriter{}, NewAckPacket(1)); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatal(err)
+	}
+}
+
+func TestHandshakeHeaders(t *testing.T) {
+	c := NewPacketCodec(CompressionConfig{Enabled: true})
+	for _, id := range []pb.HandshakeMsgId{pb.HandshakeMsgId_HANDSHAKE_START, pb.HandshakeMsgId_HANDSHAKE_SERVER_HELLO, pb.HandshakeMsgId_HANDSHAKE_KEY_REQ, pb.HandshakeMsgId_HANDSHAKE_KEY_ACK} {
+		frame, err := c.EncodePacket(NewHandshakePacket(id, make([]byte, DefaultCompressionMinBytes)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := c.DecodePacket(frame)
+		if err != nil || p.Type != pb.PacketType_PACKET_HANDSHAKE || p.MsgID != uint16(id) || p.Flags != 0 {
+			t.Fatal(p, err)
+		}
+	}
+	for _, p := range []Packet{{Seq: 1}, {Ack: 1}, {Flags: FlagCompressed}, {MsgID: 4}} {
+		p.Type = pb.PacketType_PACKET_HANDSHAKE
+		if _, err := c.DecodePacket(p.encode()); err == nil {
+			t.Fatal("accepted invalid handshake header", p)
+		}
 	}
 }
 

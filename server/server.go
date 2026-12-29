@@ -25,6 +25,11 @@ type Stats struct {
 	Sent, Received, Kicked, Destroyed uint64
 }
 
+type boundListener struct {
+	transport.Listener
+	scheme transport.Scheme
+}
+
 type Server struct {
 	endpoints   []string
 	overrides   []transport.Driver
@@ -35,7 +40,7 @@ type Server struct {
 	keys        *secure.ServerKey
 
 	mu        sync.Mutex
-	listeners []transport.Listener
+	listeners []boundListener
 	ctx       context.Context
 	cancel    context.CancelFunc
 	done      chan struct{}
@@ -126,7 +131,7 @@ func (s *Server) start(parent context.Context) error {
 	}
 	s.ctx, s.cancel = context.WithCancel(parent)
 	s.mu.Unlock()
-	var opened []transport.Listener
+	var opened []boundListener
 	rollback := func(err error) error {
 		s.cancel()
 		for _, l := range opened {
@@ -142,7 +147,7 @@ func (s *Server) start(parent context.Context) error {
 		if err != nil {
 			return rollback(fmt.Errorf("listen %s: %w", ep, err))
 		}
-		opened = append(opened, l)
+		opened = append(opened, boundListener{Listener: l, scheme: driver.Scheme()})
 	}
 	s.mu.Lock()
 	if err := s.ctx.Err(); err != nil {
@@ -176,7 +181,7 @@ func (s *Server) ListenAddrs() []string {
 	return addresses
 }
 
-func (s *Server) accept(l transport.Listener) {
+func (s *Server) accept(l boundListener) {
 	for s.ctx.Err() == nil {
 		link, err := l.Accept(s.ctx)
 		if err != nil {
@@ -190,18 +195,18 @@ func (s *Server) accept(l transport.Listener) {
 		}
 		select {
 		case s.slots <- struct{}{}:
-			s.workers.Go(func() { s.handleConn(link) })
+			s.workers.Go(func() { s.handleConn(link, l.scheme) })
 		default:
 			link.Close()
 		}
 	}
 }
 
-// handleConn 的握手名额只覆盖认证或恢复。之后每条连接独立读包。
-func (s *Server) handleConn(conn protocol.Link) {
+// 链路握手和认证或恢复共用同一个并发名额和截止时间。
+func (s *Server) handleConn(conn protocol.Link, scheme transport.Scheme) {
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(s.ctx, s.limits.HandshakeTimeout)
-	sess, link, err := s.handshake(ctx, conn)
+	sess, link, err := s.handshake(ctx, conn, scheme)
 	cancel()
 	<-s.slots
 	if err != nil {

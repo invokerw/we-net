@@ -67,12 +67,13 @@ func WithServerKey(key ed25519.PrivateKey) Option {
 	}
 }
 
-// Authenticator 应响应 ctx 取消。UserData 只保存在服务端，Response 返回给客户端。
+// Authenticator 应响应 ctx 取消。
 type Authenticator func(ctx context.Context, request *pb.SessionAuth) (*AuthResult, error)
+
 type AuthResult struct {
-	UserID   string
-	UserData any
-	Response []byte
+	UserID   string // 可信的非空账号标识，仅用于服务端索引和重复登录处理
+	UserData any    // 仅供服务端 Session.AuthData() 读取
+	Response []byte // 通过 SessionAuthAck.user_data 发给客户端
 }
 
 // WithAuthenticator 注册一种认证方法。注册后仅接受显式配置的方法。

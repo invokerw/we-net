@@ -1,4 +1,4 @@
-// Package secure 沿用 we-net/11 的可选链路换钥和记录加密。
+// Package secure 负责服务端身份签名、链路换钥和记录加密。
 package secure
 
 import (
@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	tagSize       = 16
+	TagSize       = 16 // AES-GCM 记录认证标签的字节数
 	maxRecordSize = 1<<16 - 1
 )
 
@@ -92,7 +92,7 @@ func (c *Conn) WriteRecord(ctx context.Context, frame []byte) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if len(frame) > maxRecordSize-tagSize {
+	if len(frame) > maxRecordSize-TagSize {
 		return session.ErrTooLarge
 	}
 	nonce, err := c.tx.nextNonce()
@@ -123,7 +123,7 @@ func (c *Conn) ReadRecord(ctx context.Context) (_ []byte, err error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(record) < tagSize || len(record) > maxRecordSize {
+	if len(record) < TagSize || len(record) > maxRecordSize {
 		return nil, ErrAuthentication
 	}
 	frame, err := c.aead.Open(record[:0], nonce, record, nil)

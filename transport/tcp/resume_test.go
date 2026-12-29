@@ -151,8 +151,11 @@ func TestResumePartialTCPWrite(t *testing.T) {
 		}
 	}
 	const writeSize = truncatedRecordSize + 2 // TCP 长度前缀
-	if n != writeSize/2 || c.Stats().ResumeSuccesses != 1 || s.Stats().ResumeSuccesses != 1 || s.Stats().Received != 1 || local.ID() != remote.ID() {
+	if n != writeSize/2 || c.Stats().ResumeSuccesses != 1 || s.Stats().ResumeSuccesses != 1 || s.Stats().Received != 1 {
 		t.Fatal(n, c.Stats(), s.Stats())
+	}
+	if local.ID() != 0 || remote.ID() == 0 || s.Manager().GetSession(remote.ID()) != remote {
+		t.Fatal("incorrect session identity after resume")
 	}
 	// 随后的消息必须沿着同一序列继续，不能重复补发或跳号。
 	if err := local.Send(&pb.GameData{Payload: []byte("next")}); err != nil {

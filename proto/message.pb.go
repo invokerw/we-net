@@ -29,6 +29,7 @@ const (
 	PacketType_PACKET_ACK       PacketType = 1 // 仅使用帧头 Ack，MsgID 为 0，消息体为空
 	PacketType_PACKET_HEARTBEAT PacketType = 2
 	PacketType_PACKET_SESSION   PacketType = 3
+	PacketType_PACKET_HANDSHAKE PacketType = 4 // 链路握手，Seq、Ack 和 Flags 均为 0，含帧头最多 576 字节
 )
 
 // Enum value maps for PacketType.
@@ -38,12 +39,14 @@ var (
 		1: "PACKET_ACK",
 		2: "PACKET_HEARTBEAT",
 		3: "PACKET_SESSION",
+		4: "PACKET_HANDSHAKE",
 	}
 	PacketType_value = map[string]int32{
 		"PACKET_APP":       0,
 		"PACKET_ACK":       1,
 		"PACKET_HEARTBEAT": 2,
 		"PACKET_SESSION":   3,
+		"PACKET_HANDSHAKE": 4,
 	}
 )
 
@@ -163,6 +166,151 @@ func (HeartbeatMsgId) EnumDescriptor() ([]byte, []int) {
 	return file_proto_message_proto_rawDescGZIP(), []int{2}
 }
 
+// 每次接入或重拨先完成链路握手，再发送 SESSION_AUTH 或 SESSION_RESUME。
+type HandshakeMsgId int32
+
+const (
+	HandshakeMsgId_HANDSHAKE_START        HandshakeMsgId = 0 // 仅 KCP 客户端先发
+	HandshakeMsgId_HANDSHAKE_SERVER_HELLO HandshakeMsgId = 1 // 所有链路的首个下行帧
+	HandshakeMsgId_HANDSHAKE_KEY_REQ      HandshakeMsgId = 2
+	HandshakeMsgId_HANDSHAKE_KEY_ACK      HandshakeMsgId = 3 // 换钥成功后从下一帧起加密整帧
+)
+
+// Enum value maps for HandshakeMsgId.
+var (
+	HandshakeMsgId_name = map[int32]string{
+		0: "HANDSHAKE_START",
+		1: "HANDSHAKE_SERVER_HELLO",
+		2: "HANDSHAKE_KEY_REQ",
+		3: "HANDSHAKE_KEY_ACK",
+	}
+	HandshakeMsgId_value = map[string]int32{
+		"HANDSHAKE_START":        0,
+		"HANDSHAKE_SERVER_HELLO": 1,
+		"HANDSHAKE_KEY_REQ":      2,
+		"HANDSHAKE_KEY_ACK":      3,
+	}
+)
+
+func (x HandshakeMsgId) Enum() *HandshakeMsgId {
+	p := new(HandshakeMsgId)
+	*p = x
+	return p
+}
+
+func (x HandshakeMsgId) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (HandshakeMsgId) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_message_proto_enumTypes[3].Descriptor()
+}
+
+func (HandshakeMsgId) Type() protoreflect.EnumType {
+	return &file_proto_message_proto_enumTypes[3]
+}
+
+func (x HandshakeMsgId) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use HandshakeMsgId.Descriptor instead.
+func (HandshakeMsgId) EnumDescriptor() ([]byte, []int) {
+	return file_proto_message_proto_rawDescGZIP(), []int{3}
+}
+
+type EncryptionType int32
+
+const (
+	EncryptionType_ENCRYPTION_NONE    EncryptionType = 0
+	EncryptionType_ENCRYPTION_AES_GCM EncryptionType = 1 // 双向 AES-128-GCM 记录加密，独立于传输层 TLS
+)
+
+// Enum value maps for EncryptionType.
+var (
+	EncryptionType_name = map[int32]string{
+		0: "ENCRYPTION_NONE",
+		1: "ENCRYPTION_AES_GCM",
+	}
+	EncryptionType_value = map[string]int32{
+		"ENCRYPTION_NONE":    0,
+		"ENCRYPTION_AES_GCM": 1,
+	}
+)
+
+func (x EncryptionType) Enum() *EncryptionType {
+	p := new(EncryptionType)
+	*p = x
+	return p
+}
+
+func (x EncryptionType) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (EncryptionType) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_message_proto_enumTypes[4].Descriptor()
+}
+
+func (EncryptionType) Type() protoreflect.EnumType {
+	return &file_proto_message_proto_enumTypes[4]
+}
+
+func (x EncryptionType) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use EncryptionType.Descriptor instead.
+func (EncryptionType) EnumDescriptor() ([]byte, []int) {
+	return file_proto_message_proto_rawDescGZIP(), []int{4}
+}
+
+type CompressionType int32
+
+const (
+	CompressionType_COMPRESSION_NONE CompressionType = 0
+	CompressionType_COMPRESSION_LZ4  CompressionType = 1 // 允许发送端尝试 LZ4，是否压缩由每个 APP 的 Flags 标识
+)
+
+// Enum value maps for CompressionType.
+var (
+	CompressionType_name = map[int32]string{
+		0: "COMPRESSION_NONE",
+		1: "COMPRESSION_LZ4",
+	}
+	CompressionType_value = map[string]int32{
+		"COMPRESSION_NONE": 0,
+		"COMPRESSION_LZ4":  1,
+	}
+)
+
+func (x CompressionType) Enum() *CompressionType {
+	p := new(CompressionType)
+	*p = x
+	return p
+}
+
+func (x CompressionType) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (CompressionType) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_message_proto_enumTypes[5].Descriptor()
+}
+
+func (CompressionType) Type() protoreflect.EnumType {
+	return &file_proto_message_proto_enumTypes[5]
+}
+
+func (x CompressionType) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use CompressionType.Descriptor instead.
+func (CompressionType) EnumDescriptor() ([]byte, []int) {
+	return file_proto_message_proto_rawDescGZIP(), []int{5}
+}
+
 type SessionMsgId int32
 
 const (
@@ -202,11 +350,11 @@ func (x SessionMsgId) String() string {
 }
 
 func (SessionMsgId) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_message_proto_enumTypes[3].Descriptor()
+	return file_proto_message_proto_enumTypes[6].Descriptor()
 }
 
 func (SessionMsgId) Type() protoreflect.EnumType {
-	return &file_proto_message_proto_enumTypes[3]
+	return &file_proto_message_proto_enumTypes[6]
 }
 
 func (x SessionMsgId) Number() protoreflect.EnumNumber {
@@ -215,63 +363,7 @@ func (x SessionMsgId) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SessionMsgId.Descriptor instead.
 func (SessionMsgId) EnumDescriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{3}
-}
-
-// 只有 BUSY 允许在恢复期限内重试，未知原因也应终止本次会话。
-type ResumeReject int32
-
-const (
-	ResumeReject_RESUME_UNSPECIFIED ResumeReject = 0
-	ResumeReject_RESUME_BUSY        ResumeReject = 1 // 原连接仍在线或正在恢复
-	ResumeReject_RESUME_GONE        ResumeReject = 2 // 令牌无效、会话已过期或禁用恢复
-	ResumeReject_RESUME_HISTORY     ResumeReject = 3 // 客户端报告的接收位置超出服务端补发窗口
-	ResumeReject_RESUME_SHUTDOWN    ResumeReject = 4
-)
-
-// Enum value maps for ResumeReject.
-var (
-	ResumeReject_name = map[int32]string{
-		0: "RESUME_UNSPECIFIED",
-		1: "RESUME_BUSY",
-		2: "RESUME_GONE",
-		3: "RESUME_HISTORY",
-		4: "RESUME_SHUTDOWN",
-	}
-	ResumeReject_value = map[string]int32{
-		"RESUME_UNSPECIFIED": 0,
-		"RESUME_BUSY":        1,
-		"RESUME_GONE":        2,
-		"RESUME_HISTORY":     3,
-		"RESUME_SHUTDOWN":    4,
-	}
-)
-
-func (x ResumeReject) Enum() *ResumeReject {
-	p := new(ResumeReject)
-	*p = x
-	return p
-}
-
-func (x ResumeReject) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (ResumeReject) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_message_proto_enumTypes[4].Descriptor()
-}
-
-func (ResumeReject) Type() protoreflect.EnumType {
-	return &file_proto_message_proto_enumTypes[4]
-}
-
-func (x ResumeReject) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use ResumeReject.Descriptor instead.
-func (ResumeReject) EnumDescriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{4}
+	return file_proto_message_proto_rawDescGZIP(), []int{6}
 }
 
 type KickoutReason int32
@@ -316,11 +408,11 @@ func (x KickoutReason) String() string {
 }
 
 func (KickoutReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_message_proto_enumTypes[5].Descriptor()
+	return file_proto_message_proto_enumTypes[7].Descriptor()
 }
 
 func (KickoutReason) Type() protoreflect.EnumType {
-	return &file_proto_message_proto_enumTypes[5]
+	return &file_proto_message_proto_enumTypes[7]
 }
 
 func (x KickoutReason) Number() protoreflect.EnumNumber {
@@ -329,7 +421,7 @@ func (x KickoutReason) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use KickoutReason.Descriptor instead.
 func (KickoutReason) EnumDescriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{5}
+	return file_proto_message_proto_rawDescGZIP(), []int{7}
 }
 
 // 双向业务消息。应用按 data_type 定义和解析 payload。
@@ -482,12 +574,310 @@ func (x *HeartbeatResp) GetServerTimeMs() int64 {
 	return 0
 }
 
+type HandshakeStart struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 固定填充 557 个零字节，使 START 含帧头共 576 字节。
+	// 这样 SERVER_HELLO 帧不会大于 START 帧，可降低 KCP 首轮握手的 UDP 反射放大风险。
+	Padding       []byte `protobuf:"bytes,1,opt,name=padding,proto3" json:"padding,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HandshakeStart) Reset() {
+	*x = HandshakeStart{}
+	mi := &file_proto_message_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HandshakeStart) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HandshakeStart) ProtoMessage() {}
+
+func (x *HandshakeStart) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_message_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HandshakeStart.ProtoReflect.Descriptor instead.
+func (*HandshakeStart) Descriptor() ([]byte, []int) {
+	return file_proto_message_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *HandshakeStart) GetPadding() []byte {
+	if x != nil {
+		return x.Padding
+	}
+	return nil
+}
+
+type ServerHello struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	Encryption          EncryptionType         `protobuf:"varint,1,opt,name=encryption,proto3,enum=wenet.EncryptionType" json:"encryption,omitempty"`
+	Compression         CompressionType        `protobuf:"varint,2,opt,name=compression,proto3,enum=wenet.CompressionType" json:"compression,omitempty"`
+	MaxPlainBytes       uint32                 `protobuf:"varint,3,opt,name=max_plain_bytes,json=maxPlainBytes,proto3" json:"max_plain_bytes,omitempty"`                   // 序列化后、压缩前的整条 GameData 上限
+	KeyExchange         *KeyExchangeInfo       `protobuf:"bytes,4,opt,name=key_exchange,json=keyExchange,proto3" json:"key_exchange,omitempty"`                            // ENCRYPTION_AES_GCM 时必填，明文时禁止携带
+	HeartbeatIntervalMs uint32                 `protobuf:"varint,5,opt,name=heartbeat_interval_ms,json=heartbeatIntervalMs,proto3" json:"heartbeat_interval_ms,omitempty"` // 客户端发送心跳的间隔，必须大于 0
+	HeartbeatTimeoutMs  uint32                 `protobuf:"varint,6,opt,name=heartbeat_timeout_ms,json=heartbeatTimeoutMs,proto3" json:"heartbeat_timeout_ms,omitempty"`    // 两端收包超时，必须大于心跳间隔
+	ReconnectTimeoutMs  uint32                 `protobuf:"varint,7,opt,name=reconnect_timeout_ms,json=reconnectTimeoutMs,proto3" json:"reconnect_timeout_ms,omitempty"`    // 断线后的恢复期限，0 禁用恢复
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *ServerHello) Reset() {
+	*x = ServerHello{}
+	mi := &file_proto_message_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ServerHello) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ServerHello) ProtoMessage() {}
+
+func (x *ServerHello) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_message_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ServerHello.ProtoReflect.Descriptor instead.
+func (*ServerHello) Descriptor() ([]byte, []int) {
+	return file_proto_message_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *ServerHello) GetEncryption() EncryptionType {
+	if x != nil {
+		return x.Encryption
+	}
+	return EncryptionType_ENCRYPTION_NONE
+}
+
+func (x *ServerHello) GetCompression() CompressionType {
+	if x != nil {
+		return x.Compression
+	}
+	return CompressionType_COMPRESSION_NONE
+}
+
+func (x *ServerHello) GetMaxPlainBytes() uint32 {
+	if x != nil {
+		return x.MaxPlainBytes
+	}
+	return 0
+}
+
+func (x *ServerHello) GetKeyExchange() *KeyExchangeInfo {
+	if x != nil {
+		return x.KeyExchange
+	}
+	return nil
+}
+
+func (x *ServerHello) GetHeartbeatIntervalMs() uint32 {
+	if x != nil {
+		return x.HeartbeatIntervalMs
+	}
+	return 0
+}
+
+func (x *ServerHello) GetHeartbeatTimeoutMs() uint32 {
+	if x != nil {
+		return x.HeartbeatTimeoutMs
+	}
+	return 0
+}
+
+func (x *ServerHello) GetReconnectTimeoutMs() uint32 {
+	if x != nil {
+		return x.ReconnectTimeoutMs
+	}
+	return 0
+}
+
+type KeyExchangeInfo struct {
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	ServerRandom []byte                 `protobuf:"bytes,1,opt,name=server_random,json=serverRandom,proto3" json:"server_random,omitempty"`   // 每条链路独立生成的 32 字节随机数
+	PublicKeyDer []byte                 `protobuf:"bytes,2,opt,name=public_key_der,json=publicKeyDer,proto3" json:"public_key_der,omitempty"` // RSA-3072，e = 65537，422 字节 PKIX DER
+	// Ed25519 签名依次覆盖 ASCII "we-net hello"、encryption、compression、max_plain_bytes、
+	// heartbeat_interval_ms、heartbeat_timeout_ms、reconnect_timeout_ms、server_random 和
+	// public_key_der。六个数值均按大端 uint32 编码，含零值。
+	Signature     []byte `protobuf:"bytes,3,opt,name=signature,proto3" json:"signature,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *KeyExchangeInfo) Reset() {
+	*x = KeyExchangeInfo{}
+	mi := &file_proto_message_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *KeyExchangeInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*KeyExchangeInfo) ProtoMessage() {}
+
+func (x *KeyExchangeInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_message_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use KeyExchangeInfo.ProtoReflect.Descriptor instead.
+func (*KeyExchangeInfo) Descriptor() ([]byte, []int) {
+	return file_proto_message_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *KeyExchangeInfo) GetServerRandom() []byte {
+	if x != nil {
+		return x.ServerRandom
+	}
+	return nil
+}
+
+func (x *KeyExchangeInfo) GetPublicKeyDer() []byte {
+	if x != nil {
+		return x.PublicKeyDer
+	}
+	return nil
+}
+
+func (x *KeyExchangeInfo) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+// H 和 Q 分别为线上完整的 SERVER_HELLO 和 KEY_REQ 帧，含 16 字节帧头，不含传输层封装。
+type KeyReq struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	WrappedClientKey []byte                 `protobuf:"bytes,1,opt,name=wrapped_client_key,json=wrappedClientKey,proto3" json:"wrapped_client_key,omitempty"` // 16 字节随机临时密钥的 384 字节 RSA-OAEP-SHA256 密文，标签为 SHA256(H)
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *KeyReq) Reset() {
+	*x = KeyReq{}
+	mi := &file_proto_message_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *KeyReq) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*KeyReq) ProtoMessage() {}
+
+func (x *KeyReq) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_message_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use KeyReq.ProtoReflect.Descriptor instead.
+func (*KeyReq) Descriptor() ([]byte, []int) {
+	return file_proto_message_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *KeyReq) GetWrappedClientKey() []byte {
+	if x != nil {
+		return x.WrappedClientKey
+	}
+	return nil
+}
+
+type KeyAck struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Nonce            []byte                 `protobuf:"bytes,1,opt,name=nonce,proto3" json:"nonce,omitempty"`                                                 // 12 字节
+	WrappedServerKey []byte                 `protobuf:"bytes,2,opt,name=wrapped_server_key,json=wrappedServerKey,proto3" json:"wrapped_server_key,omitempty"` // 16 字节密文和 16 字节 GCM 标签，AAD 为 SHA256("we-net key ack" || H || Q)
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *KeyAck) Reset() {
+	*x = KeyAck{}
+	mi := &file_proto_message_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *KeyAck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*KeyAck) ProtoMessage() {}
+
+func (x *KeyAck) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_message_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use KeyAck.ProtoReflect.Descriptor instead.
+func (*KeyAck) Descriptor() ([]byte, []int) {
+	return file_proto_message_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *KeyAck) GetNonce() []byte {
+	if x != nil {
+		return x.Nonce
+	}
+	return nil
+}
+
+func (x *KeyAck) GetWrappedServerKey() []byte {
+	if x != nil {
+		return x.WrappedServerKey
+	}
+	return nil
+}
+
 // 首次登录。应用按 method 定义凭据格式，空方法用于匿名登录。
 type SessionAuth struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Method        string                 `protobuf:"bytes,1,opt,name=method,proto3" json:"method,omitempty"`
 	Payload       []byte                 `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
-	ClientVersion string                 `protobuf:"bytes,3,opt,name=client_version,json=clientVersion,proto3" json:"client_version,omitempty"`
+	ClientVersion string                 `protobuf:"bytes,3,opt,name=client_version,json=clientVersion,proto3" json:"client_version,omitempty"` // 业务客户端版本，由应用自行解释
 	Metadata      map[string]string      `protobuf:"bytes,4,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -495,7 +885,7 @@ type SessionAuth struct {
 
 func (x *SessionAuth) Reset() {
 	*x = SessionAuth{}
-	mi := &file_proto_message_proto_msgTypes[3]
+	mi := &file_proto_message_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -507,7 +897,7 @@ func (x *SessionAuth) String() string {
 func (*SessionAuth) ProtoMessage() {}
 
 func (x *SessionAuth) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[3]
+	mi := &file_proto_message_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -520,7 +910,7 @@ func (x *SessionAuth) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionAuth.ProtoReflect.Descriptor instead.
 func (*SessionAuth) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{3}
+	return file_proto_message_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *SessionAuth) GetMethod() string {
@@ -551,27 +941,21 @@ func (x *SessionAuth) GetMetadata() map[string]string {
 	return nil
 }
 
-// 失败时只返回公开的 reason，成功时下发会话身份和连接参数。
+// 失败时只返回公开的 reason，成功时可附带业务数据。
 type SessionAuthAck struct {
-	state               protoimpl.MessageState `protogen:"open.v1"`
-	Success             bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
-	Reason              string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
-	SessionToken        []byte                 `protobuf:"bytes,3,opt,name=session_token,json=sessionToken,proto3" json:"session_token,omitempty"` // 恢复时原样交回服务端
-	HeartbeatIntervalMs uint32                 `protobuf:"varint,4,opt,name=heartbeat_interval_ms,json=heartbeatIntervalMs,proto3" json:"heartbeat_interval_ms,omitempty"`
-	AuthResponse        []byte                 `protobuf:"bytes,5,opt,name=auth_response,json=authResponse,proto3" json:"auth_response,omitempty"` // 认证器返回给客户端的应用数据
-	SessionId           uint64                 `protobuf:"varint,6,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	UserId              string                 `protobuf:"bytes,7,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"` // 匿名登录时为空
-	HeartbeatTimeoutMs  uint32                 `protobuf:"varint,8,opt,name=heartbeat_timeout_ms,json=heartbeatTimeoutMs,proto3" json:"heartbeat_timeout_ms,omitempty"`
-	ReconnectTimeoutMs  uint32                 `protobuf:"varint,9,opt,name=reconnect_timeout_ms,json=reconnectTimeoutMs,proto3" json:"reconnect_timeout_ms,omitempty"` // 0 禁用恢复
-	MaxPlainBytes       uint32                 `protobuf:"varint,10,opt,name=max_plain_bytes,json=maxPlainBytes,proto3" json:"max_plain_bytes,omitempty"`               // 序列化后、压缩前的整条 GameData 上限
-	Compression         bool                   `protobuf:"varint,11,opt,name=compression,proto3" json:"compression,omitempty"`                                          // 允许发送端尝试 LZ4 压缩
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Success bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	Reason  string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"` // 失败原因
+	// 认证成功且 reconnect_timeout_ms > 0 时下发非空令牌。客户端只保存原始字节，不解析其格式。
+	SessionToken  []byte `protobuf:"bytes,3,opt,name=session_token,json=sessionToken,proto3" json:"session_token,omitempty"`
+	UserData      []byte `protobuf:"bytes,4,opt,name=user_data,json=userData,proto3" json:"user_data,omitempty"` // 认证器返回给客户端的业务数据，格式由应用定义
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SessionAuthAck) Reset() {
 	*x = SessionAuthAck{}
-	mi := &file_proto_message_proto_msgTypes[4]
+	mi := &file_proto_message_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -583,7 +967,7 @@ func (x *SessionAuthAck) String() string {
 func (*SessionAuthAck) ProtoMessage() {}
 
 func (x *SessionAuthAck) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[4]
+	mi := &file_proto_message_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -596,7 +980,7 @@ func (x *SessionAuthAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionAuthAck.ProtoReflect.Descriptor instead.
 func (*SessionAuthAck) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{4}
+	return file_proto_message_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *SessionAuthAck) GetSuccess() bool {
@@ -620,66 +1004,17 @@ func (x *SessionAuthAck) GetSessionToken() []byte {
 	return nil
 }
 
-func (x *SessionAuthAck) GetHeartbeatIntervalMs() uint32 {
+func (x *SessionAuthAck) GetUserData() []byte {
 	if x != nil {
-		return x.HeartbeatIntervalMs
-	}
-	return 0
-}
-
-func (x *SessionAuthAck) GetAuthResponse() []byte {
-	if x != nil {
-		return x.AuthResponse
+		return x.UserData
 	}
 	return nil
-}
-
-func (x *SessionAuthAck) GetSessionId() uint64 {
-	if x != nil {
-		return x.SessionId
-	}
-	return 0
-}
-
-func (x *SessionAuthAck) GetUserId() string {
-	if x != nil {
-		return x.UserId
-	}
-	return ""
-}
-
-func (x *SessionAuthAck) GetHeartbeatTimeoutMs() uint32 {
-	if x != nil {
-		return x.HeartbeatTimeoutMs
-	}
-	return 0
-}
-
-func (x *SessionAuthAck) GetReconnectTimeoutMs() uint32 {
-	if x != nil {
-		return x.ReconnectTimeoutMs
-	}
-	return 0
-}
-
-func (x *SessionAuthAck) GetMaxPlainBytes() uint32 {
-	if x != nil {
-		return x.MaxPlainBytes
-	}
-	return 0
-}
-
-func (x *SessionAuthAck) GetCompression() bool {
-	if x != nil {
-		return x.Compression
-	}
-	return false
 }
 
 // 恢复进度只放在消息体中，帧头 Seq 和 Ack 均为 0。
 type SessionResume struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
-	SessionToken   []byte                 `protobuf:"bytes,1,opt,name=session_token,json=sessionToken,proto3" json:"session_token,omitempty"`
+	SessionToken   []byte                 `protobuf:"bytes,1,opt,name=session_token,json=sessionToken,proto3" json:"session_token,omitempty"`        // 原样回传 SessionAuthAck.session_token
 	ClientReceived uint32                 `protobuf:"varint,2,opt,name=client_received,json=clientReceived,proto3" json:"client_received,omitempty"` // 客户端连续收到的最后一个下行 APP 序号，0 表示尚未收到
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
@@ -687,7 +1022,7 @@ type SessionResume struct {
 
 func (x *SessionResume) Reset() {
 	*x = SessionResume{}
-	mi := &file_proto_message_proto_msgTypes[5]
+	mi := &file_proto_message_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -699,7 +1034,7 @@ func (x *SessionResume) String() string {
 func (*SessionResume) ProtoMessage() {}
 
 func (x *SessionResume) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[5]
+	mi := &file_proto_message_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -712,7 +1047,7 @@ func (x *SessionResume) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionResume.ProtoReflect.Descriptor instead.
 func (*SessionResume) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{5}
+	return file_proto_message_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *SessionResume) GetSessionToken() []byte {
@@ -729,22 +1064,21 @@ func (x *SessionResume) GetClientReceived() uint32 {
 	return 0
 }
 
+// SessionResumeAck 会话恢复响应。失败时只返回公开的 reason。
 type SessionResumeAck struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// 必须选择一项。成功时即使尚未收到上行 APP，也要显式发送 server_received = 0。
-	//
-	// Types that are valid to be assigned to Result:
-	//
-	//	*SessionResumeAck_ServerReceived
-	//	*SessionResumeAck_Reject
-	Result        isSessionResumeAck_Result `protobuf_oneof:"result"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Success bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	// 失败原因包括 RESUME_BUSY、RESUME_GONE、RESUME_HISTORY、RESUME_SHUTDOWN。
+	// 只有 RESUME_BUSY 允许在恢复期限内重试。
+	Reason         string `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	ServerReceived uint32 `protobuf:"varint,3,opt,name=server_received,json=serverReceived,proto3" json:"server_received,omitempty"` // 成功时服务端连续收到的最后一个上行 APP 序号，0 表示尚未收到
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SessionResumeAck) Reset() {
 	*x = SessionResumeAck{}
-	mi := &file_proto_message_proto_msgTypes[6]
+	mi := &file_proto_message_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -756,7 +1090,7 @@ func (x *SessionResumeAck) String() string {
 func (*SessionResumeAck) ProtoMessage() {}
 
 func (x *SessionResumeAck) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[6]
+	mi := &file_proto_message_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -769,49 +1103,29 @@ func (x *SessionResumeAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionResumeAck.ProtoReflect.Descriptor instead.
 func (*SessionResumeAck) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{6}
+	return file_proto_message_proto_rawDescGZIP(), []int{11}
 }
 
-func (x *SessionResumeAck) GetResult() isSessionResumeAck_Result {
+func (x *SessionResumeAck) GetSuccess() bool {
 	if x != nil {
-		return x.Result
+		return x.Success
 	}
-	return nil
+	return false
+}
+
+func (x *SessionResumeAck) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
 }
 
 func (x *SessionResumeAck) GetServerReceived() uint32 {
 	if x != nil {
-		if x, ok := x.Result.(*SessionResumeAck_ServerReceived); ok {
-			return x.ServerReceived
-		}
+		return x.ServerReceived
 	}
 	return 0
 }
-
-func (x *SessionResumeAck) GetReject() ResumeReject {
-	if x != nil {
-		if x, ok := x.Result.(*SessionResumeAck_Reject); ok {
-			return x.Reject
-		}
-	}
-	return ResumeReject_RESUME_UNSPECIFIED
-}
-
-type isSessionResumeAck_Result interface {
-	isSessionResumeAck_Result()
-}
-
-type SessionResumeAck_ServerReceived struct {
-	ServerReceived uint32 `protobuf:"varint,1,opt,name=server_received,json=serverReceived,proto3,oneof"` // 服务端连续收到的最后一个上行 APP 序号
-}
-
-type SessionResumeAck_Reject struct {
-	Reject ResumeReject `protobuf:"varint,2,opt,name=reject,proto3,enum=wenet.ResumeReject,oneof"`
-}
-
-func (*SessionResumeAck_ServerReceived) isSessionResumeAck_Result() {}
-
-func (*SessionResumeAck_Reject) isSessionResumeAck_Result() {}
 
 type KickoutNotify struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -823,7 +1137,7 @@ type KickoutNotify struct {
 
 func (x *KickoutNotify) Reset() {
 	*x = KickoutNotify{}
-	mi := &file_proto_message_proto_msgTypes[7]
+	mi := &file_proto_message_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -835,7 +1149,7 @@ func (x *KickoutNotify) String() string {
 func (*KickoutNotify) ProtoMessage() {}
 
 func (x *KickoutNotify) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[7]
+	mi := &file_proto_message_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -848,7 +1162,7 @@ func (x *KickoutNotify) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KickoutNotify.ProtoReflect.Descriptor instead.
 func (*KickoutNotify) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{7}
+	return file_proto_message_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *KickoutNotify) GetReason() KickoutReason {
@@ -877,7 +1191,28 @@ const file_proto_message_proto_rawDesc = "" +
 	"\x0eclient_time_ms\x18\x01 \x01(\x03R\fclientTimeMs\"[\n" +
 	"\rHeartbeatResp\x12$\n" +
 	"\x0eclient_time_ms\x18\x01 \x01(\x03R\fclientTimeMs\x12$\n" +
-	"\x0eserver_time_ms\x18\x02 \x01(\x03R\fserverTimeMs\"\xe1\x01\n" +
+	"\x0eserver_time_ms\x18\x02 \x01(\x03R\fserverTimeMs\"*\n" +
+	"\x0eHandshakeStart\x12\x18\n" +
+	"\apadding\x18\x01 \x01(\fR\apadding\"\xf9\x02\n" +
+	"\vServerHello\x125\n" +
+	"\n" +
+	"encryption\x18\x01 \x01(\x0e2\x15.wenet.EncryptionTypeR\n" +
+	"encryption\x128\n" +
+	"\vcompression\x18\x02 \x01(\x0e2\x16.wenet.CompressionTypeR\vcompression\x12&\n" +
+	"\x0fmax_plain_bytes\x18\x03 \x01(\rR\rmaxPlainBytes\x129\n" +
+	"\fkey_exchange\x18\x04 \x01(\v2\x16.wenet.KeyExchangeInfoR\vkeyExchange\x122\n" +
+	"\x15heartbeat_interval_ms\x18\x05 \x01(\rR\x13heartbeatIntervalMs\x120\n" +
+	"\x14heartbeat_timeout_ms\x18\x06 \x01(\rR\x12heartbeatTimeoutMs\x120\n" +
+	"\x14reconnect_timeout_ms\x18\a \x01(\rR\x12reconnectTimeoutMs\"z\n" +
+	"\x0fKeyExchangeInfo\x12#\n" +
+	"\rserver_random\x18\x01 \x01(\fR\fserverRandom\x12$\n" +
+	"\x0epublic_key_der\x18\x02 \x01(\fR\fpublicKeyDer\x12\x1c\n" +
+	"\tsignature\x18\x03 \x01(\fR\tsignature\"6\n" +
+	"\x06KeyReq\x12,\n" +
+	"\x12wrapped_client_key\x18\x01 \x01(\fR\x10wrappedClientKey\"L\n" +
+	"\x06KeyAck\x12\x14\n" +
+	"\x05nonce\x18\x01 \x01(\fR\x05nonce\x12,\n" +
+	"\x12wrapped_server_key\x18\x02 \x01(\fR\x10wrappedServerKey\"\xe1\x01\n" +
 	"\vSessionAuth\x12\x16\n" +
 	"\x06method\x18\x01 \x01(\tR\x06method\x12\x18\n" +
 	"\apayload\x18\x02 \x01(\fR\apayload\x12%\n" +
@@ -885,31 +1220,22 @@ const file_proto_message_proto_rawDesc = "" +
 	"\bmetadata\x18\x04 \x03(\v2 .wenet.SessionAuth.MetadataEntryR\bmetadata\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa6\x03\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x84\x01\n" +
 	"\x0eSessionAuthAck\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\x12#\n" +
-	"\rsession_token\x18\x03 \x01(\fR\fsessionToken\x122\n" +
-	"\x15heartbeat_interval_ms\x18\x04 \x01(\rR\x13heartbeatIntervalMs\x12#\n" +
-	"\rauth_response\x18\x05 \x01(\fR\fauthResponse\x12\x1d\n" +
-	"\n" +
-	"session_id\x18\x06 \x01(\x04R\tsessionId\x12\x17\n" +
-	"\auser_id\x18\a \x01(\tR\x06userId\x120\n" +
-	"\x14heartbeat_timeout_ms\x18\b \x01(\rR\x12heartbeatTimeoutMs\x120\n" +
-	"\x14reconnect_timeout_ms\x18\t \x01(\rR\x12reconnectTimeoutMs\x12&\n" +
-	"\x0fmax_plain_bytes\x18\n" +
-	" \x01(\rR\rmaxPlainBytes\x12 \n" +
-	"\vcompression\x18\v \x01(\bR\vcompression\"]\n" +
+	"\rsession_token\x18\x03 \x01(\fR\fsessionToken\x12\x1b\n" +
+	"\tuser_data\x18\x04 \x01(\fR\buserData\"]\n" +
 	"\rSessionResume\x12#\n" +
 	"\rsession_token\x18\x01 \x01(\fR\fsessionToken\x12'\n" +
-	"\x0fclient_received\x18\x02 \x01(\rR\x0eclientReceived\"v\n" +
-	"\x10SessionResumeAck\x12)\n" +
-	"\x0fserver_received\x18\x01 \x01(\rH\x00R\x0eserverReceived\x12-\n" +
-	"\x06reject\x18\x02 \x01(\x0e2\x13.wenet.ResumeRejectH\x00R\x06rejectB\b\n" +
-	"\x06result\"W\n" +
+	"\x0fclient_received\x18\x02 \x01(\rR\x0eclientReceived\"m\n" +
+	"\x10SessionResumeAck\x12\x18\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x16\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x12'\n" +
+	"\x0fserver_received\x18\x03 \x01(\rR\x0eserverReceived\"W\n" +
 	"\rKickoutNotify\x12,\n" +
 	"\x06reason\x18\x01 \x01(\x0e2\x14.wenet.KickoutReasonR\x06reason\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage*V\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage*l\n" +
 	"\n" +
 	"PacketType\x12\x0e\n" +
 	"\n" +
@@ -917,24 +1243,30 @@ const file_proto_message_proto_rawDesc = "" +
 	"\n" +
 	"PACKET_ACK\x10\x01\x12\x14\n" +
 	"\x10PACKET_HEARTBEAT\x10\x02\x12\x12\n" +
-	"\x0ePACKET_SESSION\x10\x03*\x1d\n" +
+	"\x0ePACKET_SESSION\x10\x03\x12\x14\n" +
+	"\x10PACKET_HANDSHAKE\x10\x04*\x1d\n" +
 	"\bAppMsgID\x12\x11\n" +
 	"\rAPP_GAME_DATA\x10\x00*7\n" +
 	"\x0eHeartbeatMsgId\x12\x11\n" +
 	"\rHEARTBEAT_REQ\x10\x00\x12\x12\n" +
-	"\x0eHEARTBEAT_RESP\x10\x01*w\n" +
+	"\x0eHEARTBEAT_RESP\x10\x01*o\n" +
+	"\x0eHandshakeMsgId\x12\x13\n" +
+	"\x0fHANDSHAKE_START\x10\x00\x12\x1a\n" +
+	"\x16HANDSHAKE_SERVER_HELLO\x10\x01\x12\x15\n" +
+	"\x11HANDSHAKE_KEY_REQ\x10\x02\x12\x15\n" +
+	"\x11HANDSHAKE_KEY_ACK\x10\x03*=\n" +
+	"\x0eEncryptionType\x12\x13\n" +
+	"\x0fENCRYPTION_NONE\x10\x00\x12\x16\n" +
+	"\x12ENCRYPTION_AES_GCM\x10\x01*<\n" +
+	"\x0fCompressionType\x12\x14\n" +
+	"\x10COMPRESSION_NONE\x10\x00\x12\x13\n" +
+	"\x0fCOMPRESSION_LZ4\x10\x01*w\n" +
 	"\fSessionMsgId\x12\x10\n" +
 	"\fSESSION_AUTH\x10\x00\x12\x14\n" +
 	"\x10SESSION_AUTH_ACK\x10\x01\x12\x12\n" +
 	"\x0eSESSION_RESUME\x10\x02\x12\x16\n" +
 	"\x12SESSION_RESUME_ACK\x10\x03\x12\x13\n" +
-	"\x0fSESSION_KICKOUT\x10\x04*q\n" +
-	"\fResumeReject\x12\x16\n" +
-	"\x12RESUME_UNSPECIFIED\x10\x00\x12\x0f\n" +
-	"\vRESUME_BUSY\x10\x01\x12\x0f\n" +
-	"\vRESUME_GONE\x10\x02\x12\x12\n" +
-	"\x0eRESUME_HISTORY\x10\x03\x12\x13\n" +
-	"\x0fRESUME_SHUTDOWN\x10\x04*\xa4\x01\n" +
+	"\x0fSESSION_KICKOUT\x10\x04*\xa4\x01\n" +
 	"\rKickoutReason\x12\x17\n" +
 	"\x13KICKOUT_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17KICKOUT_DUPLICATE_LOGIN\x10\x01\x12\x1a\n" +
@@ -955,34 +1287,43 @@ func file_proto_message_proto_rawDescGZIP() []byte {
 	return file_proto_message_proto_rawDescData
 }
 
-var file_proto_message_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_proto_message_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_proto_message_proto_enumTypes = make([]protoimpl.EnumInfo, 8)
+var file_proto_message_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_proto_message_proto_goTypes = []any{
 	(PacketType)(0),          // 0: wenet.PacketType
 	(AppMsgID)(0),            // 1: wenet.AppMsgID
 	(HeartbeatMsgId)(0),      // 2: wenet.HeartbeatMsgId
-	(SessionMsgId)(0),        // 3: wenet.SessionMsgId
-	(ResumeReject)(0),        // 4: wenet.ResumeReject
-	(KickoutReason)(0),       // 5: wenet.KickoutReason
-	(*GameData)(nil),         // 6: wenet.GameData
-	(*HeartbeatReq)(nil),     // 7: wenet.HeartbeatReq
-	(*HeartbeatResp)(nil),    // 8: wenet.HeartbeatResp
-	(*SessionAuth)(nil),      // 9: wenet.SessionAuth
-	(*SessionAuthAck)(nil),   // 10: wenet.SessionAuthAck
-	(*SessionResume)(nil),    // 11: wenet.SessionResume
-	(*SessionResumeAck)(nil), // 12: wenet.SessionResumeAck
-	(*KickoutNotify)(nil),    // 13: wenet.KickoutNotify
-	nil,                      // 14: wenet.SessionAuth.MetadataEntry
+	(HandshakeMsgId)(0),      // 3: wenet.HandshakeMsgId
+	(EncryptionType)(0),      // 4: wenet.EncryptionType
+	(CompressionType)(0),     // 5: wenet.CompressionType
+	(SessionMsgId)(0),        // 6: wenet.SessionMsgId
+	(KickoutReason)(0),       // 7: wenet.KickoutReason
+	(*GameData)(nil),         // 8: wenet.GameData
+	(*HeartbeatReq)(nil),     // 9: wenet.HeartbeatReq
+	(*HeartbeatResp)(nil),    // 10: wenet.HeartbeatResp
+	(*HandshakeStart)(nil),   // 11: wenet.HandshakeStart
+	(*ServerHello)(nil),      // 12: wenet.ServerHello
+	(*KeyExchangeInfo)(nil),  // 13: wenet.KeyExchangeInfo
+	(*KeyReq)(nil),           // 14: wenet.KeyReq
+	(*KeyAck)(nil),           // 15: wenet.KeyAck
+	(*SessionAuth)(nil),      // 16: wenet.SessionAuth
+	(*SessionAuthAck)(nil),   // 17: wenet.SessionAuthAck
+	(*SessionResume)(nil),    // 18: wenet.SessionResume
+	(*SessionResumeAck)(nil), // 19: wenet.SessionResumeAck
+	(*KickoutNotify)(nil),    // 20: wenet.KickoutNotify
+	nil,                      // 21: wenet.SessionAuth.MetadataEntry
 }
 var file_proto_message_proto_depIdxs = []int32{
-	14, // 0: wenet.SessionAuth.metadata:type_name -> wenet.SessionAuth.MetadataEntry
-	4,  // 1: wenet.SessionResumeAck.reject:type_name -> wenet.ResumeReject
-	5,  // 2: wenet.KickoutNotify.reason:type_name -> wenet.KickoutReason
-	3,  // [3:3] is the sub-list for method output_type
-	3,  // [3:3] is the sub-list for method input_type
-	3,  // [3:3] is the sub-list for extension type_name
-	3,  // [3:3] is the sub-list for extension extendee
-	0,  // [0:3] is the sub-list for field type_name
+	4,  // 0: wenet.ServerHello.encryption:type_name -> wenet.EncryptionType
+	5,  // 1: wenet.ServerHello.compression:type_name -> wenet.CompressionType
+	13, // 2: wenet.ServerHello.key_exchange:type_name -> wenet.KeyExchangeInfo
+	21, // 3: wenet.SessionAuth.metadata:type_name -> wenet.SessionAuth.MetadataEntry
+	7,  // 4: wenet.KickoutNotify.reason:type_name -> wenet.KickoutReason
+	5,  // [5:5] is the sub-list for method output_type
+	5,  // [5:5] is the sub-list for method input_type
+	5,  // [5:5] is the sub-list for extension type_name
+	5,  // [5:5] is the sub-list for extension extendee
+	0,  // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_proto_message_proto_init() }
@@ -990,17 +1331,13 @@ func file_proto_message_proto_init() {
 	if File_proto_message_proto != nil {
 		return
 	}
-	file_proto_message_proto_msgTypes[6].OneofWrappers = []any{
-		(*SessionResumeAck_ServerReceived)(nil),
-		(*SessionResumeAck_Reject)(nil),
-	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_message_proto_rawDesc), len(file_proto_message_proto_rawDesc)),
-			NumEnums:      6,
-			NumMessages:   9,
+			NumEnums:      8,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

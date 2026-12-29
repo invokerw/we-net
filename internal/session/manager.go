@@ -3,6 +3,7 @@ package session
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/binary"
 	"log/slog"
 	"sync"
@@ -13,6 +14,9 @@ import (
 	"github.com/invokerw/we-net/internal/protocol"
 	"github.com/invokerw/we-net/session"
 )
+
+// 令牌格式仅由服务端管理。前 8 字节用于查找会话，后 32 字节是随机凭据。
+const tokenSize = 8 + 32
 
 // Manager 按会话 ID 和非空用户 ID 索引已完成认证的会话。
 type Manager struct {
@@ -74,12 +78,16 @@ func (m *Manager) OnSessionDestroyed(handler func(*SessionImpl)) {
 	m.onSessionDestroyed = handler
 }
 
-// NewSession 分配 ID 并启动发送协程，认证应答写成功前由调用方负责回收。
-func (m *Manager) NewSession(conn protocol.Link) *SessionImpl {
+// NewSession 分配 ID 并保存服务端认证结果，认证应答写成功前由调用方负责回收。
+func (m *Manager) NewSession(conn protocol.Link, userID string, authData any) *SessionImpl {
 	id := m.nextID.Add(1)
 	sess := NewSession(id, conn, m.messageFactory, m.config.PacketCodec, m.config.Logger.With("session_id", id))
-	binary.BigEndian.PutUint64(sess.token[:8], id)
-	rand.Read(sess.token[8:])
+	sess.userID, sess.authData = userID, authData
+	if m.config.ReconnectTimeout > 0 {
+		sess.token = make([]byte, tokenSize)
+		binary.BigEndian.PutUint64(sess.token, id)
+		rand.Read(sess.token[8:])
+	}
 	if m.config.MaxPlain > 0 {
 		sess.maxPlain = m.config.MaxPlain
 	}
@@ -88,7 +96,7 @@ func (m *Manager) NewSession(conn protocol.Link) *SessionImpl {
 
 // AddSession 同时替换两张索引，调用方在锁外踢出并通知销毁旧会话。
 func (m *Manager) AddSession(sess *SessionImpl) (kicked *SessionImpl) {
-	userID := sess.UserID()
+	userID := sess.userID
 	m.mu.Lock()
 	if m.sessions == nil {
 		m.mu.Unlock()
@@ -118,6 +126,18 @@ func (m *Manager) GetSessionImpl(id uint64) *SessionImpl {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.sessions[id]
+}
+
+// SessionForResume 校验完整令牌和恢复期限。会话状态与补发窗口由 ResumeWithHandshake 在锁内检查。
+func (m *Manager) SessionForResume(token []byte) *SessionImpl {
+	if m.config.ReconnectTimeout <= 0 || len(token) != tokenSize {
+		return nil
+	}
+	sess := m.GetSessionImpl(binary.BigEndian.Uint64(token))
+	if sess == nil || subtle.ConstantTimeCompare(sess.token, token) != 1 || sess.IsReconnectTimeout(m.config.ReconnectTimeout) {
+		return nil
+	}
+	return sess
 }
 
 func (m *Manager) GetSessionByUserID(userID string) session.Session {
@@ -162,7 +182,7 @@ func (m *Manager) cleanup() {
 			}
 		case session.StateClosed:
 			delete(m.sessions, id)
-			if user := sess.UserID(); m.userSessions[user] == sess {
+			if user := sess.userID; m.userSessions[user] == sess {
 				delete(m.userSessions, user)
 			}
 			toRemove = append(toRemove, sess)

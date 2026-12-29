@@ -10,6 +10,7 @@ enum PacketType {
   PACKET_ACK = 1; // 仅使用帧头 Ack，MsgID 为 0，消息体为空
   PACKET_HEARTBEAT = 2;
   PACKET_SESSION = 3;
+  PACKET_HANDSHAKE = 4; // 链路握手，Seq、Ack 和 Flags 均为 0，含帧头最多 576 字节
 }
 
 enum AppMsgID {
@@ -37,6 +38,59 @@ message HeartbeatResp {
   int64 server_time_ms = 2;
 }
 
+// 每次接入或重拨先完成链路握手，再发送 SESSION_AUTH 或 SESSION_RESUME。
+enum HandshakeMsgId {
+  HANDSHAKE_START = 0; // 仅 KCP 客户端先发
+  HANDSHAKE_SERVER_HELLO = 1; // 所有链路的首个下行帧
+  HANDSHAKE_KEY_REQ = 2;
+  HANDSHAKE_KEY_ACK = 3; // 换钥成功后从下一帧起加密整帧
+}
+
+message HandshakeStart {
+  // 固定填充 557 个零字节，使 START 含帧头共 576 字节。
+  // 这样 SERVER_HELLO 帧不会大于 START 帧，可降低 KCP 首轮握手的 UDP 反射放大风险。
+  bytes padding = 1;
+}
+
+enum EncryptionType {
+  ENCRYPTION_NONE = 0;
+  ENCRYPTION_AES_GCM = 1; // 双向 AES-128-GCM 记录加密，独立于传输层 TLS
+}
+
+enum CompressionType {
+  COMPRESSION_NONE = 0;
+  COMPRESSION_LZ4 = 1; // 允许发送端尝试 LZ4，是否压缩由每个 APP 的 Flags 标识
+}
+
+message ServerHello {
+  EncryptionType encryption = 1;
+  CompressionType compression = 2;
+  uint32 max_plain_bytes = 3; // 序列化后、压缩前的整条 GameData 上限
+  KeyExchangeInfo key_exchange = 4; // ENCRYPTION_AES_GCM 时必填，明文时禁止携带
+  uint32 heartbeat_interval_ms = 5; // 客户端发送心跳的间隔，必须大于 0
+  uint32 heartbeat_timeout_ms = 6; // 两端收包超时，必须大于心跳间隔
+  uint32 reconnect_timeout_ms = 7; // 断线后的恢复期限，0 禁用恢复
+}
+
+message KeyExchangeInfo {
+  bytes server_random = 1; // 每条链路独立生成的 32 字节随机数
+  bytes public_key_der = 2; // RSA-3072，e = 65537，422 字节 PKIX DER
+  // Ed25519 签名依次覆盖 ASCII "we-net hello"、encryption、compression、max_plain_bytes、
+  // heartbeat_interval_ms、heartbeat_timeout_ms、reconnect_timeout_ms、server_random 和
+  // public_key_der。六个数值均按大端 uint32 编码，含零值。
+  bytes signature = 3;
+}
+
+// H 和 Q 分别为线上完整的 SERVER_HELLO 和 KEY_REQ 帧，含 16 字节帧头，不含传输层封装。
+message KeyReq {
+  bytes wrapped_client_key = 1; // 16 字节随机临时密钥的 384 字节 RSA-OAEP-SHA256 密文，标签为 SHA256(H)
+}
+
+message KeyAck {
+  bytes nonce = 1; // 12 字节
+  bytes wrapped_server_key = 2; // 16 字节密文和 16 字节 GCM 标签，AAD 为 SHA256("we-net key ack" || H || Q)
+}
+
 enum SessionMsgId {
   SESSION_AUTH = 0;
   SESSION_AUTH_ACK = 1;
@@ -49,46 +103,32 @@ enum SessionMsgId {
 message SessionAuth {
   string method = 1;
   bytes payload = 2;
-  string client_version = 3;
+  string client_version = 3; // 业务客户端版本，由应用自行解释
   map<string, string> metadata = 4;
 }
 
-// 失败时只返回公开的 reason，成功时下发会话身份和连接参数。
+// 失败时只返回公开的 reason，成功时可附带业务数据。
 message SessionAuthAck {
   bool success = 1;
-  string reason = 2;
-  bytes session_token = 3; // 恢复时原样交回服务端
-  uint32 heartbeat_interval_ms = 4;
-  bytes auth_response = 5; // 认证器返回给客户端的应用数据
-  uint64 session_id = 6;
-  string user_id = 7; // 匿名登录时为空
-  uint32 heartbeat_timeout_ms = 8;
-  uint32 reconnect_timeout_ms = 9; // 0 禁用恢复
-  uint32 max_plain_bytes = 10; // 序列化后、压缩前的整条 GameData 上限
-  bool compression = 11; // 允许发送端尝试 LZ4 压缩
+  string reason = 2; // 失败原因
+  // 认证成功且 reconnect_timeout_ms > 0 时下发非空令牌。客户端只保存原始字节，不解析其格式。
+  bytes session_token = 3;
+  bytes user_data = 4; // 认证器返回给客户端的业务数据，格式由应用定义
 }
 
 // 恢复进度只放在消息体中，帧头 Seq 和 Ack 均为 0。
 message SessionResume {
-  bytes session_token = 1;
+  bytes session_token = 1; // 原样回传 SessionAuthAck.session_token
   uint32 client_received = 2; // 客户端连续收到的最后一个下行 APP 序号，0 表示尚未收到
 }
 
+// SessionResumeAck 会话恢复响应。失败时只返回公开的 reason。
 message SessionResumeAck {
-  // 必须选择一项。成功时即使尚未收到上行 APP，也要显式发送 server_received = 0。
-  oneof result {
-    uint32 server_received = 1; // 服务端连续收到的最后一个上行 APP 序号
-    ResumeReject reject = 2;
-  }
-}
-
-// 只有 BUSY 允许在恢复期限内重试，未知原因也应终止本次会话。
-enum ResumeReject {
-  RESUME_UNSPECIFIED = 0;
-  RESUME_BUSY = 1; // 原连接仍在线或正在恢复
-  RESUME_GONE = 2; // 令牌无效、会话已过期或禁用恢复
-  RESUME_HISTORY = 3; // 客户端报告的接收位置超出服务端补发窗口
-  RESUME_SHUTDOWN = 4;
+  bool success = 1;
+  // 失败原因包括 RESUME_BUSY、RESUME_GONE、RESUME_HISTORY、RESUME_SHUTDOWN。
+  // 只有 RESUME_BUSY 允许在恢复期限内重试。
+  string reason = 2;
+  uint32 server_received = 3; // 成功时服务端连续收到的最后一个上行 APP 序号，0 表示尚未收到
 }
 
 message KickoutNotify {

@@ -28,13 +28,12 @@ func TestManagerLifecycle(t *testing.T) {
 		defer m.Close()
 		var destroyed []*SessionImpl
 		m.OnSessionDestroyed(func(s *SessionImpl) {
-			if m.GetSession(s.ID()) != nil || m.GetSessionByUserID(s.UserID()) != nil || s.State() != session.StateClosed {
+			if m.GetSession(s.ID()) != nil || m.GetSessionByUserID("player") != nil || s.State() != session.StateClosed {
 				t.Error("destruction must follow removal")
 			}
 			destroyed = append(destroyed, s)
 		})
-		s := m.NewSession(newPipe(1))
-		s.SetAuth("player", "data")
+		s := m.NewSession(newPipe(1), "player", "data")
 		if s.ID() != 1 || m.HeartbeatInterval() != time.Second || m.GetSession(s.ID()) != nil || m.GetSessionByUserID("player") != nil {
 			t.Fatal("published before registration")
 		}
@@ -74,12 +73,10 @@ func TestManagerReplacementAndShutdown(t *testing.T) {
 		}
 		destroyed++
 	})
-	old := m.NewSession(newPipe(1))
-	old.SetAuth("player", nil)
+	old := m.NewSession(newPipe(1), "player", nil)
 	m.AddSession(old)
 	old.Disconnect(old.Conn())
-	next := m.NewSession(newPipe(1))
-	next.SetAuth("player", nil)
+	next := m.NewSession(newPipe(1), "player", nil)
 	if m.AddSession(next) != old || m.GetSession(old.ID()) != nil || m.GetSessionByUserID("player") != next {
 		t.Fatal("non-atomic replacement")
 	}
@@ -88,7 +85,7 @@ func TestManagerReplacementAndShutdown(t *testing.T) {
 	}
 	old.Close()
 	for range 2 {
-		if m.AddSession(m.NewSession(newPipe(1))) != nil {
+		if m.AddSession(m.NewSession(newPipe(1), "", nil)) != nil {
 			t.Fatal("anonymous sessions collided")
 		}
 	}
@@ -97,7 +94,7 @@ func TestManagerReplacementAndShutdown(t *testing.T) {
 	}
 	m.Close()
 	m.Close()
-	late := m.NewSession(newPipe(1))
+	late := m.NewSession(newPipe(1), "", nil)
 	m.AddSession(late)
 	if destroyed != 3 || late.State() != session.StateClosed || m.GetSessionByUserID("player") != nil || m.SessionStats().Total != 0 {
 		t.Fatal("shutdown did not close admission", destroyed, m.SessionStats())
@@ -107,7 +104,7 @@ func TestManagerReplacementAndShutdown(t *testing.T) {
 func TestShutdownDuringCleanup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := newManager(t)
-		s := m.NewSession(newPipe(1))
+		s := m.NewSession(newPipe(1), "", nil)
 		m.AddSession(s)
 		s.Close()
 		entered, release := make(chan struct{}), make(chan struct{})
@@ -119,7 +116,7 @@ func TestShutdownDuringCleanup(t *testing.T) {
 		done := make(chan struct{})
 		go func() { m.Close(); close(done) }()
 		synctest.Wait()
-		late := m.NewSession(newPipe(1))
+		late := m.NewSession(newPipe(1), "", nil)
 		m.AddSession(late)
 		if late.State() != session.StateClosed || m.GetSession(late.ID()) != nil {
 			t.Error("login published after shutdown began")

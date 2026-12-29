@@ -33,11 +33,12 @@ type KickoutError struct{ Notify *pb.KickoutNotify }
 
 func (e *KickoutError) Error() string { return "session: kicked out: " + e.Notify.Reason.String() }
 
-// Session 在断线和恢复期间保留身份、业务数据和收发进度。
+// Session 在断线和恢复期间保留业务数据和收发进度。
 // Send 成功表示已入队。未确认消息或发送队列溢出会关闭会话。
 type Session interface {
+	// ID 在服务端返回本实例分配的会话 ID，在客户端始终返回 0。
 	ID() uint64
-	UserID() string
+	// AuthData 在服务端返回认证器的 UserData，在客户端返回认证应答的 user_data（[]byte）。
 	AuthData() any
 	State() State
 	Send(*pb.GameData) error

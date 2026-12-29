@@ -7,17 +7,16 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/internal/protocol"
-	intsession "github.com/invokerw/we-net/internal/session"
 	pb "github.com/invokerw/we-net/proto"
 	"github.com/invokerw/we-net/session"
 )
 
-func (c *Client) maintain(ctx context.Context, cancel context.CancelFunc, a *connection, ack *pb.SessionAuthAck) {
+func (c *Client) maintain(ctx context.Context, cancel context.CancelFunc, a *connection) {
 	heartbeatDone := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
 		defer cancel()
-		ticker := time.NewTicker(time.Duration(ack.HeartbeatIntervalMs) * time.Millisecond)
+		ticker := time.NewTicker(time.Duration(a.hello.HeartbeatIntervalMs) * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -33,7 +32,7 @@ func (c *Client) maintain(ctx context.Context, cancel context.CancelFunc, a *con
 			}
 		}
 	}()
-	err := c.readLoop(ctx, a.s, ack)
+	err := c.readLoop(ctx, a)
 	cancel()
 	a.s.Close()
 	<-heartbeatDone
@@ -44,9 +43,10 @@ func (c *Client) maintain(ctx context.Context, cancel context.CancelFunc, a *con
 }
 
 // 读连接、重拨和恢复顺序执行，恢复成功后复用同一会话。
-func (c *Client) readLoop(ctx context.Context, s *intsession.SessionImpl, ack *pb.SessionAuthAck) error {
-	timeout := time.Duration(ack.HeartbeatTimeoutMs) * time.Millisecond
-	reconnectTimeout := time.Duration(ack.ReconnectTimeoutMs) * time.Millisecond
+func (c *Client) readLoop(ctx context.Context, a *connection) error {
+	s := a.s
+	timeout := time.Duration(a.hello.HeartbeatTimeoutMs) * time.Millisecond
+	reconnectTimeout := time.Duration(a.hello.ReconnectTimeoutMs) * time.Millisecond
 	for ctx.Err() == nil {
 		conn := s.Conn()
 		readCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -72,7 +72,7 @@ func (c *Client) readLoop(ctx context.Context, s *intsession.SessionImpl, ack *p
 		if c.onDisconnect != nil {
 			c.onDisconnect(s, err)
 		}
-		err = c.reconnect(retryCtx, s, ack.SessionToken)
+		err = c.reconnect(retryCtx, a)
 		stop()
 		if ctx.Err() != nil {
 			return nil
@@ -84,7 +84,7 @@ func (c *Client) readLoop(ctx context.Context, s *intsession.SessionImpl, ack *p
 	return nil
 }
 
-func (c *Client) reconnect(ctx context.Context, s *intsession.SessionImpl, token []byte) error {
+func (c *Client) reconnect(ctx context.Context, a *connection) error {
 	for delay := 100 * time.Millisecond; ; delay = min(2*delay, 2*time.Second) {
 		select {
 		case <-ctx.Done():
@@ -92,7 +92,7 @@ func (c *Client) reconnect(ctx context.Context, s *intsession.SessionImpl, token
 		case <-time.After(delay/2 + rand.N(delay/2)):
 		}
 		attempt, cancel := context.WithTimeout(ctx, handshakeTimeout)
-		err := c.resume(attempt, s, token)
+		err := c.resume(attempt, a)
 		cancel()
 		if err == nil {
 			c.mu.Lock()
@@ -106,8 +106,8 @@ func (c *Client) reconnect(ctx context.Context, s *intsession.SessionImpl, token
 	}
 }
 
-func (c *Client) resume(ctx context.Context, s *intsession.SessionImpl, token []byte) (err error) {
-	link, err := c.dial(ctx)
+func (c *Client) resume(ctx context.Context, a *connection) (err error) {
+	link, hello, err := c.dial(ctx)
 	if err != nil {
 		return err
 	}
@@ -116,7 +116,13 @@ func (c *Client) resume(ctx context.Context, s *intsession.SessionImpl, token []
 			link.Close()
 		}
 	}()
-	req := &pb.SessionResume{SessionToken: token, ClientReceived: s.LastSeq()}
+	// dial 已校验加密策略。恢复复用原会话的编解码器和定时器，参数变化时不能提交令牌。
+	if hello.MaxPlainBytes != a.hello.MaxPlainBytes || hello.Compression != a.hello.Compression ||
+		hello.HeartbeatIntervalMs != a.hello.HeartbeatIntervalMs || hello.HeartbeatTimeoutMs != a.hello.HeartbeatTimeoutMs ||
+		hello.ReconnectTimeoutMs != a.hello.ReconnectTimeoutMs {
+		return session.ProtocolError
+	}
+	req := &pb.SessionResume{SessionToken: a.s.Token(), ClientReceived: a.s.LastSeq()}
 	if err := protocol.WriteControl(ctx, link, pb.SessionMsgId_SESSION_RESUME, req); err != nil {
 		return err
 	}
@@ -128,27 +134,29 @@ func (c *Client) resume(ctx context.Context, s *intsession.SessionImpl, token []
 	if err != nil {
 		return err
 	}
-	_, err = s.ResumeWithHandshake(ctx, link, serverReceived, nil)
+	_, err = a.s.ResumeWithHandshake(ctx, link, serverReceived, nil)
 	return err
 }
 
-// 接收位置为 0 也可以恢复，缺少结果的应答必须拒绝。
+// success 独立表示恢复结果，server_received 为 0 也是有效的成功应答。
 func resumeResult(ack *pb.SessionResumeAck) (uint32, error) {
-	switch result := ack.Result.(type) {
-	case *pb.SessionResumeAck_ServerReceived:
-		return result.ServerReceived, nil
-	case *pb.SessionResumeAck_Reject:
-		switch result.Reject {
-		case pb.ResumeReject_RESUME_BUSY:
-			return 0, session.Busy
-		case pb.ResumeReject_RESUME_HISTORY:
-			return 0, session.CursorMismatch
-		case pb.ResumeReject_RESUME_SHUTDOWN:
-			return 0, session.Shutdown
-		default:
-			return 0, session.SessionGone
+	if ack.Success {
+		if ack.Reason != "" {
+			return 0, session.ProtocolError
 		}
-	default:
+		return ack.ServerReceived, nil
+	}
+	if ack.Reason == "" || ack.ServerReceived != 0 {
 		return 0, session.ProtocolError
+	}
+	switch ack.Reason {
+	case protocol.ResumeBusy:
+		return 0, session.Busy
+	case protocol.ResumeHistory:
+		return 0, session.CursorMismatch
+	case protocol.ResumeShutdown:
+		return 0, session.Shutdown
+	default:
+		return 0, session.SessionGone
 	}
 }

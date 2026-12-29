@@ -61,7 +61,12 @@ func NewHeartbeatPacket(msgID proto.HeartbeatMsgId, ack uint32, payload []byte) 
 	}
 }
 
-// NewSessionPacket 创建会话层包 (Auth/Resume)
+// NewHandshakePacket 创建链路握手包，不占用会话序号。
+func NewHandshakePacket(id proto.HandshakeMsgId, payload []byte) *Packet {
+	return &Packet{Type: proto.PacketType_PACKET_HANDSHAKE, MsgID: uint16(id), Payload: payload}
+}
+
+// NewSessionPacket 创建会话层包 (Auth/Resume/Kickout)
 func NewSessionPacket(sessionMsgType proto.SessionMsgId, payload []byte) *Packet {
 	return &Packet{
 		Type:    proto.PacketType_PACKET_SESSION,
@@ -95,6 +100,10 @@ func (p *Packet) Validate() error {
 		if p.Seq == 0 && p.Ack == 0 && p.MsgID <= uint16(proto.SessionMsgId_SESSION_KICKOUT) {
 			return nil
 		}
+	case proto.PacketType_PACKET_HANDSHAKE:
+		if p.Seq == 0 && p.Ack == 0 && p.MsgID <= uint16(proto.HandshakeMsgId_HANDSHAKE_KEY_ACK) {
+			return nil
+		}
 	}
 	return fmt.Errorf("invalid packet header: type=%d, msgID=%d, seq=%d, ack=%d", p.Type, p.MsgID, p.Seq, p.Ack)
 }
@@ -124,8 +133,8 @@ func (p *Packet) encode() []byte {
 	return buf
 }
 
-// decodePacket 从字节解码包
-func decodePacket(data []byte) (*Packet, error) {
+// DecodeFrame 校验帧长和帧头，保留原始载荷，握手阶段可直接拒绝非握手帧。
+func DecodeFrame(data []byte) (*Packet, error) {
 	if len(data) < HeaderSize || len(data) > MaxPacketSize+4 || int(binary.BigEndian.Uint32(data)) != len(data)-4 {
 		return nil, fmt.Errorf("invalid frame length: %d bytes", len(data))
 	}

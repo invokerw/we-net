@@ -72,8 +72,8 @@ func read(t *testing.T, p *pipe) *codec.Packet {
 func TestResumeWithHandshake(t *testing.T) {
 	ctx := t.Context()
 	first := newPipe(2)
-	s := start(t, first)
-	s.SetAuth("player", "profile")
+	s := newManager(t).NewSession(first, "player", "profile")
+	defer s.Close()
 	s.SetUserData("bound")
 	msg := &pb.GameData{Payload: []byte{1}}
 	if err := s.Send(msg); err != nil {
@@ -110,7 +110,7 @@ func TestResumeWithHandshake(t *testing.T) {
 			t.Fatal(ack, s.State())
 		}
 		return protocol.WriteControl(ctx, next, pb.SessionMsgId_SESSION_RESUME_ACK, &pb.SessionResumeAck{
-			Result: &pb.SessionResumeAck_ServerReceived{ServerReceived: ack},
+			Success: true, ServerReceived: ack,
 		})
 	})
 	if !replied || err != nil || resumed != 1 || s.sendBuffer.MinSeq() != 2 || len(next.out) != 3 {
@@ -164,7 +164,7 @@ func TestResumeFailureKeepsWindow(t *testing.T) {
 		partial := newPipe(2)
 		replied, err := s.ResumeWithHandshake(ctx, partial, 1, func(ack uint32) error {
 			return protocol.WriteControl(ctx, partial, pb.SessionMsgId_SESSION_RESUME_ACK, &pb.SessionResumeAck{
-				Result: &pb.SessionResumeAck_ServerReceived{ServerReceived: ack},
+				Success: true, ServerReceived: ack,
 			})
 		})
 		if !replied || !errors.Is(err, context.DeadlineExceeded) || read(t, partial).Type != pb.PacketType_PACKET_SESSION || read(t, partial).Seq != 2 {

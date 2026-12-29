@@ -11,12 +11,14 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/client"
+	"github.com/invokerw/we-net/internal/codec"
 	pb "github.com/invokerw/we-net/proto"
 	"github.com/invokerw/we-net/server"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 	"github.com/invokerw/we-net/transport/tcp"
 	"go.uber.org/goleak"
+	"google.golang.org/protobuf/proto"
 )
 
 // 第一次拨号后由测试决定何时放行重连，确保两个方向都在离线期间发送。
@@ -160,7 +162,7 @@ func TestAutomaticResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fresh.ID() == local.ID() || fresh.GetUserData() != nil || fresh.State() != session.StateConnected {
+	if fresh == local || fresh.ID() != 0 || fresh.GetUserData() != nil || fresh.State() != session.StateConnected {
 		t.Fatal("new login reused old state")
 	}
 	if err := c.Close(ctx); err != nil {
@@ -180,6 +182,16 @@ type failedLogin struct {
 func (d *failedLogin) Dial(context.Context, string) (transport.Link, error) { return d, nil }
 func (*failedLogin) WriteRecord(context.Context, []byte) error              { return io.ErrClosedPipe }
 func (d *failedLogin) Close() error                                         { <-d.release; return nil }
+
+// 先完成链路握手，让写 AUTH 失败，验证 Close 等待登录失败后的资源释放。
+func (*failedLogin) ReadRecord(context.Context) ([]byte, error) {
+	payload, err := proto.Marshal(&pb.ServerHello{MaxPlainBytes: 4096, HeartbeatIntervalMs: 1000, HeartbeatTimeoutMs: 5000})
+	if err != nil {
+		return nil, err
+	}
+	packet := codec.NewHandshakePacket(pb.HandshakeMsgId_HANDSHAKE_SERVER_HELLO, payload)
+	return codec.NewPacketCodec(codec.CompressionConfig{}).EncodePacket(packet)
+}
 
 func TestCloseWaitsForLoginCleanup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

@@ -12,7 +12,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/invokerw/we-net/internal/protocol"
-	"github.com/invokerw/we-net/internal/protocol/secure"
 	intsession "github.com/invokerw/we-net/internal/session"
 	pb "github.com/invokerw/we-net/proto"
 	"github.com/invokerw/we-net/session"
@@ -38,6 +37,7 @@ func WithAuth(req *pb.SessionAuth) Option {
 	}
 }
 
+// WithServerPublicKey 固定服务端签名公钥，登录和恢复都要求使用记录加密。
 func WithServerPublicKey(key ed25519.PublicKey) Option {
 	return func(c *Client) error {
 		if len(key) != ed25519.PublicKeySize {
@@ -68,6 +68,7 @@ type connection struct {
 	ready, done chan struct{}
 	stop        func() // 认证期间取消拨号，成功后关闭会话。由 Client.mu 保护。
 	s           *intsession.SessionImpl
+	hello       *pb.ServerHello // 首次握手的通信参数，恢复时只核对，不替换
 	err         error
 }
 
@@ -132,10 +133,17 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 	c.current = a
 	c.mu.Unlock()
 	defer cancel()
-	link, ack, err := c.login(dialCtx)
+	link, hello, err := c.dial(dialCtx)
+	var ack *pb.SessionAuthAck
+	if err == nil {
+		ack, err = c.login(dialCtx, link)
+	}
 	c.mu.Lock()
 	if err == nil {
 		err = dialCtx.Err()
+	}
+	if err == nil {
+		a.s, err = intsession.NewClientSession(link, hello, ack)
 	}
 	if err != nil {
 		a.err = err
@@ -147,7 +155,7 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 		c.finish(a)
 		return nil, err
 	}
-	a.s = intsession.NewClientSession(link, ack)
+	a.hello = hello
 	a.s.OnMessage(func(id uint16, msg proto.Message) error {
 		data, ok := msg.(*pb.GameData)
 		if id != uint16(pb.AppMsgID_APP_GAME_DATA) || !ok {
@@ -162,7 +170,7 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 	a.stop = stop
 	close(a.ready)
 	c.mu.Unlock()
-	go c.maintain(lifetime, stop, a, ack)
+	go c.maintain(lifetime, stop, a)
 	return a.s, nil
 }
 
@@ -195,48 +203,29 @@ func (c *Client) Close(ctx context.Context) error {
 
 func (c *Client) Stats() Stats { c.mu.Lock(); defer c.mu.Unlock(); return c.stats }
 
-func (c *Client) dial(ctx context.Context) (protocol.Link, error) {
+func (c *Client) dial(ctx context.Context) (protocol.Link, *pb.ServerHello, error) {
 	c.mu.Lock()
 	c.stats.DialAttempts++
 	c.mu.Unlock()
-	link, err := c.driver.Dial(ctx, c.endpoint)
-	if err != nil {
-		return nil, err
-	}
-	if c.key == nil {
-		return &protocol.Conn{Link: link}, nil
-	}
-	secureLink, err := secure.Client(ctx, link, c.key)
-	if err != nil {
-		link.Close()
-		return nil, err
-	}
-	return secureLink, nil
-}
-
-func (c *Client) login(ctx context.Context) (protocol.Link, *pb.SessionAuthAck, error) {
-	link, err := c.dial(ctx)
+	raw, err := c.driver.Dial(ctx, c.endpoint)
 	if err != nil {
 		return nil, nil, err
 	}
+	link, hello, err := protocol.ClientHandshake(ctx, raw, c.driver.Scheme(), c.key)
+	if err != nil {
+		raw.Close()
+		return nil, nil, err
+	}
+	return link, hello, nil
+}
+
+func (c *Client) login(ctx context.Context, link protocol.Link) (*pb.SessionAuthAck, error) {
 	if err := protocol.WriteControl(ctx, link, pb.SessionMsgId_SESSION_AUTH, c.auth); err != nil {
-		return link, nil, err
+		return nil, err
 	}
 	ack := new(pb.SessionAuthAck)
 	if err := protocol.ReadControl(ctx, link, pb.SessionMsgId_SESSION_AUTH_ACK, ack); err != nil {
-		return link, nil, err
+		return nil, err
 	}
-	if !ack.Success {
-		return link, nil, session.AuthDenied
-	}
-	maxSize := uint32(protocol.MaxPlain)
-	if c.key != nil {
-		maxSize = protocol.MaxEncrypted
-	}
-	if ack.SessionId == 0 || len(ack.SessionToken) == 0 ||
-		ack.HeartbeatIntervalMs == 0 || ack.HeartbeatTimeoutMs <= ack.HeartbeatIntervalMs ||
-		ack.MaxPlainBytes == 0 || ack.MaxPlainBytes > maxSize {
-		return link, nil, session.ProtocolError
-	}
-	return link, ack, nil
+	return ack, nil
 }
