@@ -530,7 +530,7 @@ Go Client 默认最多尝试 10 次，每次拨号前依次等 0.1、0.2、0.5�
 
 ### 7.1 链路握手、创建和登记
 
-[服务端](../server/server.go) 创建共享的 `MessageFactory` 和 `PacketCodec`，注入 `Manager`。`NewManager` 启动清理循环。监听失败会关闭已打开的监听器和管理器。
+[服务端](../server/server.go) 在 `New` 中为每个端点选定驱动，创建共享的 `MessageFactory` 和 `PacketCodec`，注入 `Manager`。`NewManager` 启动清理循环。`Start` 在所有端点绑定成功后启动接入循环，失败时关闭已打开的监听器和管理器。运行中任一监听器接入失败会停止整个服务。`Wait` 等待清理结束并返回启动或接入错误，`Serve(ctx)` 则依次启动和等待。
 
 每条新连接先执行[链路握手](../internal/protocol/handshake.go)。[握手消息](../proto/message.proto) 共用 16 字节帧头，`Type=4`，`Seq`、`Ack`、`Flags` 均为 0。握手帧不压缩，不进入补发历史。链路握手、认证或恢复共用同一个握手时限。
 
@@ -555,7 +555,7 @@ TCP、WS 和 WSS 的客户端在收到 Hello 前无需写入。所有握手帧�
 
 认证器的 `UserID` 仅供服务端管理账号索引，公共 `Session` 接口不暴露账号 ID。服务端 `AuthData()` 返回认证器的 `UserData`。客户端 `AuthData()` 返回 `user_data` 字节，由认证器的 `Response` 提供，业务自行定义格式。
 
-`AddSession` 在一个临界区内登记 ID 和非空用户 ID，删除同账号旧 ID 并返回旧会话。服务端在锁外调用旧会话的 `Kickout` 和销毁回调，再通知新会话。多个连接的回调可能交错。业务更新账号绑定时应核对当前会话 ID，避免旧事件误删或覆盖新绑定。
+`AddSession` 在一个临界区内登记 ID 和非空用户 ID，删除同账号旧 ID 并返回旧会话。[连接协程](../server/conn.go) 释放握手名额后，在锁外依次执行[旧会话踢出、销毁回调和新会话通知](../server/session.go)，随后开始读取业务包。多个连接的回调可能交错。业务更新账号绑定时应核对当前会话 ID，避免旧事件误删或覆盖新绑定。
 
 ### 7.2 状态和资源归属
 
@@ -599,7 +599,7 @@ Send(GameData)
 
 ### 7.6 同步补发与连接提交
 
-[客户端](../client/resume.go) 在读循环中重拨原端点，重新接收 `ServerHello`，加密链路独立换钥。客户端在提交令牌前核对消息上限、压缩方式、心跳参数和恢复期限，任一参数变化都终止恢复。服务端通过 `Manager.SessionForResume` 查找会话并校验完整令牌和恢复期限。双方调用 `ResumeWithHandshake`，服务端传入应答函数，客户端已读到成功应答，传入 `nil`。
+[客户端](../client/resume.go) 在读循环中重拨原端点，重新接收 `ServerHello`，加密链路独立换钥。客户端在提交令牌前核对消息上限、压缩方式、心跳参数和恢复期限，任一参数变化都终止恢复。服务端通过 `Manager.SessionForResume` 查找会话并校验完整令牌和恢复期限，再调用 `CommitResume` 写应答、补发并提交新连接。客户端已读到成功应答，通过 `ResumeWithHandshake` 完成相同的补发和提交步骤。
 
 [恢复协议](../proto/message.proto) 中，客户端用 `client_received` 报告已收下行序号。服务端用 `SessionResumeAck.success` 表示恢复结果。成功时，`server_received` 是服务端连续收到的最后一个上行 APP 序号。恢复后仍沿用原会话的认证数据和业务绑定，`OnResume()` 保持无参。
 
@@ -619,7 +619,8 @@ Send(GameData)
     对 GetUnacked(peerReceived) 的每条 APP 复制包头，更新 ACK，按原序号写出
     如应答或补发失败，退回 Disconnected，保留原窗口和断开时间
     成功后提交 ACK，排空旧队列，换上新连接，更新时间，切到 Connected
-释放会话锁，调用 OnResume
+释放会话锁，服务端释放握手名额
+在当前连接的读循环开始前调用 OnResume
 ```
 
 握手期间 `Send` 会等待会话锁。开始写成功应答后，即使补发失败，也不能在同一条连接上再写失败应答。如果两个方向都积压到超出传输缓冲区，双方可能同时等待写入。握手超时会终止本次恢复尝试。

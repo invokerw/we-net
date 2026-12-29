@@ -138,6 +138,28 @@ func TestResumeWithHandshake(t *testing.T) {
 	}
 }
 
+func TestCommitResumeReturnsCallbackAfterSuccess(t *testing.T) {
+	first, next := newPipe(1), newPipe(1)
+	s := start(t, first)
+	s.Disconnect(first)
+	var calls int
+	s.OnResume(func() { calls++ })
+	replied, notify, err := s.CommitResume(t.Context(), newPipe(1), 0, func(uint32) error { return io.ErrShortWrite })
+	if !replied || notify != nil || !errors.Is(err, io.ErrShortWrite) || calls != 0 {
+		t.Fatal("failed resume exposed a callback", err, calls)
+	}
+	replied, notify, err = s.CommitResume(t.Context(), next, 0, func(uint32) error { return nil })
+	if !replied || notify == nil || err != nil || calls != 0 || s.Conn() != next || s.State() != session.StateConnected {
+		t.Fatal("resume did not commit before notification", err, calls)
+	}
+	// 后续注册的回调仅对下一次恢复生效。
+	s.OnResume(func() { t.Error("callback changed after commit") })
+	notify()
+	if calls != 1 {
+		t.Fatal("missing resume notification")
+	}
+}
+
 func TestResumeFailureKeepsWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		first := newPipe(3)

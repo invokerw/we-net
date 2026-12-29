@@ -313,17 +313,25 @@ func (s *SessionImpl) disconnectLocked() {
 	s.logger.Debug("session disconnected")
 }
 
-// ResumeWithHandshake 在持锁期间写应答、补发、提交连接。业务恢复回调在锁外执行。
-// peerReceived 是对端连续收到的最后一个 APP 序号。返回 true 表示已开始写成功应答，不能再写失败应答。
+// ResumeWithHandshake 提交恢复后立即在锁外调用 OnResume。
 func (s *SessionImpl) ResumeWithHandshake(ctx context.Context, conn protocol.Link, peerReceived uint32, sendResponse func(uint32) error) (bool, error) {
-	s.mu.Lock()
-	responseSent, err := s.resume(ctx, conn, peerReceived, sendResponse)
-	onResume := s.onResume
-	s.mu.Unlock()
-	if err == nil && onResume != nil {
+	responseSent, onResume, err := s.CommitResume(ctx, conn, peerReceived, sendResponse)
+	if onResume != nil {
 		onResume()
 	}
 	return responseSent, err
+}
+
+// CommitResume 持锁写应答、补发并提交连接。成功时把本次回调交给调用方在释放握手名额后执行。
+// peerReceived 是对端连续收到的最后一个 APP 序号。返回 true 表示已开始写成功应答，不能再写失败应答。
+func (s *SessionImpl) CommitResume(ctx context.Context, conn protocol.Link, peerReceived uint32, sendResponse func(uint32) error) (bool, func(), error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	responseSent, err := s.resume(ctx, conn, peerReceived, sendResponse)
+	if err != nil {
+		return responseSent, nil, err
+	}
+	return responseSent, s.onResume, nil
 }
 
 func (s *SessionImpl) sendLoop() {

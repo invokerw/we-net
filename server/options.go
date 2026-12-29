@@ -24,9 +24,14 @@ type Limits struct {
 
 func DefaultLimits() Limits {
 	defaults := intsession.DefaultManagerConfig()
-	return Limits{MaxPlain: 8 << 10, ReconnectTimeout: defaults.ReconnectTimeout,
-		HeartbeatInterval: defaults.HeartbeatInterval, HeartbeatTimeout: defaults.HeartbeatTimeout,
-		Handshakes: 256, HandshakeTimeout: 10 * time.Second}
+	return Limits{
+		MaxPlain:          8 << 10,
+		ReconnectTimeout:  defaults.ReconnectTimeout,
+		HeartbeatInterval: defaults.HeartbeatInterval,
+		HeartbeatTimeout:  defaults.HeartbeatTimeout,
+		Handshakes:        256,
+		HandshakeTimeout:  10 * time.Second,
+	}
 }
 
 func (l Limits) Validate() error {
@@ -44,25 +49,42 @@ func (l Limits) Validate() error {
 	return nil
 }
 
+type serverConfig struct {
+	limits      Limits
+	compression bool
+	keys        *secure.ServerKey
+	auth        map[string]Authenticator
+	overrides   []transport.Driver // 仅在 New 解析监听端点时使用
+}
+
 type Option func(*Server) error
 
 func WithDriver(d transport.Driver) Option {
-	return func(s *Server) error { s.overrides = append(s.overrides, d); return nil }
+	return func(s *Server) error {
+		s.config.overrides = append(s.config.overrides, d)
+		return nil
+	}
 }
 
 func WithLimits(l Limits) Option {
-	return func(s *Server) error { s.limits = l; return l.Validate() }
+	return func(s *Server) error {
+		s.config.limits = l
+		return l.Validate()
+	}
 }
 
 func WithCompression(enabled bool) Option {
-	return func(s *Server) error { s.compression = enabled; return nil }
+	return func(s *Server) error {
+		s.config.compression = enabled
+		return nil
+	}
 }
 
 // WithServerKey 要求在 AUTH 或 RESUME 前完成加密换钥。客户端需配置对应公钥。
 func WithServerKey(key ed25519.PrivateKey) Option {
 	return func(s *Server) error {
 		var err error
-		s.keys, err = secure.NewServerKey(key)
+		s.config.keys, err = secure.NewServerKey(key)
 		return err
 	}
 }
@@ -79,10 +101,10 @@ type AuthResult struct {
 // WithAuthenticator 注册一种认证方法。注册后仅接受显式配置的方法。
 func WithAuthenticator(method string, auth Authenticator) Option {
 	return func(s *Server) error {
-		if method == "" || auth == nil || s.auth[method] != nil {
+		if method == "" || auth == nil || s.config.auth[method] != nil {
 			return errors.New("server: invalid or duplicate authentication method")
 		}
-		s.auth[method] = auth
+		s.config.auth[method] = auth
 		return nil
 	}
 }

@@ -43,7 +43,7 @@ if err := s.Send(&pb.GameData{DataType: 1, Payload: []byte("hello")}); err != ni
 }
 ```
 
-`server.New` 创建管理器并启动每秒一次的清理循环。`Start` 等待全部监听端点就绪，失败会关闭已打开的监听器和管理器。也可用 `Serve(ctx)` 阻塞运行到取消或停机。并发 `Connect` 共享同一次认证。
+`server.New` 解析监听端点，创建管理器并启动每秒一次的清理循环。`Start` 等待全部监听端点就绪，失败会关闭已打开的监听器和管理器。启动成功后可用 `srv.Wait()` 等待服务停止并获取监听错误。也可用 `Serve(ctx)` 一次完成启动和等待。运行中取消 `ctx` 或主动 `Shutdown` 时，等待正常结束并返回 `nil`。并发 `Connect` 共享同一次认证。
 
 ### 链路握手
 
@@ -65,13 +65,15 @@ if err := s.Send(&pb.GameData{DataType: 1, Payload: []byte("hello")}); err != ni
 
 服务端写出成功应答后登记会话。`srv.Manager().GetSession(id)` 按会话 ID 查询，`srv.Manager().GetSessionByUserID(userID)` 按非空用户 ID 查询。同账号重新登录会替换两张索引，随后在锁外踢出旧会话，通知 `OnSessionDestroyed`，再调用 `OnSessionNew`。不同连接的回调可能并发，业务清理绑定时应核对会话 ID。
 
+服务端在新会话登记或恢复提交后释放握手名额，再执行顶号通知和业务回调。当前连接等回调返回后才开始读包。慢回调仍会延迟这条连接上的消息和心跳。
+
 ### 收发与关闭
 
 - `s.Send(*pb.GameData)` 将序列化后的 APP 放入未确认缓冲区和发送队列。成功仅表示本地接管。累计 ACK 随 APP 或心跳捎带，用于释放已确认的消息。业务处理结果需要应用单独确认。
 - `OnGameData` 在读连接的协程中执行，可以直接调用 `Send`。服务端收到 APP 前须注册该回调。耗时处理会推迟后续读包和心跳。
 - `s.Kickout` 由服务端同步尝试写出通知，然后关闭会话。客户端可以在 `c.OnClose` 中用 `errors.As` 读取 `*session.KickoutError`。
 - `s.Close()` 结束当前会话，关闭 `s.CloseChan()` 并丢弃待发包。服务端在清理循环移除会话时调用 `OnSessionDestroyed`。客户端主动关闭时，服务端仍可能按临时掉线处理。
-- `c.Close(ctx)` 永久关闭客户端并取消重连。`srv.Shutdown(ctx)` 停止接入，取消握手并关闭管理器。两者都需等待相关回调退出，应从回调外调用。
+- `c.Close(ctx)` 永久关闭客户端并取消重连。`srv.Shutdown(ctx)` 停止接入，取消握手并关闭管理器。两者和 `srv.Wait()` 都需等待相关回调退出，应从回调外调用。
 
 ## 断线恢复
 
@@ -97,7 +99,12 @@ if err := s.Send(&pb.GameData{DataType: 1, Payload: []byte("hello")}); err != ni
 
 每端每会话最多保留 **1,000 条未确认的 APP**，发送队列固定为 2,000 项，APP 和心跳共用。缓冲区或队列满时，下一次 APP 发送返回错误并关闭会话。即使一直在线，单向推送也应考虑两次 ACK 之间的消息量。单包超限返回 `session.ErrTooLarge`，不消耗序号。
 
-`srv.Manager().SessionStats()` 统计索引中的会话总数、连接数和断线数。`srv.Stats()` 还提供认证、恢复、顶号、销毁和 APP 收发计数。`Sent` 在入队后增加，`Received` 在解码后增加，心跳和补发不重复计入。
+`srv.Manager().SessionStats()` 统计索引中的会话总数、连接数和断线数。`srv.Stats()` 还提供[累计计数](server/stats.go)。
+
+- `Accepted` 统计监听器接收的所有链路，其中因握手名额已满而立即关闭的链路计入 `Rejected`。
+- `AuthSuccesses` 和 `ResumeSuccesses` 分别在登记和恢复提交后增加。已进入认证或恢复流程的失败请求分别计入 `AuthFailures` 或 `ResumeFailures`。
+- `HandshakeTimeouts` 统计超过服务端握手时限的失败尝试。认证或恢复期间超时也会增加对应的失败计数。主动停机取消握手不会增加超时计数。
+- `Kicked` 和 `Destroyed` 统计顶号和销毁。`Sent` 在 APP 入队后增加，`Received` 在解码后增加，心跳和补发不重复计入。
 
 [协议定义](proto/message.proto) 使用 16 字节大端帧头和 Protobuf 消息体。编解码器支持最长 65,524 字节的原始载荷。每个 `transport.Link` 记录携带一帧，受 65,535 字节记录上限约束，明文 `MaxPlain` 最多 65,519 字节，开启记录加密后最多 65,503 字节。TCP 和 KCP 记录另有两字节长度前缀，WS 和 WSS 使用二进制消息。
 

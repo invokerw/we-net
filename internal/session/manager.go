@@ -128,7 +128,7 @@ func (m *Manager) GetSessionImpl(id uint64) *SessionImpl {
 	return m.sessions[id]
 }
 
-// SessionForResume 校验完整令牌和恢复期限。会话状态与补发窗口由 ResumeWithHandshake 在锁内检查。
+// SessionForResume 校验完整令牌和恢复期限。会话状态与补发窗口由 CommitResume 在锁内检查。
 func (m *Manager) SessionForResume(token []byte) *SessionImpl {
 	if m.config.ReconnectTimeout <= 0 || len(token) != tokenSize {
 		return nil

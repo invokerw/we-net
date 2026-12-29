@@ -30,6 +30,11 @@ func serve(t *testing.T, h *observer, opts ...Option) (*Server, string) {
 	srv.OnSessionNew(func(s session.Session) { h.opened <- s })
 	srv.OnSessionDestroyed(func(s session.Session) { h.closed <- s })
 	srv.OnGameData(func(_ session.Session, data *pb.GameData) { h.data <- data })
+	return srv, startServer(t, srv)
+}
+
+func startServer(t *testing.T, srv *Server) string {
+	t.Helper()
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -40,8 +45,9 @@ func serve(t *testing.T, h *observer, opts ...Option) (*Server, string) {
 			t.Error(err, srv.Stats())
 		}
 	})
-	return srv, "tcp://" + srv.ListenAddrs()[0]
+	return "tcp://" + srv.ListenAddrs()[0]
 }
+
 func wait[T any](t *testing.T, ch <-chan T) T {
 	t.Helper()
 	select {
@@ -71,6 +77,33 @@ func waitState(t *testing.T, s session.Session, state session.State) {
 			t.Fatalf("state = %v, want %v", s.State(), state)
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestNewRejectsInvalidConfiguration(t *testing.T) {
+	limits := DefaultLimits()
+	limits.Handshakes = 0
+	auth := WithAuthenticator("demo", func(context.Context, *pb.SessionAuth) (*AuthResult, error) {
+		return &AuthResult{UserID: "alice"}, nil
+	})
+	for _, tc := range []struct {
+		name   string
+		listen []string
+		opts   []Option
+	}{
+		{"no endpoints", nil, nil},
+		{"unknown driver", []string{endpoint, "unknown://127.0.0.1:0"}, nil},
+		{"nil option", []string{endpoint}, []Option{nil}},
+		{"duplicate driver", []string{endpoint}, []Option{WithDriver(tcp.New()), WithDriver(tcp.New())}},
+		{"duplicate auth", []string{endpoint}, []Option{auth, auth}},
+		{"no handshake slots", []string{endpoint}, []Option{WithLimits(limits)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if srv, err := New(tc.listen, tc.opts...); err == nil {
+				srv.Shutdown(t.Context())
+				t.Fatal("accepted invalid configuration")
+			}
+		})
 	}
 }
 
@@ -153,18 +186,20 @@ func TestAuthenticationAndReplacement(t *testing.T) {
 }
 
 func TestShutdownAndHandshakeTimeout(t *testing.T) {
-	for _, stop := range []bool{false, true} {
+	for _, stopFirst := range []bool{false, true} {
 		l := DefaultLimits()
-		if !stop {
+		if !stopFirst {
 			l.HandshakeTimeout = 50 * time.Millisecond
 		}
 		started := make(chan struct{})
-		finished := make(chan struct{})
+		canceled := make(chan struct{})
+		release := make(chan struct{})
 		h := observe()
 		srv, ep := serve(t, h, WithLimits(l), WithAuthenticator("block", func(ctx context.Context, _ *pb.SessionAuth) (*AuthResult, error) {
 			close(started)
 			<-ctx.Done()
-			close(finished)
+			close(canceled)
+			<-release
 			return &AuthResult{UserID: "late"}, nil
 		}))
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -175,14 +210,35 @@ func TestShutdownAndHandshakeTimeout(t *testing.T) {
 		result := make(chan error, 1)
 		go func() { _, err := c.Connect(ctx); result <- err }()
 		wait(t, started)
-		if stop {
-			if err := srv.Shutdown(ctx); err != nil {
-				t.Fatal(err)
-			}
+		// 分别让停机和握手超时先触发。两种情况下，认证器都在停机开始后才返回。
+		if !stopFirst {
+			wait(t, canceled)
 		}
-		wait(t, finished)
+		stopCtx, stopWaiting := context.WithCancel(ctx)
+		stopWaiting()
+		err = srv.Shutdown(stopCtx)
+		close(release)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal("shutdown finished with a pending authenticator", err)
+		}
+		if stopFirst {
+			wait(t, canceled)
+		}
 		if err := wait(t, result); err == nil || srv.Stats().AuthSuccesses != 0 || len(h.opened) != 0 || len(h.closed) != 0 {
 			t.Fatal("published after timeout", err)
+		}
+		if err := srv.Shutdown(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		want := Stats{Accepted: 1, AuthFailures: 1}
+		if !stopFirst {
+			want.HandshakeTimeouts = 1
+		}
+		if got := srv.Stats(); got != want {
+			t.Fatalf("stopFirst=%v: stats=%+v, want %+v", stopFirst, got, want)
 		}
 		c.Close(ctx)
 		cancel()
@@ -191,17 +247,17 @@ func TestShutdownAndHandshakeTimeout(t *testing.T) {
 
 type recordingDriver struct {
 	*tcp.Driver
-	addr   string
-	cancel context.CancelFunc
+	listener transport.Listener
+	cancel   context.CancelFunc
 }
 
 func (d *recordingDriver) Listen(ctx context.Context, ep string) (transport.Listener, error) {
-	if d.addr != "" {
+	if d.listener != nil {
 		return nil, errors.New("second listen failed")
 	}
 	ln, err := d.Driver.Listen(ctx, ep)
 	if err == nil {
-		d.addr = ln.Addr().String()
+		d.listener = ln
 		if d.cancel != nil {
 			d.cancel()
 		}
@@ -228,16 +284,39 @@ func TestStartRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Start(); err == nil {
-		t.Fatal("second listener succeeded")
+	if err := s.Start(); err == nil || s.Wait() != err {
+		t.Fatal("missing startup failure", err)
 	}
-	l, err := net.Listen("tcp", d.addr)
+	l, err := net.Listen("tcp", d.listener.Addr().String())
 	if err != nil {
 		t.Fatal("first listener leaked", err)
 	}
 	l.Close()
 	if err := s.Shutdown(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWaitReportsAcceptError(t *testing.T) {
+	d := &recordingDriver{Driver: tcp.New()}
+	endpoints := []string{endpoint}
+	s, err := New(endpoints, WithDriver(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoints[0] = "invalid" // New 已解析并保存端点和覆盖驱动。
+	startServer(t, s)
+	results := make(chan error, 2)
+	for range cap(results) {
+		go func() { results <- s.Wait() }()
+	}
+	if err := d.listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range cap(results) {
+		if err := wait(t, results); !errors.Is(err, net.ErrClosed) {
+			t.Fatal("missing accept error", err)
+		}
 	}
 }
 
@@ -384,6 +463,12 @@ func TestTwoResumesOnWire(t *testing.T) {
 		t.Fatal("unexpected application counters", st)
 	}
 	resume(3, auth.SessionToken, "RESUME_GONE").Close()
+	if err := srv.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := srv.Stats(); st.Accepted != 8 || st.ResumeFailures != 5 || st.ResumeSuccesses != 2 || st.AuthSuccesses != 1 {
+		t.Fatalf("incorrect resume counters: %+v", st)
+	}
 }
 
 func TestShutdownBeforeStart(t *testing.T) {
@@ -396,7 +481,7 @@ func TestShutdownBeforeStart(t *testing.T) {
 	if err := s.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if s.Start() == nil || s.Shutdown(ctx) != nil {
+	if s.Start() == nil || s.Shutdown(ctx) != nil || s.Wait() != nil {
 		t.Fatal("stopped server restarted or rejected repeated shutdown")
 	}
 }
