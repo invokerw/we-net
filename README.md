@@ -128,7 +128,7 @@ case <-ctx.Done():
 
 ## 性能测试
 
-[基准程序](cmd/benchmark/main.go) 默认在本机分别测试 `transport.Link` 记录回显和 we-net 会话回显，覆盖 TCP、WebSocket 和 KCP。两层使用同样的载荷和并发数，程序输出 Markdown 表格。指标说明、分层实测和 TCP 版本对比见 [Benchmark.md](Benchmark.md)。
+[基准程序](cmd/benchmark/main.go) 默认在本机分别测试 `transport.Link` 记录回显和 we-net 会话回显，覆盖 TCP、WebSocket 和 KCP。两层使用同样的载荷和并发数，程序输出 Markdown 表格。[Benchmark.md](Benchmark.md) 包含指标说明、分层实测和 TCP 版本对比。[Linux 弱网实测](Benchmark.md#linux-弱网实测) 比较了时延、抖动、丢包和包序对三种协议的影响。
 
 ```sh
 go run ./cmd/benchmark -layer transport
