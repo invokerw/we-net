@@ -51,7 +51,7 @@ func WithServerPublicKey(key ed25519.PublicKey) Option {
 type Stats struct{ DialAttempts, ResumeSuccesses uint64 }
 type Client struct {
 	endpoint     string
-	onGameData   func(session.Session, *pb.GameData)
+	onMessage    func(session.Session, uint16, []byte)
 	onDisconnect func(session.Session, error)
 	onClose      func(session.Session, error)
 	driver       transport.Driver
@@ -93,8 +93,8 @@ func New(endpoint string, opts ...Option) (*Client, error) {
 	return c, nil
 }
 
-// 回调在首次 Connect 前注册。
-func (c *Client) OnGameData(handler func(session.Session, *pb.GameData)) { c.onGameData = handler }
+// OnMessage 在首次 Connect 前注册，接收 APP 的业务消息号和解压后的原始载荷。
+func (c *Client) OnMessage(handler func(session.Session, uint16, []byte)) { c.onMessage = handler }
 
 func (c *Client) OnDisconnect(handler func(session.Session, error)) { c.onDisconnect = handler }
 
@@ -156,16 +156,12 @@ func (c *Client) Connect(ctx context.Context) (session.Session, error) {
 		return nil, err
 	}
 	a.hello = hello
-	a.s.OnMessage(func(id uint16, msg proto.Message) error {
-		data, ok := msg.(*pb.GameData)
-		if id != uint16(pb.AppMsgID_APP_GAME_DATA) || !ok {
-			return session.ProtocolError
-		}
-		if c.onGameData != nil {
-			c.onGameData(a.s, data)
-		}
-		return nil
-	})
+	if handler := c.onMessage; handler != nil {
+		a.s.OnMessage(func(msgID uint16, payload []byte) error {
+			handler(a.s, msgID, payload)
+			return nil
+		})
+	}
 	lifetime, stop := context.WithCancel(context.Background())
 	a.stop = stop
 	close(a.ready)

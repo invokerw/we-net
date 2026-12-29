@@ -6,21 +6,11 @@ option go_package = "github.com/invokerw/we-net/proto";
 
 // 帧头 Type 决定如何解释 16 位 MsgID。只有 APP 消耗序号。
 enum PacketType {
-  PACKET_APP = 0;
+  PACKET_APP = 0; // MsgID 为应用定义的业务消息号，载荷为业务字节，可为空
   PACKET_ACK = 1; // 仅使用帧头 Ack，MsgID 为 0，消息体为空
   PACKET_HEARTBEAT = 2;
   PACKET_SESSION = 3;
   PACKET_HANDSHAKE = 4; // 链路握手，Seq、Ack 和 Flags 均为 0，含帧头最多 576 字节
-}
-
-enum AppMsgID {
-  APP_GAME_DATA = 0;
-}
-
-// 双向业务消息。应用按 data_type 定义和解析 payload。
-message GameData {
-  int32 data_type = 1;
-  bytes payload = 2;
 }
 
 enum HeartbeatMsgId {
@@ -65,7 +55,7 @@ enum CompressionType {
 message ServerHello {
   EncryptionType encryption = 1;
   CompressionType compression = 2;
-  uint32 max_plain_bytes = 3; // 序列化后、压缩前的整条 GameData 上限
+  uint32 max_plain_bytes = 3; // 压缩前的单条 APP 载荷字节数上限，不含帧头
   KeyExchangeInfo key_exchange = 4; // ENCRYPTION_AES_GCM 时必填，明文时禁止携带
   uint32 heartbeat_interval_ms = 5; // 客户端发送心跳的间隔，必须大于 0
   uint32 heartbeat_timeout_ms = 6; // 两端收包超时，必须大于心跳间隔

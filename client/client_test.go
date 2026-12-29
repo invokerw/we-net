@@ -76,7 +76,11 @@ func TestAutomaticResume(t *testing.T) {
 	opened := make(chan session.Session, 2)
 	lost := make(chan session.Session, 2)
 	upResumed, downResumed := make(chan session.Session, 2), make(chan session.Session, 2)
-	up, down := make(chan *pb.GameData, 2), make(chan *pb.GameData, 2)
+	type message struct {
+		id      uint16
+		payload []byte
+	}
+	up, down := make(chan message, 2), make(chan message, 2)
 	closed := make(chan error, 2)
 	srv, err := server.New([]string{"tcp://127.0.0.1:0"}, server.WithCompression(true))
 	if err != nil {
@@ -86,7 +90,7 @@ func TestAutomaticResume(t *testing.T) {
 		s.OnResume(func() { upResumed <- s })
 		opened <- s
 	})
-	srv.OnGameData(func(_ session.Session, data *pb.GameData) { up <- data })
+	srv.OnMessage(func(_ session.Session, id uint16, payload []byte) { up <- message{id, payload} })
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +103,7 @@ func TestAutomaticResume(t *testing.T) {
 	defer c.Close(ctx)
 	c.OnDisconnect(func(s session.Session, _ error) { lost <- s })
 	c.OnClose(func(_ session.Session, err error) { closed <- err })
-	c.OnGameData(func(_ session.Session, data *pb.GameData) { down <- data })
+	c.OnMessage(func(_ session.Session, id uint16, payload []byte) { down <- message{id, payload} })
 	var wg sync.WaitGroup
 	var sessions [6]session.Session
 	for i := range sessions {
@@ -134,20 +138,20 @@ func TestAutomaticResume(t *testing.T) {
 		}
 	}
 	payload := bytes.Repeat([]byte("abc"), 1000)
-	if err := local.Send(&pb.GameData{DataType: 11}); err != nil {
+	if err := local.Send(11, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := remote.Send(&pb.GameData{DataType: 12, Payload: payload}); err != nil {
+	if err := remote.Send(12, payload); err != nil {
 		t.Fatal(err)
 	}
 	close(driver.allow)
 	if receive(t, downResumed) != local || receive(t, upResumed) != remote || local.GetUserData() != "bound" {
 		t.Fatal("identity lost")
 	}
-	if m := receive(t, up); m.DataType != 11 || len(m.Payload) != 0 {
+	if m := receive(t, up); m.id != 11 || len(m.payload) != 0 {
 		t.Fatal(m)
 	}
-	if m := receive(t, down); m.DataType != 12 || !bytes.Equal(m.Payload, payload) {
+	if m := receive(t, down); m.id != 12 || !bytes.Equal(m.payload, payload) {
 		t.Fatal("bad compressed response")
 	}
 	if len(opened) != 0 || srv.Stats().AuthSuccesses != 1 {

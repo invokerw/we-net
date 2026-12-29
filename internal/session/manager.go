@@ -24,7 +24,6 @@ type Manager struct {
 	sessions           map[uint64]*SessionImpl
 	userSessions       map[string]*SessionImpl
 	nextID             atomic.Uint64
-	messageFactory     *codec.MessageFactory
 	config             ManagerConfig
 	onSessionDestroyed func(*SessionImpl)
 
@@ -52,16 +51,15 @@ func DefaultManagerConfig() *ManagerConfig {
 	}
 }
 
-func NewManager(messageFactory *codec.MessageFactory, config *ManagerConfig) *Manager {
+func NewManager(config *ManagerConfig) *Manager {
 	if config == nil || config.PacketCodec == nil {
 		panic("session manager config and packet codec are required")
 	}
 	m := &Manager{
-		sessions:       make(map[uint64]*SessionImpl),
-		userSessions:   make(map[string]*SessionImpl),
-		messageFactory: messageFactory,
-		config:         *config,
-		closeCh:        make(chan struct{}),
+		sessions:     make(map[uint64]*SessionImpl),
+		userSessions: make(map[string]*SessionImpl),
+		config:       *config,
+		closeCh:      make(chan struct{}),
 	}
 	if m.config.Logger == nil {
 		m.config.Logger = slog.Default()
@@ -81,7 +79,7 @@ func (m *Manager) OnSessionDestroyed(handler func(*SessionImpl)) {
 // NewSession 分配 ID 并保存服务端认证结果，认证应答写成功前由调用方负责回收。
 func (m *Manager) NewSession(conn protocol.Link, userID string, authData any) *SessionImpl {
 	id := m.nextID.Add(1)
-	sess := NewSession(id, conn, m.messageFactory, m.config.PacketCodec, m.config.Logger.With("session_id", id))
+	sess := NewSession(id, conn, m.config.PacketCodec, m.config.Logger.With("session_id", id))
 	sess.userID, sess.authData = userID, authData
 	if m.config.ReconnectTimeout > 0 {
 		sess.token = make([]byte, tokenSize)

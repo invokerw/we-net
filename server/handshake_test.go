@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/invokerw/we-net/client"
-	pb "github.com/invokerw/we-net/proto"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport/ws"
 )
@@ -47,8 +46,8 @@ func TestHandshakeOnAllTransports(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			srv.OnGameData(func(s session.Session, msg *pb.GameData) {
-				if err := s.Send(msg); err != nil {
+			srv.OnMessage(func(s session.Session, id uint16, payload []byte) {
+				if err := s.Send(id, payload); err != nil {
 					t.Error(err)
 				}
 			})
@@ -74,20 +73,21 @@ func checkHandshakeEcho(t *testing.T, endpoint string, maxPlain int, opts ...cli
 		t.Fatal(err)
 	}
 	defer c.Close(ctx)
-	replies := make(chan []byte, 1)
-	c.OnGameData(func(_ session.Session, msg *pb.GameData) { replies <- msg.Payload })
+	replies := make(chan message, 1)
+	c.OnMessage(func(_ session.Session, id uint16, payload []byte) { replies <- message{id, payload} })
 	s, err := c.Connect(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Send(&pb.GameData{Payload: make([]byte, maxPlain)}); !errors.Is(err, session.ErrTooLarge) {
+	if err := s.Send(1, make([]byte, maxPlain+1)); !errors.Is(err, session.ErrTooLarge) {
 		t.Fatal("client ignored ServerHello.max_plain_bytes", err)
 	}
-	payload := bytes.Repeat([]byte{7}, 1500)
-	if err := s.Send(&pb.GameData{Payload: payload}); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(wait(t, replies), payload) {
-		t.Fatal("bad echo")
+	for _, want := range []message{{0, nil}, {0x1234, []byte{0xff, 0}}, {65535, bytes.Repeat([]byte{7}, maxPlain)}} {
+		if err := s.Send(want.id, want.payload); err != nil {
+			t.Fatal(err)
+		}
+		if got := wait(t, replies); got.id != want.id || !bytes.Equal(got.payload, want.payload) {
+			t.Fatalf("echo id=%d len=%d, want id=%d len=%d", got.id, len(got.payload), want.id, len(want.payload))
+		}
 	}
 }

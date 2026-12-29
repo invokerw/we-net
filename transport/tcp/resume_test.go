@@ -13,7 +13,6 @@ import (
 
 	"github.com/invokerw/we-net/client"
 	"github.com/invokerw/we-net/internal/codec"
-	pb "github.com/invokerw/we-net/proto"
 	"github.com/invokerw/we-net/server"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
@@ -55,7 +54,7 @@ type truncateConn struct {
 	written chan int
 }
 
-const truncatedRecordSize = codec.HeaderSize + 16 + 2 + 73 // APP 帧头、GCM 标签、GameData.payload 的标签和长度、测试载荷
+const truncatedRecordSize = codec.HeaderSize + 16 + 73 // APP 帧头、GCM 标签、测试载荷
 
 func (c *truncateConn) Write(p []byte) (int, error) {
 	if len(p) == truncatedRecordSize+2 && int(binary.BigEndian.Uint16(p)) == truncatedRecordSize {
@@ -88,7 +87,12 @@ func TestResumePartialTCPWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.OnSessionNew(func(sess session.Session) { opened <- sess })
-	s.OnGameData(func(_ session.Session, msg *pb.GameData) { messages <- msg.Payload })
+	s.OnMessage(func(_ session.Session, id uint16, payload []byte) {
+		if id != 11 {
+			t.Errorf("unexpected message ID %d", id)
+		}
+		messages <- payload
+	})
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(context.Background()) }()
 	defer func() {
@@ -126,7 +130,7 @@ func TestResumePartialTCPWrite(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	payload := bytes.Repeat([]byte{7}, 73)
-	if err := local.Send(&pb.GameData{Payload: payload}); err != nil {
+	if err := local.Send(11, payload); err != nil {
 		t.Fatal(err)
 	}
 	var n int
@@ -158,7 +162,7 @@ func TestResumePartialTCPWrite(t *testing.T) {
 		t.Fatal("incorrect session identity after resume")
 	}
 	// 随后的消息必须沿着同一序列继续，不能重复补发或跳号。
-	if err := local.Send(&pb.GameData{Payload: []byte("next")}); err != nil {
+	if err := local.Send(11, []byte("next")); err != nil {
 		t.Fatal(err)
 	}
 	select {

@@ -15,7 +15,7 @@ import (
 )
 
 type Limits struct {
-	MaxPlain                            int           // 序列化后的 GameData 上限
+	MaxPlain                            int           // 压缩前的单条 APP 载荷字节数上限，不含帧头
 	ReconnectTimeout                    time.Duration // 0 禁用恢复
 	HeartbeatInterval, HeartbeatTimeout time.Duration
 	Handshakes                          int

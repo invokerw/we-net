@@ -1,15 +1,14 @@
 package server
 
 import (
-	"google.golang.org/protobuf/proto"
-
 	"github.com/invokerw/we-net/internal/protocol"
 	intsession "github.com/invokerw/we-net/internal/session"
 	pb "github.com/invokerw/we-net/proto"
 	"github.com/invokerw/we-net/session"
 )
 
-func (s *Server) OnGameData(handler func(session.Session, *pb.GameData)) { s.onGameData = handler }
+// OnMessage 在启动监听前注册，接收 APP 的业务消息号和解压后的原始载荷。
+func (s *Server) OnMessage(handler func(session.Session, uint16, []byte)) { s.onMessage = handler }
 
 func (s *Server) OnSessionNew(handler func(session.Session)) { s.onSessionNew = handler }
 
@@ -19,19 +18,14 @@ func (s *Server) OnSessionDestroyed(handler func(session.Session)) { s.onSession
 func (s *Server) newSession(link protocol.Link, auth *AuthResult) *intsession.SessionImpl {
 	sess := s.manager.NewSession(link, auth.UserID, auth.UserData)
 	sess.SetPacketHooks(func() { s.stats.sent.Add(1) }, func() { s.stats.received.Add(1) })
-	sess.OnMessage(func(msgID uint16, msg proto.Message) error {
-		return s.handleMessage(sess, msgID, msg)
+	sess.OnMessage(func(msgID uint16, payload []byte) error {
+		if s.onMessage == nil {
+			return session.ProtocolError
+		}
+		s.onMessage(sess, msgID, payload)
+		return nil
 	})
 	return sess
-}
-
-func (s *Server) handleMessage(sess session.Session, msgID uint16, msg proto.Message) error {
-	data, ok := msg.(*pb.GameData)
-	if msgID != uint16(pb.AppMsgID_APP_GAME_DATA) || !ok || s.onGameData == nil {
-		return session.ProtocolError
-	}
-	s.onGameData(sess, data)
-	return nil
 }
 
 // 应答成功后才替换索引。已从索引移除的旧会话由本次登录负责关闭和通知。

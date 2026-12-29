@@ -25,11 +25,11 @@ func TestSendBufferOverflowClosesSession(t *testing.T) {
 			t.Fatal(cap(s.sendCh))
 		}
 		for range reliable.DefaultBufferSize {
-			if err := s.Send(&pb.GameData{}); err != nil {
+			if err := s.Send(0, nil); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := s.Send(&pb.GameData{}); !errors.Is(err, reliable.ErrBufferFull) || s.State() != session.StateClosed {
+		if err := s.Send(0, nil); !errors.Is(err, reliable.ErrBufferFull) || s.State() != session.StateClosed {
 			t.Fatal("overflow must close the session", err, s.State())
 		}
 		select {
@@ -47,7 +47,7 @@ func TestConcurrentSendAndAck(t *testing.T) {
 	var wg sync.WaitGroup
 	for range count {
 		wg.Go(func() {
-			if err := s.Send(&pb.GameData{}); err != nil {
+			if err := s.Send(0, nil); err != nil {
 				t.Error(err)
 			}
 		})
@@ -61,7 +61,7 @@ func TestConcurrentSendAndAck(t *testing.T) {
 	if err := s.HandlePacket(conn, codec.NewAckPacket(count)); err != nil || s.sendBuffer.Size() != 0 {
 		t.Fatal(err)
 	}
-	if err := s.Send(&pb.GameData{}); err != nil || read(t, conn).Seq != count+1 {
+	if err := s.Send(0, nil); err != nil || read(t, conn).Seq != count+1 {
 		t.Fatal("ACK did not release capacity", err)
 	}
 }
@@ -80,7 +80,7 @@ func TestFullSendQueueClosesSession(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if s.sendBuffer.Size() != 0 || s.Send(&pb.GameData{}) == nil || s.State() != session.StateClosed {
+		if s.sendBuffer.Size() != 0 || s.Send(0, nil) == nil || s.State() != session.StateClosed {
 			t.Fatal("expected queue overflow")
 		}
 	})
@@ -102,14 +102,14 @@ func TestLateWriteAfterReplay(t *testing.T) {
 		old := &delayedWrite{newPipe(0), make(chan struct{})}
 		s := start(t, old)
 		defer s.Close()
-		if err := s.Send(&pb.GameData{}); err != nil {
+		if err := s.Send(0, nil); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
 		if err := s.HandlePacket(old, codec.NewAppPacket(1, 0, 0, nil)); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.Send(&pb.GameData{}); err != nil {
+		if err := s.Send(0, nil); err != nil {
 			t.Fatal(err)
 		}
 		packets := s.sendBuffer.GetAll()
@@ -129,7 +129,7 @@ func TestLateWriteAfterReplay(t *testing.T) {
 				t.Fatal(p)
 			}
 		}
-		if err := s.Send(&pb.GameData{}); err != nil || read(t, next).Seq != 3 {
+		if err := s.Send(0, nil); err != nil || read(t, next).Seq != 3 {
 			t.Fatal("incorrect progress after replay", err)
 		}
 	})

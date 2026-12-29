@@ -25,16 +25,15 @@ type SessionImpl struct {
 	mu      sync.Mutex
 	writing chan struct{} // 普通发送和同步踢出共用一个写端
 
-	id             uint64
-	token          []byte
-	messageFactory *codec.MessageFactory
-	packetCodec    *codec.PacketCodec
-	logger         *slog.Logger
-	maxPlain       int
-	client         bool
-	sendSeq        *reliable.Sequence
-	recvTracker    *reliable.RecvTracker
-	sendBuffer     *reliable.SendBuffer
+	id          uint64
+	token       []byte
+	packetCodec *codec.PacketCodec
+	logger      *slog.Logger
+	maxPlain    int
+	client      bool
+	sendSeq     *reliable.Sequence
+	recvTracker *reliable.RecvTracker
+	sendBuffer  *reliable.SendBuffer
 
 	conn           protocol.Link
 	state          atomic.Int32
@@ -44,7 +43,7 @@ type SessionImpl struct {
 	lastRecvTime   time.Time
 	disconnectedAt time.Time
 
-	onMessage    func(uint16, proto.Message) error
+	onMessage    func(uint16, []byte) error
 	onResume     func()
 	onPacketSent func()
 	onPacketRecv func()
@@ -60,7 +59,7 @@ type queuedPacket struct {
 	packet *codec.Packet
 }
 
-func NewSession(id uint64, conn protocol.Link, messageFactory *codec.MessageFactory, packetCodec *codec.PacketCodec, logger *slog.Logger) *SessionImpl {
+func NewSession(id uint64, conn protocol.Link, packetCodec *codec.PacketCodec, logger *slog.Logger) *SessionImpl {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -68,19 +67,18 @@ func NewSession(id uint64, conn protocol.Link, messageFactory *codec.MessageFact
 		panic("session packet codec is required")
 	}
 	s := &SessionImpl{
-		id:             id,
-		conn:           conn,
-		messageFactory: messageFactory,
-		packetCodec:    packetCodec,
-		logger:         logger,
-		maxPlain:       protocol.MaxPlain,
-		sendSeq:        reliable.NewSequence(),
-		recvTracker:    reliable.NewRecvTracker(),
-		sendBuffer:     reliable.NewSendBuffer(reliable.DefaultBufferSize),
-		lastRecvTime:   time.Now(),
-		closeCh:        make(chan struct{}),
-		sendCh:         make(chan queuedPacket, 2*reliable.DefaultBufferSize),
-		writing:        make(chan struct{}, 1),
+		id:           id,
+		conn:         conn,
+		packetCodec:  packetCodec,
+		logger:       logger,
+		maxPlain:     protocol.MaxPlain,
+		sendSeq:      reliable.NewSequence(),
+		recvTracker:  reliable.NewRecvTracker(),
+		sendBuffer:   reliable.NewSendBuffer(reliable.DefaultBufferSize),
+		lastRecvTime: time.Now(),
+		closeCh:      make(chan struct{}),
+		sendCh:       make(chan queuedPacket, 2*reliable.DefaultBufferSize),
+		writing:      make(chan struct{}, 1),
 	}
 	s.storeState(session.StateConnected)
 	go s.sendLoop()
@@ -95,7 +93,7 @@ func NewClientSession(conn protocol.Link, hello *pb.ServerHello, ack *pb.Session
 		return nil, session.ProtocolError
 	}
 	c := codec.NewPacketCodec(codec.CompressionConfig{Enabled: hello.Compression == pb.CompressionType_COMPRESSION_LZ4})
-	s := NewSession(0, conn, codec.NewMessageFactory(), c, nil)
+	s := NewSession(0, conn, c, nil)
 	s.client = true
 	s.maxPlain = int(hello.MaxPlainBytes)
 	s.token = bytes.Clone(ack.SessionToken)
@@ -121,23 +119,30 @@ func (s *SessionImpl) Conn() protocol.Link {
 func (s *SessionImpl) LastSeq() uint32 { return s.recvTracker.LastSeq() }
 
 // Send 在发号前检查协商的消息上限，断线期间仍保留未确认的 APP。
-func (s *SessionImpl) Send(msg *pb.GameData) error {
-	if msg == nil {
-		return errors.New("session: nil GameData")
-	}
-	if proto.Size(msg) > s.maxPlain {
+func (s *SessionImpl) Send(msgID uint16, payload []byte) error {
+	if len(payload) > s.maxPlain {
 		return session.ErrTooLarge
 	}
-	payload, err := proto.Marshal(msg)
-	if err != nil {
-		return fmt.Errorf("marshal message: %w", err)
-	}
+	// 异步发送和断线补发共享这份副本，调用方可在 Send 返回后复用原切片。
+	payload = bytes.Clone(payload)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.State() == session.StateClosed {
 		return session.ErrClosed
 	}
-	return s.sendAppPacket(uint16(pb.AppMsgID_APP_GAME_DATA), payload)
+	packet := codec.NewAppPacket(s.sendSeq.Next(), s.recvTracker.LastSeq(), msgID, payload)
+	if err := s.sendBuffer.Push(packet); err != nil {
+		s.closeLocked()
+		return fmt.Errorf("push to send buffer: %w", err)
+	}
+	if err := s.enqueue(packet); err != nil {
+		s.closeLocked()
+		return err
+	}
+	if s.onPacketSent != nil {
+		s.onPacketSent()
+	}
+	return nil
 }
 
 // Kickout 同步写出最后一帧，等待写端和写通知共用一个时限。
@@ -180,11 +185,12 @@ func (s *SessionImpl) HandlePacket(conn protocol.Link, packet *codec.Packet) err
 			return fmt.Errorf("process ack=%d: %w", packet.Ack, err)
 		}
 	}
-	var callback func() error
+	var handler func(uint16, []byte) error
 	var err error
 	switch packet.Type {
 	case pb.PacketType_PACKET_APP:
-		callback, err = s.handleDataPacket(packet)
+		err = s.handleDataPacket(packet)
+		handler = s.onMessage
 	case pb.PacketType_PACKET_ACK:
 	case pb.PacketType_PACKET_HEARTBEAT:
 		err = s.handleHeartbeatPacket(packet)
@@ -202,8 +208,8 @@ func (s *SessionImpl) HandlePacket(conn protocol.Link, packet *codec.Packet) err
 	if err != nil {
 		return fmt.Errorf("handle packet: %w", err)
 	}
-	if callback != nil {
-		return callback()
+	if handler != nil {
+		return handler(packet.MsgID, packet.Payload)
 	}
 	return nil
 }
@@ -234,7 +240,7 @@ func (s *SessionImpl) expire(state session.State, timeout time.Duration) {
 	}
 }
 
-func (s *SessionImpl) OnMessage(handler func(uint16, proto.Message) error) {
+func (s *SessionImpl) OnMessage(handler func(uint16, []byte) error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onMessage = handler
@@ -374,22 +380,6 @@ func (s *SessionImpl) enqueue(packet *codec.Packet) error {
 	}
 }
 
-func (s *SessionImpl) sendAppPacket(msgID uint16, payload []byte) error {
-	packet := codec.NewAppPacket(s.sendSeq.Next(), s.recvTracker.LastSeq(), msgID, payload)
-	if err := s.sendBuffer.Push(packet); err != nil {
-		s.closeLocked()
-		return fmt.Errorf("push to send buffer: %w", err)
-	}
-	if err := s.enqueue(packet); err != nil {
-		s.closeLocked()
-		return err
-	}
-	if s.onPacketSent != nil {
-		s.onPacketSent()
-	}
-	return nil
-}
-
 func (s *SessionImpl) SendHeartbeat() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -411,27 +401,17 @@ func (s *SessionImpl) sendHeartbeatResp(clientTimeMS int64) error {
 	return s.enqueue(codec.NewHeartbeatPacket(pb.HeartbeatMsgId_HEARTBEAT_RESP, s.recvTracker.LastSeq(), payload))
 }
 
-func (s *SessionImpl) handleDataPacket(packet *codec.Packet) (func() error, error) {
+func (s *SessionImpl) handleDataPacket(packet *codec.Packet) error {
 	if len(packet.Payload) > s.maxPlain {
-		return nil, session.ErrTooLarge
+		return session.ErrTooLarge
 	}
 	if err := s.recvTracker.Receive(packet.Seq); err != nil {
-		return nil, fmt.Errorf("receive seq=%d: %w", packet.Seq, err)
-	}
-	msg, err := s.messageFactory.New(packet.MsgID)
-	if err != nil {
-		return nil, fmt.Errorf("create msgID=%d: %w", packet.MsgID, err)
-	}
-	if err := proto.Unmarshal(packet.Payload, msg); err != nil {
-		return nil, fmt.Errorf("decode msgID=%d: %w", packet.MsgID, err)
+		return fmt.Errorf("receive seq=%d: %w", packet.Seq, err)
 	}
 	if s.onPacketRecv != nil {
 		s.onPacketRecv()
 	}
-	if handler := s.onMessage; handler != nil {
-		return func() error { return handler(packet.MsgID, msg) }, nil
-	}
-	return nil, nil
+	return nil
 }
 
 func (s *SessionImpl) handleHeartbeatPacket(packet *codec.Packet) error {

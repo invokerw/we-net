@@ -21,8 +21,8 @@ func TestDesignVectors(t *testing.T) {
 		msg  proto.Message
 		want string
 	}{
-		{NewAppPacket(1, 0, 0, nil), &pb.GameData{DataType: 1, Payload: []byte("\x0a\x017\x12\x06game-1")}, "0000001b0000000100000000000000000801120b0a0137120667616d652d31"},
-		{NewAppPacket(43, 103, 0, nil), &pb.GameData{DataType: 11}, "0000000e0000002b0000006700000000080b"},
+		{NewAppPacket(1, 0, 1, []byte("\x0a\x017\x12\x06game-1")), nil, "000000170000000100000000000000010a0137120667616d652d31"},
+		{NewAppPacket(43, 103, 11, nil), nil, "0000000c0000002b000000670000000b"},
 		{NewHandshakePacket(pb.HandshakeMsgId_HANDSHAKE_SERVER_HELLO, nil), &pb.ServerHello{
 			Compression: pb.CompressionType_COMPRESSION_LZ4, MaxPlainBytes: 8192,
 			HeartbeatIntervalMs: 1000, HeartbeatTimeoutMs: 5000, ReconnectTimeoutMs: 300000,
@@ -38,7 +38,13 @@ func TestDesignVectors(t *testing.T) {
 		}, "00000019000000000000000003000003120b524553554d455f42555359"},
 	}
 	for _, v := range vectors {
-		v.p.Payload, _ = proto.Marshal(v.msg)
+		if v.msg != nil {
+			payload, err := proto.Marshal(v.msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v.p.Payload = payload
+		}
 		out := &shortWriter{n: 2}
 		if err := c.WritePacket(out, v.p); err != nil || hex.EncodeToString(out.Bytes()) != v.want {
 			t.Fatalf("%x, %v", out.Bytes(), err)
@@ -48,7 +54,7 @@ func TestDesignVectors(t *testing.T) {
 	r := iotest.OneByteReader(&all)
 	for _, v := range vectors {
 		p, err := c.ReadPacket(r)
-		if err != nil || p.Seq != v.p.Seq || p.Type != v.p.Type || p.MsgID != v.p.MsgID || !bytes.Equal(p.Payload, v.p.Payload) {
+		if err != nil || p.Seq != v.p.Seq || p.Ack != v.p.Ack || p.Type != v.p.Type || p.MsgID != v.p.MsgID || !bytes.Equal(p.Payload, v.p.Payload) {
 			t.Fatal(p, err)
 		}
 	}
@@ -113,7 +119,11 @@ func TestBoundaries(t *testing.T) {
 			t.Fatal("accepted trailing byte")
 		}
 	}
-	for _, p := range []*Packet{nil, {Type: 5}, {Seq: 1, Flags: 2}, {Seq: 1, MsgID: 1}, {Type: pb.PacketType_PACKET_ACK, Flags: 1}, {Type: pb.PacketType_PACKET_ACK, Payload: []byte{0}}, {Type: pb.PacketType_PACKET_SESSION, Seq: 1}} {
+	for _, p := range []*Packet{
+		nil, {Type: 5}, {Seq: 1, Flags: 2}, NewAppPacket(0, 0, 1, nil),
+		{Type: pb.PacketType_PACKET_ACK, MsgID: 1}, {Type: pb.PacketType_PACKET_ACK, Flags: 1},
+		{Type: pb.PacketType_PACKET_ACK, Payload: []byte{0}}, {Type: pb.PacketType_PACKET_SESSION, Seq: 1},
+	} {
 		if _, err := c.EncodePacket(p); err == nil {
 			t.Fatal("invalid header", p)
 		}
@@ -124,13 +134,13 @@ func TestCompression(t *testing.T) {
 	writer := NewPacketCodec(CompressionConfig{Enabled: true})
 	reader := NewPacketCodec(CompressionConfig{})
 	raw := bytes.Repeat([]byte("hello"), 300)
-	original := NewAppPacket(1, 0, 0, raw)
+	original := NewAppPacket(1, 0, 65535, raw)
 	frame, err := writer.EncodePacket(original)
 	if err != nil || frame[13] != FlagCompressed || original.Flags != 0 || len(frame) >= len(raw) {
 		t.Fatal(err)
 	}
 	p, err := reader.DecodePacket(frame)
-	if err != nil || !bytes.Equal(p.Payload, raw) {
+	if err != nil || p.MsgID != original.MsgID || !bytes.Equal(p.Payload, raw) {
 		t.Fatal(err)
 	}
 	for _, size := range []uint32{0, 10, MaxPayloadSize + 1} {
@@ -151,7 +161,8 @@ func TestCompression(t *testing.T) {
 
 func FuzzPacket(f *testing.F) {
 	c := NewPacketCodec(CompressionConfig{})
-	f.Add(NewAppPacket(1, 0, 0, []byte{8, 11}).encode())
+	f.Add(NewAppPacket(1, 0, 11, nil).encode())
+	f.Add(NewAppPacket(2, 1, 65535, []byte{0xff, 0}).encode())
 	f.Add(NewAckPacket(2).encode())
 	f.Fuzz(func(t *testing.T, wire []byte) {
 		p, err := c.DecodePacket(wire)
@@ -163,7 +174,7 @@ func FuzzPacket(f *testing.F) {
 			t.Fatal(err)
 		}
 		q, err := c.DecodePacket(tmp)
-		if err != nil || !bytes.Equal(q.Payload, p.Payload) {
+		if err != nil || q.Type != p.Type || q.MsgID != p.MsgID || !bytes.Equal(q.Payload, p.Payload) {
 			t.Fatal(err)
 		}
 	})

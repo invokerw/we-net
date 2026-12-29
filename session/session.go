@@ -41,7 +41,8 @@ type Session interface {
 	// AuthData 在服务端返回认证器的 UserData，在客户端返回认证应答的 user_data（[]byte）。
 	AuthData() any
 	State() State
-	Send(*pb.GameData) error
+	// Send 发送应用定义的消息号和原始载荷。payload 可为空，返回后可复用。
+	Send(msgID uint16, payload []byte) error
 	Kickout(*pb.KickoutNotify) error
 	OnResume(func())
 	SetUserData(any)

@@ -49,7 +49,7 @@ var packetCodec = codec.NewPacketCodec(codec.CompressionConfig{})
 
 func start(t *testing.T, conn protocol.Link) *SessionImpl {
 	t.Helper()
-	s := NewSession(1, conn, codec.NewMessageFactory(), packetCodec, nil)
+	s := NewSession(1, conn, packetCodec, nil)
 	t.Cleanup(s.Close)
 	return s
 }
@@ -75,15 +75,16 @@ func TestResumeWithHandshake(t *testing.T) {
 	s := newManager(t).NewSession(first, "player", "profile")
 	defer s.Close()
 	s.SetUserData("bound")
-	msg := &pb.GameData{Payload: []byte{1}}
-	if err := s.Send(msg); err != nil {
+	payload := []byte{1}
+	if err := s.Send(0, payload); err != nil {
 		t.Fatal(err)
 	}
-	msg.Payload[0] = 42
-	if p := read(t, first); !bytes.Equal(p.Payload, []byte{18, 1, 1}) {
+	payload[0] = 42
+	if p := read(t, first); p.MsgID != 0 || !bytes.Equal(p.Payload, []byte{1}) {
 		t.Fatal("mutable history", p)
 	}
-	if err := s.Send(&pb.GameData{DataType: 2}); err != nil || read(t, first).Seq != 2 {
+	payload[0] = 2
+	if err := s.Send(102, payload); err != nil || read(t, first).Seq != 2 {
 		t.Fatal(err)
 	}
 	if err := s.HandlePacket(first, codec.NewAppPacket(1, 0, 0, nil)); err != nil {
@@ -91,9 +92,11 @@ func TestResumeWithHandshake(t *testing.T) {
 	}
 	s.Disconnect(first)
 	s.CloseConn(first) // 断开时已有一个包出队，处理它的读协程刚刚退出。
-	if err := s.Send(&pb.GameData{DataType: 3}); err != nil {
+	payload[0] = 3
+	if err := s.Send(103, payload); err != nil {
 		t.Fatal(err)
 	}
+	payload[0] = 42 // 复用同一切片，重放时两条 APP 都应保留发送时的值。
 	if replied, err := s.ResumeWithHandshake(ctx, newPipe(1), 4, nil); replied || !errors.Is(err, session.CursorMismatch) {
 		t.Fatal("invalid resume position", replied, err)
 	}
@@ -121,7 +124,7 @@ func TestResumeWithHandshake(t *testing.T) {
 	}
 	for seq := uint32(2); seq <= 3; seq++ {
 		p := read(t, next)
-		if p.Seq != seq || p.Ack != 1 || !bytes.Equal(p.Payload, []byte{8, byte(seq)}) {
+		if p.Seq != seq || p.Ack != 1 || p.MsgID != 100+uint16(seq) || !bytes.Equal(p.Payload, []byte{byte(seq)}) {
 			t.Fatal(p)
 		}
 	}
@@ -133,7 +136,7 @@ func TestResumeWithHandshake(t *testing.T) {
 	if _, err := s.ResumeWithHandshake(ctx, first, 0, nil); !errors.Is(err, session.Busy) || s.State() != session.StateConnected {
 		t.Fatal(err)
 	}
-	if err := s.Send(&pb.GameData{}); err != nil || read(t, next).Seq != 4 {
+	if err := s.Send(0, nil); err != nil || read(t, next).Seq != 4 {
 		t.Fatal("repeated replay", err)
 	}
 }
@@ -166,7 +169,7 @@ func TestResumeFailureKeepsWindow(t *testing.T) {
 		s := start(t, first)
 		defer s.Close()
 		for range 3 {
-			if err := s.Send(&pb.GameData{}); err != nil {
+			if err := s.Send(0, nil); err != nil {
 				t.Fatal(err)
 			}
 			read(t, first)
@@ -209,7 +212,7 @@ func TestKickoutEndsSession(t *testing.T) {
 			s := start(t, conn)
 			if blocked {
 				for range 2 {
-					if err := s.Send(&pb.GameData{}); err != nil {
+					if err := s.Send(0, nil); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -228,7 +231,7 @@ func TestKickoutEndsSession(t *testing.T) {
 					t.Fatal(p, err)
 				}
 			}
-			if s.State() != session.StateClosed || !errors.Is(s.Send(&pb.GameData{}), session.ErrClosed) {
+			if s.State() != session.StateClosed || !errors.Is(s.Send(0, nil), session.ErrClosed) {
 				t.Fatal("kickout did not close")
 			}
 		})

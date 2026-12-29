@@ -8,10 +8,10 @@
 | --- | --- | --- | --- |
 | **Server** | 新连接属于谁，什么时候可以交给业务 | 监听器、认证器、恢复凭据管理器、会话索引和回调 | 服务实例 |
 | **Session** | 换连接后玩家的哪些状态还有效 | 会话身份、当前连接、生命周期、心跳时间、读写进度和发送安排 | 一次成功认证到最终销毁 |
-| **Codec** | 收到的字节何时构成一个可解释的包 | 帧布局、长度限制、压缩配置和消息类型映射 | 配置可共享，编解码临时数据属于一次操作 |
+| **Codec** | 收到的字节何时构成一个合法的包 | 帧布局、长度限制、帧头校验和压缩配置 | 配置可共享，编解码临时数据属于一次操作 |
 | **Reliable** | 哪些 APP 已收到，哪些可释放，哪些必须补发 | 每端一套发送序号、接收进度、未确认历史 | 跟随逻辑会话，跨物理连接 |
 
-本文以仓库 `d046bd5` 的 **Go** 实现为依据。第 1 至 6 节说明 csNet 的原始设计与局限，源码链接指向该项目的目录结构。第 7 至 8 节说明 we-net 的会话实现和容量。第 9 至 10 节讨论部署和验证。新项目部分假设底层提供有序字节流，短暂断线能路由回同一实例。需要跨进程恢复或无序数据报时，见第 9 节。文中的流量是假设值，容量计算供选型时复算。
+第 1、4、7、8 节说明 we-net 的业务接口、线上帧格式、会话实现和容量。第 2、3、5、6 节保留 csNet（`d046bd5`）的设计背景与局限，其中第 3.2 节用 we-net 的收发流程说明队列与历史的关系。第 9 至 10 节讨论部署和验证。文中的流量是假设值，容量计算供选型时复算。
 
 | 设计工作 | 阅读位置 |
 | --- | --- |
@@ -28,12 +28,12 @@
 
 ```text
 游戏应用 / Gate
-   │ 注册认证器、OnSessionNew、OnGameData、OnSessionDestroyed
+   │ 注册认证器、OnSessionNew、OnMessage、OnSessionDestroyed
    ▼
-Server ──────── Registry、TokenManager、统计
+Server ──────── 传输驱动、认证器、统计
    ├─ Listener × N ── Accept ── Conn ── 握手 ── readLoop(Conn, Session)
-   ├─ PacketCodec、MessageFactory ────────────────┐
-   └─ Manager                                    │ 共享配置和类型表
+   ├─ PacketCodec ───────────────────────────────┐
+   └─ Manager                                    │ 共享帧编解码配置
        ├─ sessions[sessionID] ─────┐              │
        ├─ userSessions[userID] ────┴── Session ◄──┘
        └─ cleanupLoop                    ├─ 当前 Conn，可更换
@@ -41,16 +41,17 @@ Server ──────── Registry、TokenManager、统计
                                          ├─ 发送 Sequence + SendBuffer
                                          └─ 接收 RecvTracker
 
-Go Client 同时承担客户端连接和会话的职责，也有一套 Codec、Sequence、SendBuffer、RecvTracker。
+Go Client 管理拨号与重连，客户端 Session 也有一套 Codec、Sequence、SendBuffer、RecvTracker。
 ```
 
-`Conn` 负责当前一段字节流。断线时它可以被关闭。`Session` 记住这次登录的收发历史。恢复时服务端复用原 Session，客户端复用原 Client 的收发状态。`Manager` 负责找到这份状态，`Reliable` 负责说明它是否还能继续。`Codec` 自己不决定断线、顶号、重试或业务路由。
+`Conn` 负责当前连接上的有序记录。断线时它可以被关闭。`Session` 记住这次登录的收发历史。恢复时两端复用各自的原 Session。`Manager` 负责找到服务端会话，`Reliable` 负责说明它是否还能继续。`Codec` 只处理帧，业务路由由应用按 `MsgID` 决定。
 
 | 标识 | 同账号重新登录 | 同会话更换网络 | 用于判断 |
 | --- | --- | --- | --- |
 | `userID` | 往往相同 | 不变 | 账号归属和同账号登录策略 |
 | `sessionID` | 本实例重新分配 | 不变 | 哪一次登录拥有当前用户、角色绑定 |
 | `Conn` | 新连接 | 新连接 | 哪一条连接发出了这次 I/O 结果 |
+| APP 的 `MsgID` | 由业务协议约定 | 不变 | 这一帧携带哪种业务消息 |
 | `Seq` | 各方向重新从 1 开始 | 保留，按各自方向继续 | 一条 APP 在一个方向中的位置 |
 | `requestID`，新项目建议 | 重试同一业务操作时复用 | 重试同一业务操作时复用 | 重复执行时是否应返回已有结果 |
 
@@ -60,41 +61,40 @@ Go Client 同时承担客户端连接和会话的职责，也有一套 Codec、S
 
 | 发生的事件 | 可以得出的结论 | 此时仍可能发生什么 |
 | --- | --- | --- |
-| `Send` 返回 `nil` | 本端已序列化，正常路径已放入可靠历史和发送队列 | 后续编码发现过长，或连接已断开 |
-| `WritePacket` 返回 `nil` | 本次完整帧已交给底层 Writer | 对端尚未读到，或读到半帧后连接断开 |
+| `Send` 返回 `nil` | 本端已复制业务载荷并将 APP 放入可靠历史和发送队列 | 连接可能已断开，写入要等恢复 |
+| `WriteRecord` 返回 `nil` | 本次完整帧已交给传输层 | 对端尚未读到，或读到半帧后连接断开 |
 | 收到累计 `Ack=N` | 按协议，对方的接收序号已连续推进到 N | 应用尚未处理，Gate 转发失败，Game 事务失败 |
 | 收到带业务结果的响应 | 业务层明确给出了这次操作的结果 | 结果可能是失败，是否能重试由业务规则决定 |
 
-一个容易忽略的顺序是 `RecvTracker.Receive → 解码 GameData → 业务回调`。回调在 Session 锁外执行，另一个协程可能已经把新的 ACK 带出去。Go Client 还会在推进接收序号后，跳过无法解析的 APP。**帧级 ACK 的含义甚至早于业务投递成功。**
+接收端按 `校验载荷大小 → RecvTracker.Receive → 解锁 → OnMessage` 的顺序处理 APP。另一个协程可能在业务回调执行前就把新的 ACK 带出去。**即使应用随后发现消息号未知或业务载荷解析失败，帧级确认也可能已经发出。**
 
 例如玩家领取奖励，Game 已入账而响应丢失。原会话可恢复时，服务端可能补出原响应。若进程重启导致窗口丢失，客户端应携带同一个业务请求号查结果或发起幂等重试。单靠 `Seq` 做不到跨会话去重。
 
 ### 1.3 如何把一条实际请求串起来
 
-以本仓库已绑定角色的 `GetRoleInfo` 为例。`protocol/game.GetRoleInfo` 没有字段，合法的业务序列化结果为空字节。外层 `GameData.data_type=11` 仍能唯一标识请求。
+假设业务协议约定 `GetRoleInfo` 请求的 `MsgID` 为 `11`，响应的 `MsgID` 为 `12`。玩家已绑定角色，请求不需要参数，帧头的 `MsgID=11` 足以标识这条空载荷消息。
 
 ```text
-Client 业务        构建 GetRoleInfo → 序列化业务 payload
-Client.Send       GameData(11, payload) → 分配 C43，捎带 Ack=103 → 缓冲并排队
-Client.sendLoop   PacketCodec.WritePacket → 写出完整帧
-Server.readLoop   PacketCodec.ReadPacket → 得到一个 APP
+Client 业务        Session.Send(11, nil) → 分配 C43，捎带 Ack=103 → 缓冲并排队
+Session.sendLoop  PacketCodec.EncodePacket → WriteRecord 写出完整帧
+Server.readLoop   protocol.Read → 得到一个 APP
 Session           Ack(103) 裁剪服务端下行历史 → Receive(43) 推进上行进度
-                  MessageFactory.New(0) → 解码 GameData → 解锁 → 回调
-Gate              校验当前 Session 和 C2S 方向 → 按绑定的 Game ID 转发原始 payload
+                  解锁 → 调用 OnMessage 注册的回调，传入 Session、11 和空载荷
+Gate              校验当前 Session、消息号和 C2S 方向 → 按绑定的 Game ID 转发消息
 Game              解析 GetRoleInfo → 执行业务 → 通过角色入口返回 GetRoleInfoRe
-Gate              找到 Session → Send(GameData(12, responseBytes))
+Gate              找到 Session → Send(12, responseBytes)
 Session           分配自己的下行 Seq，捎带最新的上行 Ack → 缓冲并写出
 ```
 
 `C43` 表示上行第 43 条 APP，`S103` 表示下行第 103 条 APP。下行还可能有其他推送，无法用“响应 Seq 等于请求 Seq”关联请求。第 4 节给出这条上行请求的完整字节。
 
-**源码入口**　[公共 Server](../server.go) · [公共 Session](../session.go) · [公共 Client](../client.go) · [业务协议](../../protocol/game/game.proto) · [Gate 转发](../../gate/internal/biz/gate.go#L300)
+**源码入口**　[服务端回调](../server/session.go) · [公共 Session](../session/session.go) · [客户端回调](../client/client.go) · [回显示例](../cmd/example/echo/main.go)
 
 ## 2 Server 接入与登记
 
 ### 2.1 装配与监听
 
-业务通过 `serverimpl.NewServer` 归一化并校验配置，随后注册 `Authenticator` 和三个回调，最后调用 `Start`。构造函数创建共享 Codec、消息工厂、认证注册表、TokenManager 和会话 Manager。服务端回调是普通函数字段，应在接入前完成注册。认证器注册表用读写锁保护方法名索引，执行认证器时已经释放注册表锁。
+在 csNet 中，业务通过 `serverimpl.NewServer` 归一化并校验配置，随后注册 `Authenticator` 和三个回调，最后调用 `Start`。构造函数创建共享 Codec、认证注册表、TokenManager 和会话 Manager。服务端回调是普通函数字段，应在接入前完成注册。认证器注册表用读写锁保护方法名索引，执行认证器时已经释放注册表锁。
 
 | 资源 | 创建时机 | 执行方式及作用 |
 | --- | --- | --- |
@@ -195,7 +195,7 @@ stateDiagram-v2
 | 容器 | `sendCh` | `SendBuffer` |
 | --- | --- | --- |
 | 回答的问题 | 写协程接下来要尝试写什么 | 对端尚未确认哪些 APP |
-| 默认容量 | 2,000 个 `*Packet` | 1,000 个 `BufferItem` |
+| 默认容量 | 2,000 个 `queuedPacket` | 1,000 个 `BufferItem` |
 | 内容 | APP、心跳 | APP 原始逻辑包，含尚未真正写过的包 |
 | 普通移除时点 | 写协程取出任务时 | 对端累计确认覆盖该项时 |
 | 断开期间 | 仍可能出队，无法写出的任务被跳过 | 继续保留，决定恢复时补什么 |
@@ -206,31 +206,31 @@ stateDiagram-v2
 **正常发送的顺序**
 
 ```text
-业务调用 Session.Send(GameData)
-    ├─ 锁外 proto.Marshal(GameData)
+业务调用 Session.Send(msgID, payload)
+    ├─ 锁外检查 len(payload) 并复制业务字节
     ├─ 获取 Session.mu
     │   ├─ 分配 sendSeq.Next()，读取 recvTracker.LastSeq()
-    │   ├─ 构造 Packet，写入 sendBuffer
+    │   ├─ 将 msgID 写入帧头，载荷副本随 Packet 写入 sendBuffer
     │   ├─ 非阻塞投递 sendCh ─────────────────┐
     │   └─ 更新 APP 入队统计                   │
     └─ 释放锁并返回                           │
                                               ▼
-Session.sendLoop 取到该 Packet，获取 Session.mu
-    ├─ 若非 Connected 或 Conn 为空，解锁并跳过本次任务
-    └─ 拷贝 Conn 引用，解锁，调用 PacketCodec.WritePacket
+Session.sendLoop 取到该任务，获取 Session.mu
+    ├─ 若非 Connected 或任务不属于当前连接，解锁并跳过本次任务
+    └─ 取得写权限，解锁，调用 PacketCodec.EncodePacket 和 WriteRecord
         ├─ 写失败 → Disconnect
         └─ 写成功 → 等待确认，保留 sendBuffer 中的记录
 ```
 
-`Marshal` 在锁外，所以并发调用按进入锁后分配序号的先后排列。若有业务先后依赖，应由上层串行决定顺序。正常写连接在锁外进行，发送接口仍可能因等待会话锁而阻塞，尤其是恢复正在同步补发时。
+载荷复制在锁外进行，并发调用按进入锁后分配序号的先后排列。若有业务先后依赖，应由上层串行决定顺序。正常写连接在锁外进行，发送接口仍可能因等待会话锁而阻塞，尤其是恢复正在同步补发时。
 
 **服务端收包的顺序**
 
-1. `readLoop` 在锁外 `ReadPacket`。读满且完成校验、解压后，调用 `Session.HandlePacket`。
+1. `readLoop` 在锁外调用 `protocol.Read`，读取一条记录，完成校验和必要的解压后调用 `Session.HandlePacket`。
 2. 持有 `Session.mu`，先更新 `lastRecvTime`，再将非零头部 `Ack` 应用到**本端发送历史**。
-3. APP 校验 `Seq` 并推进接收进度，按 `MsgID` 建实例，反序列化 `GameData`，记录收包统计，取出回调。纯 ACK 到此无需其他动作。
+3. APP 校验原始载荷大小和 `Seq`，推进接收进度，记录收包统计，取出回调。纯 ACK 到此无需其他动作。
 4. 心跳只允许客户端发请求。校验并解码，回显客户端时间戳，附服务端毫秒时间和最新 ACK，投递 `sendCh`。数据阶段的 SESSION 包会被服务端拒绝。
-5. 释放 Session 锁后，在原读协程中执行 `OnMessage → Server.handleMessage → OnGameData`。回调可调用 `Send`。耗时回调会阻塞该连接继续读取，也会延迟后续心跳与确认。
+5. 释放 Session 锁后，在原读协程中将 `MsgID` 和原始业务字节交给 `OnMessage` 注册的回调。回调可调用 `Send`。耗时回调会阻塞该连接继续读取，也会延迟后续心跳与确认。
 
 服务端的普通发送由 `sendLoop` 执行。握手响应、恢复补发和 `Kickout` 都直接写连接。底层每次 `Write` 的并发安全无法保证由多次 `Write` 拼成的帧不会交错。还要考虑哪个写入者可以改写整个连接的 deadline。
 
@@ -260,13 +260,12 @@ Session.sendLoop 取到该 Packet，获取 Session.mu
 
 客户端 `Connect` 是阻塞认证调用，与 `Close` 不可并发。成功后开读、写、心跳三个工作协程以及一个等待退出的清理协程。不要在读协程回调里同步调用等待该读协程退出的 `Close`，也不要从服务端连接回调同步等待 `Stop`。可以给生命周期管理者发出退出请求，由它负责等待。
 
-### 3.5 当前失败处理的差异
+### 3.5 csNet 两端失败处理的差异
 
 | 失败位置 | 服务端 | Go Client |
 | --- | --- | --- |
 | `ReadPacket` 返回 EOF、截断、非法标志、解压失败等 | `Disconnect`，保留 Session | 若尚未主动关闭，进入 `repair` |
 | `HandlePacket` 发现非法 ACK、APP 重复或缺号 | `Close`，终止恢复资格 | `shutdown` |
-| APP 外层类型未知或 Protobuf 错误 | 处理失败，关闭会话 | 进度已推进，警告并跳过 |
 | 普通异步写失败，包括本地编码超长 | 断开，超长包可能在补发时再失败 | 记日志，不直接发起恢复 |
 | APP 可靠历史满或投递队列满 | 关闭并返回错误 | 返回严重错误，由调用方安排关闭。序号可能已分配，包也可能已入历史 |
 | 心跳投递队列满 | 响应入队失败，处理包出错后关闭 | 丢弃这次心跳并警告 |
@@ -278,62 +277,62 @@ Session.sendLoop 取到该 Packet，获取 Session.mu
 
 ## 4 Codec 帧格式与测试向量
 
-### 4.1 分清帧、容器和业务消息
+### 4.1 帧头直接标识业务消息
 
 ```text
-Conn 字节流
-└── Packet = 固定 16 字节包头 + 线上 Payload
-    ├── SESSION / HEARTBEAT → 对应控制消息的 Protobuf
-    ├── ACK → 直接用头部 Ack
-    └── APP / MsgID=0 → 可选压缩 → 解压后为 GameData 的 Protobuf
-        ├── data_type  int32   业务类型，例如 Login=1、GetRoleInfo=11
-        └── payload    bytes   业务层序列化结果，可为空
+一条记录中的明文帧 = 16 字节帧头 + 线上 Payload
+    ├── HANDSHAKE / SESSION / HEARTBEAT → 对应控制消息的 Protobuf
+    ├── ACK → 仅使用帧头 Ack，载荷为空
+    └── APP → MsgID 为业务消息号，Payload 为业务字节，可选压缩
 ```
 
-`Type` 选择大类，`MsgID` 在大类内选择外层消息，`data_type` 选择游戏业务协议。三个字段允许重复使用数值 0，含义各自独立。新增一个游戏指令一般只需要扩展业务协议和处理者。服务端的 `MessageFactory` 用读写锁保护 `uint16 → reflect.Type`，按 APP MsgID 构造新对象。当前只注册了 `GameData`。Client 直接解码这一种对象，Server 也有对应类型判断，扩容外层类型需要两端一起改。
+`Type` 决定 `MsgID` 的编号空间。`PACKET_APP` 的全部 16 位编号（`0`～`65535`）都交给应用。每个编号对应一种业务消息，应用自行校验方向、解析载荷或直接转发。新增指令只需在业务协议中分配编号并实现处理逻辑。握手、会话和心跳各有自己的编号，相同的数字可以在不同包类中复用。
+
+`Session.Send(msgID, payload)` 直接使用业务字节，`nil` 和空切片都生成零字节载荷。`MsgID` 始终位于帧头，压缩只作用于载荷。**此 APP 帧格式不兼容旧版，客户端和服务端需要同步升级。**
 
 ### 4.2 固定头与长度计算
 
-以下多字节**帧头整数**使用大端序。Protobuf 内部按各自字段编码，不能把整个 Protobuf 载荷也按大端整数读取。
+以下多字节帧头整数均采用大端序。控制消息按 Protobuf 编码，APP 的字节格式由应用约定。
 
 | 字节范围，左闭右开 | 宽度 | 字段 | 使用方式 |
 | --- | ---: | --- | --- |
 | `[0,4)` | 4 | `Length` | 值为 `12 + len(wirePayload)`，不含自身 |
-| `[4,8)` | 4 | `Seq` | 本方向 APP 序号，控制帧构造时为 0 |
+| `[4,8)` | 4 | `Seq` | 本方向 APP 序号，控制帧为 0 |
 | `[8,12)` | 4 | `Ack` | 本端连续收到的对向 APP 序号，初始 0 |
-| `[12,13)` | 1 | `Type` | 0 APP、1 ACK、2 HEARTBEAT、3 SESSION |
+| `[12,13)` | 1 | `Type` | 0 APP、1 ACK、2 HEARTBEAT、3 SESSION、4 HANDSHAKE |
 | `[13,14)` | 1 | `Flags` | bit 0 压缩标志，bit 1 至 7 保留，必须为 0 |
-| `[14,16)` | 2 | `MsgID` | 由 Type 决定编号空间 |
+| `[14,16)` | 2 | `MsgID` | APP 为业务消息号，控制帧按 Type 解释 |
 | `[16,4+Length)` | 变长 | `Payload` | 原始消息字节或压缩封装 |
 
 ```text
 空载荷时        Length = 12                    实际帧长 = 16
 最大 Length     64 × 1024 = 65,536             实际帧长 = 65,540
-原始载荷上限    65,536 − (16 − 4) = 65,524    包括 GameData 的标签和长度字段
+编解码器上限    65,536 − (16 − 4) = 65,524    原始载荷字节数
 ```
 
-若业务 `data_type=11`，非空内层 `payload` 大到需要 3 字节编码长度，外层另需 `08 0b` 两字节、`12` 一字节、长度三字节。此时内层至多 **65,518 字节**。不同 `data_type` 和字段会改变量，稳妥做法是检查实际序列化后的外层长度。先检查原始大小，禁止把过大载荷靠压缩塞进一帧。
+实际传输还受每条记录 65,535 字节的限制。扣除帧头后，明文链路的 `MaxPlain` 最多为 65,519 字节。启用记录加密时还要扣除 16 字节认证标签，最多为 65,503 字节。会话以 `ServerHello.max_plain_bytes` 为准，默认 8 KiB。发送端在压缩前检查 `len(payload)`，接收端解压后做同样的检查。恰好达到上限的载荷合法，超过上限不能靠压缩发送。
 
-### 4.3 控制消息与合法方向
+### 4.3 消息与合法方向
 
 | Type | MsgID | 方向与阶段 | 载荷要点 |
 | --- | --- | --- | --- |
-| `SESSION=3` | `AUTH=0` | 客户端 → 服务端，首帧 | `method`、`payload`、`client_version`、`metadata` |
-| `SESSION=3` | `AUTH_ACK=1` | 服务端 → 客户端 | `success`、`reason`、`session_token`、`heartbeat_interval` 毫秒 |
-| `SESSION=3` | `RESUME=2` | 客户端 → 服务端，新连接首帧 | `session_token` 和 `last_ack`，后者是客户端收下行的位置 |
-| `SESSION=3` | `RESUME_ACK=3` | 服务端 → 客户端 | `success`、`reason`、`server_ack`，后者是服务端收上行的位置 |
+| `HANDSHAKE=4` | `0`～`3` | 每次接入或重拨 | 见[第 7.1 节](#71-链路握手创建和登记) |
+| `SESSION=3` | `AUTH=0` | 客户端 → 服务端，链路握手后 | `method`、`payload`、`client_version`、`metadata` |
+| `SESSION=3` | `AUTH_ACK=1` | 服务端 → 客户端 | `success`、`reason`、`session_token`、`user_data` |
+| `SESSION=3` | `RESUME=2` | 客户端 → 服务端，重拨握手后 | `session_token` 和 `client_received`，后者是客户端收下行的位置 |
+| `SESSION=3` | `RESUME_ACK=3` | 服务端 → 客户端 | `success`、`reason`、`server_received`，后者是服务端收上行的位置 |
 | `SESSION=3` | `KICKOUT=4` | 服务端 → 客户端，数据阶段 | 原因枚举与消息文本，不参与 APP 补发 |
 | `HEARTBEAT=2` | `REQ=0` / `RESP=1` | 客户端请求，服务端应答 | 毫秒时间戳和回显，头部可捎带 ACK |
-| `ACK=1` | 无业务编号 | 两端数据阶段均可处理 | 确认信息位于头部，正常路径靠 APP 和心跳捎带 |
-| `APP=0` | `GAME_DATA=0` | 双向数据阶段 | `GameData`，唯一消耗 Seq、进入可靠历史、允许压缩的包类 |
+| `ACK=1` | `0` | 两端数据阶段均可处理 | 确认信息位于头部，正常路径靠 APP 和心跳捎带 |
+| `APP=0` | `0`～`65535` | 双向数据阶段 | 任意业务字节，可为空。只有 APP 消耗 Seq、进入可靠历史、允许压缩 |
 
-这张表描述正常发送约定。`Packet.Validate` 只验证非空对象、已知类型、保留位以及仅 APP 可置压缩标志。阶段、方向、消息号和序号由更上层处理。部分控制帧字段没有严格校验。新项目可直接用该表生成按阶段、方向校验的测试矩阵。
+`Packet.Validate` 校验帧头类型、保留位、序号和控制消息号。APP 只要求 `Seq` 非零且标志合法。会话层检查 APP 序号连续性。控制消息的阶段和方向由握手及会话逻辑校验。
 
 ### 4.4 编码、读取、压缩和内存所有权
 
-**写方向**　`EncodePacket` 校验原始包，浅复制 Packet，清除副本的压缩位，按配置重新判断是否压缩，再组装大端帧并检查总长。`WritePacket` 循环处理短写，`n=0` 且无错误时返回 `io.ErrShortWrite`。一帧只写出一部分就出错，应结束这条流，新连接从完整逻辑包开始重放。
+**写方向**　`EncodePacket` 检查帧头和原始载荷长度，浅复制 Packet，清除副本的压缩位，按配置判断是否压缩，再组装大端帧。会话通过 `WriteRecord` 写出整帧。写入中断时，恢复后从完整逻辑包开始重放。
 
-**读方向**　`ReadPacket` 先 `io.ReadFull` 取 4 字节，检查上限，再读满 Length 指定的其余字节。`DecodePacket` 解析固定头并检查标志，必要时解压。半包要等后面的字节，粘包每次只取一帧。短于 16 字节的整帧在解码时报错。直接调用 `DecodePacket([]byte)` 时没有复验声明长度和实际切片长度，`Packet.Encode()` 也只负责组装字节。对外接入应经过完整的读取和编码路径。
+**读方向**　`protocol.Read` 读取一条完整记录后调用 `DecodePacket`，核对帧长、校验帧头并按需解压。独立的流式接口 `ReadPacket` 用 `io.ReadFull` 先取 4 字节长度，再读满剩余字节。`WritePacket` 循环处理短写，写入零字节且无错误时返回 `io.ErrShortWrite`。
 
 **压缩格式**
 
@@ -343,38 +342,38 @@ wirePayload = uint32_be(rawPayloadBytes) | LZ4 Block
 
 - 发送端默认关闭。启用后，仅 APP 且原始载荷达到 `MinBytes`（默认 1,024 字节）才尝试。仅当 4 字节长度前缀加压缩块小于原文时，才把 `Flags` 的最低位置为 1。
 - 接收端始终支持解压，先检查声明的原始长度不超过 65,524，再分配空间，最后核对实际解压长度。这里使用 LZ4 块格式，互操作时应直接按块解码。
-- SendBuffer 保留未压缩的外层 Protobuf 字节。补发时可以取最新 ACK 重新编码。网络流量下降不等于历史缓冲占用下降。
-- 未压缩的解码结果引用输入切片。解压结果有独立切片，Packet 上仍保留收到的压缩位。引入内存池时，入站数据要等到解析或转交完成才能复用，出站数据则要等到可靠历史和所有在途写操作都释放引用。
+- `Send` 复制一次业务载荷，返回后调用方即可复用原切片。发送队列和 `SendBuffer` 共享同一份未压缩副本。补发保留 `MsgID`、`Seq` 和原始载荷，刷新 `Ack` 后重新编码。
+- 未压缩的解码结果引用入站记录，解压结果有独立切片。`ReadRecord` 将记录所有权交给读取方，因此 `OnMessage` 的回调可以保留载荷，后续读包不会覆盖它。
 
 ### 4.5 三组可用于跨语言对齐的帧
 
-每一行依次是 `Length | Seq | Ack | Type | Flags | MsgID | Payload`。分隔符和空格只用于阅读。三组帧都用本仓库 Go 的 `proto.Marshal`、`PacketCodec.EncodePacket` 和 `ReadPacket` 核对过。第一组中内层登录字节按业务 schema 构造。测试向量用于编解码校验，业务授权和角色是否存在由 Game 判断。
+下面列出加密和传输封装前的完整帧，字段按 `Length | Seq | Ack | Type | Flags | MsgID | Payload` 排列。分隔符和空格仅用于阅读。[TestDesignVectors](../internal/codec/packet_test.go) 逐字节核对编码并读回各帧。前两组是应用自定义的 APP，第三组是 Protobuf 控制消息。
 
-**A　Login 选择角色 7 和 game-1，31 字节**
-
-```text
-00 00 00 1b | 00 00 00 01 | 00 00 00 00 | 00 | 00 | 00 00 | 08 01 12 0b 0a 01 37 12 06 67 61 6d 65 2d 31
-```
-
-`08 01` 表示 `data_type=1`，`12 0b` 后有 11 字节业务数据。`0a 01 37` 是字符串 `"7"`，`12 06` 后面是 `"game-1"`。外层 15 字节，Length 为 27。
-
-**B　GetRoleInfo，18 字节**
+**A　Login 选择角色 7 和 game-1，27 字节**
 
 ```text
-00 00 00 0e | 00 00 00 2b | 00 00 00 67 | 00 | 00 | 00 00 | 08 0b
+00 00 00 17 | 00 00 00 01 | 00 00 00 00 | 00 | 00 | 00 01 | 0a 01 37 12 06 67 61 6d 65 2d 31
 ```
 
-`Seq=43`、`Ack=103`。内层消息为空，外层只有 `data_type=11` 两个字节。Length 为 14。不能因为内层为空而在网络层拒绝合法业务。
+`MsgID=1`，业务载荷共 11 字节，`Length=23`。此例的业务协议使用 Protobuf，`0a 01 37` 表示字符串 `"7"`，`12 06` 后面是 `"game-1"`。
 
-**C　csNet 恢复成功并报告已收 C42，20 字节**
+**B　GetRoleInfo，16 字节**
+
+```text
+00 00 00 0c | 00 00 00 2b | 00 00 00 67 | 00 | 00 | 00 0b
+```
+
+`Seq=43`、`Ack=103`、`MsgID=11`。业务载荷为空，`Length=12`，帧到消息号为止。这条请求仍然消耗一个上行序号。
+
+**C　恢复成功并报告已收 C42，20 字节**
 
 ```text
 00 00 00 10 | 00 00 00 00 | 00 00 00 00 | 03 | 00 | 00 03 | 08 01 18 2a
 ```
 
-头部 `Ack=0`，`08 01` 表示成功，`18 2a` 表示 Protobuf 第三个字段 `server_ack=42`。如果客户端误用头部 Ack，可能会从开头重发或错误拒绝恢复。we-net 的恢复应答改用 `oneof`，对应的 18 字节帧见[第 7.6 节](#76-同步补发与连接提交)。
+头部 `Ack=0`，`08 01` 表示成功，`18 2a` 表示 Protobuf 第三个字段 `server_received=42`。客户端根据消息体中的进度从 C43 开始补发，见[第 7.6 节](#76-同步补发与连接提交)。
 
-**源码入口**　[帧定义](../internal/codec/packet.go#L10) · [编解码](../internal/codec/packet_codec.go#L30) · [压缩](../internal/codec/compression.go) · [工厂](../internal/codec/message_factory.go) · [控制协议](../proto/message.proto) · [业务协议](../../protocol/game/game.proto)
+**源码入口**　[帧定义](../internal/codec/packet.go) · [编解码](../internal/codec/packet_codec.go) · [压缩](../internal/codec/compression.go) · [控制协议](../proto/message.proto) · [记录读写](../internal/protocol/link.go)
 
 ## 5 Reliable 双向进度
 
@@ -530,7 +529,7 @@ Go Client 默认最多尝试 10 次，每次拨号前依次等 0.1、0.2、0.5�
 
 ### 7.1 链路握手、创建和登记
 
-[服务端](../server/server.go) 在 `New` 中为每个端点选定驱动，创建共享的 `MessageFactory` 和 `PacketCodec`，注入 `Manager`。`NewManager` 启动清理循环。`Start` 在所有端点绑定成功后启动接入循环，失败时关闭已打开的监听器和管理器。运行中任一监听器接入失败会停止整个服务。`Wait` 等待清理结束并返回启动或接入错误，`Serve(ctx)` 则依次启动和等待。
+[服务端](../server/server.go) 在 `New` 中为每个端点选定驱动，将共享的 `PacketCodec` 注入 `Manager`。`NewManager` 启动清理循环。`Start` 在所有端点绑定成功后启动接入循环，失败时关闭已打开的监听器和管理器。运行中任一监听器接入失败会停止整个服务。`Wait` 等待清理结束并返回启动或接入错误，`Serve(ctx)` 则依次启动和等待。
 
 每条新连接先执行[链路握手](../internal/protocol/handshake.go)。[握手消息](../proto/message.proto) 共用 16 字节帧头，`Type=4`，`Seq`、`Ack`、`Flags` 均为 0。握手帧不压缩，不进入补发历史。链路握手、认证或恢复共用同一个握手时限。
 
@@ -543,7 +542,7 @@ Go Client 默认最多尝试 10 次，每次拨号前依次等 0.1、0.2、0.5�
 
 TCP、WS 和 WSS 的客户端在收到 Hello 前无需写入。所有握手帧最多 576 字节。KCP 的 `HandshakeStart` 只携带 557 个零字节的填充，确保首轮响应帧不会大于请求帧。
 
-`ServerHello` 中的 `encryption` 指定是否启用 AES-GCM 记录加密，`compression` 指定是否允许尝试 LZ4，`max_plain_bytes` 限制序列化后、压缩前的 `GameData` 字节数。`heartbeat_interval_ms`、`heartbeat_timeout_ms`、`reconnect_timeout_ms` 分别指定心跳间隔、两端收包超时和断线恢复期限，单位均为毫秒。客户端在认证或恢复前检查心跳间隔大于 0、收包超时大于心跳间隔。恢复期限为 0 时禁用重连。
+`ServerHello` 中的 `encryption` 指定是否启用 AES-GCM 记录加密，`compression` 指定是否允许尝试 LZ4，`max_plain_bytes` 限制压缩前单条 APP 的载荷字节数，不含帧头。`heartbeat_interval_ms`、`heartbeat_timeout_ms`、`reconnect_timeout_ms` 分别指定心跳间隔、两端收包超时和断线恢复期限，单位均为毫秒。客户端在认证或恢复前检查心跳间隔大于 0、收包超时大于心跳间隔。恢复期限为 0 时禁用重连。
 
 启用记录加密时，服务端用 Ed25519 对通信参数、本次随机数和 RSA 换钥公钥签名。客户端用预置公钥验证签名。`KeyReq` 的 OAEP 标签和 `KeyAck` 的 GCM 附加认证数据按协议定义使用原始帧，包含帧头，排除传输层封装。服务端写完 `KeyAck` 后切换到加密通道，客户端验证它后才能发送加密的 `SessionAuth` 或 `SessionResume`。未启用记录加密时，客户端检查 Hello 后直接进入会话阶段。加密策略不匹配时关闭连接。
 
@@ -573,11 +572,12 @@ TCP、WS 和 WSS 的客户端在收到 Hello 前无需写入。所有握手帧�
 ### 7.3 发送与确认
 
 ```text
-Send(GameData)
-    检查序列化大小，编码 Protobuf
+Send(msgID uint16, payload []byte) error
+    若 len(payload) > MaxPlain，返回 ErrTooLarge，不消耗序号
+    复制 payload，允许空载荷
     持有会话锁
         拒绝已关闭的会话
-        取下一个 Seq 和当前接收 ACK，构造 APP
+        取下一个 Seq 和当前接收 ACK，以 msgID 和载荷副本构造 APP
         将同一个包放入 SendBuffer 和 sendCh
         任一容器已满，关闭会话并返回错误
         记录一次 APP 入队
@@ -587,7 +587,9 @@ Send(GameData)
 
 ### 7.4 收包和回调
 
-`HandlePacket` 持锁校验连接身份、刷新收包时间并处理累计 ACK。收到 APP 时，先校验连续序号，再通过 `MessageFactory.New` 分配对应消息并解码。解码成功后记录接收计数，在锁外执行 `OnMessage`，由调用端分发 `OnGameData`。
+`HandlePacket` 持锁校验连接身份、刷新收包时间并处理累计 ACK。收到 APP 时，先检查解压后的载荷大小，再校验连续序号并推进接收进度。校验通过后增加接收计数，释放会话锁，调用 `OnMessage` 注册的 `func(session.Session, uint16, []byte)`，传入当前会话、帧头消息号和原始载荷。
+
+服务端收到 APP 时若没有注册回调，会返回协议错误并关闭会话。客户端未注册时仍推进接收进度。两端都将业务消息号和载荷格式的校验交给应用。
 
 客户端主动发心跳，服务端回显客户端时间戳并附上服务端时间。两者都附带最新接收位置。收到纯 ACK 后无需回包。服务端在数据阶段收到 SESSION 包会终止会话，客户端可以接收 `SESSION_KICKOUT`。
 
@@ -635,7 +637,7 @@ Send(GameData)
 
 ### 8.1 先看单个方向能保留多久
 
-令 `W` 是未确认缓冲区容量 1,000，`n₀` 和 `b₀` 是开始时未确认的条数与字节数。`r` 是每秒新接受的可靠 APP 条数，`v` 是每秒对应的序列化字节数。假设这段时间内没有任何新 ACK。
+令 `W` 是未确认缓冲区容量 1,000，`n₀` 和 `b₀` 是开始时未确认的条数与字节数。`r` 是每秒新接受的可靠 APP 条数，`v` 是每秒对应的原始业务载荷字节数。假设这段时间内没有任何新 ACK。
 
 ```text
 T 秒内需要的条数       n₀ + ceil(r × T)
@@ -646,7 +648,7 @@ T 秒内需要的载荷字节   b₀ + v × T
 
 发送窗口按条数限容，字节数用于估算内存。消息速率为 0 时窗口不会增长。实际到达有突发和大包，还要给短时峰值、断线检测、拨号、重放和下一次 ACK 到达留余量。`T` 应从**最后一次推进确认后**开始算，通常早于服务端把状态改成 `Disconnected` 的时刻。上行和下行分别计算。
 
-沿用第 6 节下行 6 条未确认，假设持续产生 20 条可靠推送/秒，每条序列化后 512 字节，窗口为 1,000 条。仅看下行，忽略其他开销。
+沿用第 6 节下行 6 条未确认，假设持续产生 20 条可靠推送/秒，每条业务载荷 512 字节，窗口为 1,000 条。仅看下行，忽略其他开销。
 
 | 无新确认的时长 | 若全部保留所需条数 | 所需原始载荷 | 按现有窗口能否容纳 |
 | ---: | ---: | ---: | --- |
@@ -675,21 +677,21 @@ T 秒内需要的载荷字节   b₀ + v × T
 | 过时即无效的提示 | 动画提示、短期特效 | 过期则在进入可靠序列前丢弃，或在独立通道传输 | 不能在同一严格连续序列中任意跳号 |
 | 控制消息 | 心跳、踢出 | 心跳响应按序排队，最终通知有截止时间 | 不消耗 APP 序号，整帧写入仍需串行 |
 
-当前 csNet 的所有 APP 共用同一可靠序列。若新项目要删掉积压位置更新，必须在分配 Seq **之前**合并，或设计单独的流和版本。如果已经发号的 S104 被直接丢掉，接收方下一次读到 S105 就会报告协议错误。
+每个方向的所有 APP 共用同一可靠序列，切换 `MsgID` 时序号继续递增。若新项目要删掉积压位置更新，必须在分配 Seq **之前**合并，或设计单独的流和版本。如果已经发号的 S104 被直接丢掉，接收方下一次读到 S105 就会报告协议错误。
 
 ## 9 业务与部署
 
 ### 9.1 Gate 如何使用 Session
 
-在本仓库，网络层认证得到可信 `userID`，业务 `Login` 决定 Game 和角色。以下是现有使用方式，也是拆分网络服务时需要保留的行为。
+以下以网关为例。网络层认证得到可信 `userID`，业务 `Login` 决定 Game 和角色。消息号、方向和相应的载荷格式由业务协议约定。
 
 | 时点 | 网络层事件 | Gate 的动作 |
 | --- | --- | --- |
 | 新认证 | `OnSessionNew` | 登记用户与当前 Session。此时可以还没有角色 |
-| 客户端发业务包 | `OnGameData` | 复验当前 `sessionID`，只根据共享业务协议的类型和 C2S 方向校验。合法 payload 原样转发，非法类型走协议错误踢出 |
+| 客户端发业务包 | `OnMessage` | 复验当前 `sessionID`，按共享业务协议校验 `msgID` 和 C2S 方向。合法消息号和载荷原样转发，非法类型走协议错误踢出 |
 | 还没有绑定 Game | 消息进入 Gate | 从 `server.game_ids` 轮询选择完整 Game ID。Gate 自身 `server.id` 作为 Gate ID 随请求传递 |
 | Game 调用 `BindUser` | 网络会话身份不变 | 通过 Gate ID 定位 Gate。先建新 `role_id` 订阅，再提交 `server_id / role_id` 和反向索引，最后取消旧订阅 |
-| 绑定后继续通信 | 同一 Session | 上行按绑定的 Game ID 定向。下行按 `role_id` 找回当前 Session 后 `Send` |
+| 绑定后继续通信 | 同一 Session | 上行按绑定的 Game ID 定向。下行按 `role_id` 找回当前 Session 后调用 `Send(msgID, payload)` |
 | 暂时掉线 | `Disconnected` | 保留 Game 绑定与角色订阅，已绑定用户继续 Tick，角色推送仍可进入可靠历史 |
 | 成功恢复 | 同一 Session 换 Conn | 不重新建 Session，不要求额外 Login，按原绑定继续收发 |
 | 最终销毁 | `OnSessionDestroyed` | 确认仍为当前 `sessionID` 才清理。已绑定时尽力发布一次 Logout 并取消角色订阅，避免旧事件误删新状态 |
@@ -709,7 +711,7 @@ T 秒内需要的载荷字节   b₀ + v × T
 3. **连续增量**。业务状态另有 `version`。客户端缺失前置版本时先拉快照，再从快照版本之后接收增量。全新会话从 1 重新发号，业务版本可以继续增长。
 4. **恢复失败**。先停止消费旧会话的回调，重新认证、登录和绑定，再同步快照、查询结果未知的操作。不要把旧发送历史无条件搬进新 Session。
 
-这些机制是业务设计选项。当前 `GameData` 只有类型和字节载荷，没有通用的业务请求号或结果账本。
+这些机制是业务设计选项。`MsgID` 标识消息类型，同一类型的多个请求共用一个编号。应用可在载荷中携带 `requestID` 关联请求与响应。
 
 ### 9.3 不同产品需求如何改变方案
 
@@ -726,7 +728,7 @@ T 秒内需要的载荷字节   b₀ + v × T
 
 ### 9.4 日志和指标怎样回答故障问题
 
-当前统计的 `sendPkts` 在正常 APP 入队后增加，`recvPkts` 在 APP 外层解码后、业务回调前增加。同步重放不走普通发送计数。`lost` 是读包错误数，可能包括格式错误或主动关闭造成的读失败。`Total` 是当前索引对象数，可能含恢复中和待清理终态。重复登录直接从 Server 通知销毁，绕过 Manager 的 `destroyed` 计数路径。
+`Server.Stats().Sent` 在正常 APP 入队后增加，`Received` 在载荷大小和连续序号校验通过后、业务回调前增加。同步重放不会再次增加 `Sent`。应用可以按 `MsgID` 分别统计消息解码失败和业务处理结果。
 
 | 线上现象 | 推荐观察 | 可以区分的情况 |
 | --- | --- | --- |
@@ -740,9 +742,11 @@ T 秒内需要的载荷字节   b₀ + v × T
 
 ## 10 实验与验收清单
 
-### 10.1 当前实现的核对结果
+### 10.1 we-net 字节向量与 csNet 历史实验
 
-以下命令在 `csNet/` 目录执行，使用 Go 1.24.10、darwin/arm64。验证范围是网络库相关包。本文没有修改运行代码，也没有把测试失败改成成功预期。
+在 we-net 根目录执行 `go test ./internal/codec -run '^TestDesignVectors$'` 可核对第 4.5 节的三组帧。Login、GetRoleInfo、恢复成功应答的完整帧长依次为 **27、16、20 字节**。跨传输的回显测试见 [TestHandshakeOnAllTransports](../server/handshake_test.go)，断线恢复用例见 [TestAutomaticResume](../client/client_test.go)。
+
+以下为 csNet 的历史实验。命令在 `csNet/` 目录执行，使用 Go 1.24.10、darwin/arm64。验证范围是网络库相关包。本文没有修改运行代码，也没有把测试失败改成成功预期。
 
 ```bash
 go test -count=1 ./internal/codec ./internal/reliable ./internal/session ./internal/server ./internal/client
@@ -760,7 +764,6 @@ go test -race -count=1 -run '^TestNewServerAcceptsPartialConfig$' ./serverimpl
 
 | 实验 | 操作 | 结果 |
 | --- | --- | --- |
-| 字节向量 | 用第 4 节三组消息编码，比较十六进制，再交给 `ReadPacket` | 三组分别为 31、18、20 字节，字段往返一致 |
 | 两端窗口 | 分别压入 1…46 与 1…106，累计确认 40 与 100，逐一尝试 39…47 与 99…107 | 可接续区间分别为 40…46 和 100…106。报告 42 和 103 后保留 C43…C46 与 S104…S106 |
 | 旧连接迟到的 EOF | 用通道卡住 `readLoop(A)` 的 `Read`，调用 `Disconnect`，空窗口下在 B 完成 Session 接管，确认 B 活跃后才让 A 返回 EOF | 三轮均观察到 B 被关、Session 再次断线。`readLoop` 当前直接调用不带连接身份的 `Disconnect` |
 | 最终通知 | 用 `net.Pipe` 建立读写对，读取端等待第一帧，另一端调用 `Session.Kickout` | 三轮均为 `Kickout` 返回 `nil`，对端读到 EOF。当前实现把写截止时间设为当前时刻，且忽略写错误。此实验使用内存管道 |
@@ -786,6 +789,8 @@ go test -race -count=1 -run '^TestNewServerAcceptsPartialConfig$' ./serverimpl
 | C1 | 第 4 节向量逐字节读、连续两帧拼接读，Writer 短写或零进展 | 帧边界准确，零进展返回错误，后续包不插入半帧 |
 | C2 | Length 取 11、12、65,536、65,537，原始载荷取 65,524、65,525 | 上下限清晰，超长拒绝发生在分配大块内存或发号之前 |
 | C3 | 保留位、压缩控制帧、解压声明超界、损坏块、实际长度不符 | 拒绝非法输入，压缩关闭的一端仍可接收合法压缩 APP |
+| C4 | 消息号取 `0`、`0x1234` 和 `65535`，分别发送空载荷、任意二进制和恰好达到 `MaxPlain` 的载荷 | 双向回调收到原消息号和载荷，控制消息仍按各自类型校验 |
+| C5 | 在线和断线时调用 `Send`，返回后改写原切片 | 首发和补发均保留入队时的业务字节和消息号 |
 | R1 | 接收重复、跳号、0、跨最大号回绕 | 只接受紧邻后继，拒绝时接收进度不变 |
 | R2 | 重复 ACK、旧 ACK、超前 ACK、从未发送、历史已全部释放 | 确认不倒退，窗口不误删，普通确认和恢复校验各自正确 |
 | R3 | 第 6 节两次断线，另测响应后只收到半帧 | 新连接第一帧是恢复响应。每端只补缺失的完整后缀 |
@@ -801,7 +806,7 @@ go test -race -count=1 -run '^TestNewServerAcceptsPartialConfig$' ./serverimpl
 
 ### 10.3 建议实施顺序
 
-1. **先跑通一条有序流。** 只接一个传输适配器，固定三组字节向量，跑通认证、同一连接的收发和有界关闭。验收 S1、S3、C1 至 C3。
+1. **先跑通一条有序流。** 只接一个传输适配器，固定三组字节向量，跑通认证、同一连接的收发和有界关闭。验收 S1、S3、C1 至 C5。
 2. **把两端窗口做成可单测的状态。** 不依赖 socket，验证连续发号、累计确认、回绕、历史不足、背压和队列排空。验收 R1、R2、B2、B3。
 3. **接入换连接和双向恢复。** 引入代次、候选身份和唯一写入者。用可控连接测试断线、顶号、重放失败、再次断线和停机。验收 S2、S4、L1 至 L4、R3 至 R5。
 4. **连接业务与部署。** 确定临时离线、主动退出、原实例路由、重新认证、状态快照和幂等结果。验收 G1、G2。

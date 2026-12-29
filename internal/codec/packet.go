@@ -85,7 +85,7 @@ func (p *Packet) Validate() error {
 	}
 	switch p.Type {
 	case proto.PacketType_PACKET_APP:
-		if p.Seq != 0 && p.MsgID == uint16(proto.AppMsgID_APP_GAME_DATA) {
+		if p.Seq != 0 {
 			return nil
 		}
 	case proto.PacketType_PACKET_ACK:

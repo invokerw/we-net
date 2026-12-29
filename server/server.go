@@ -10,7 +10,6 @@ import (
 	"github.com/invokerw/we-net/internal/codec"
 	"github.com/invokerw/we-net/internal/protocol"
 	intsession "github.com/invokerw/we-net/internal/session"
-	pb "github.com/invokerw/we-net/proto"
 	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 	"github.com/invokerw/we-net/transport/drivers"
@@ -40,7 +39,7 @@ type Server struct {
 	workers   sync.WaitGroup
 	slots     chan struct{}
 
-	onGameData         func(session.Session, *pb.GameData)
+	onMessage          func(session.Session, uint16, []byte)
 	onSessionNew       func(session.Session)
 	onSessionDestroyed func(session.Session)
 
@@ -75,7 +74,7 @@ func New(listen []string, opts ...Option) (*Server, error) {
 		return nil, errors.New("server: encrypted message limit exceeded")
 	}
 	s.slots = make(chan struct{}, limits.Handshakes)
-	s.manager = intsession.NewManager(codec.NewMessageFactory(), &intsession.ManagerConfig{
+	s.manager = intsession.NewManager(&intsession.ManagerConfig{
 		ReconnectTimeout:  limits.ReconnectTimeout,
 		HeartbeatTimeout:  limits.HeartbeatTimeout,
 		HeartbeatInterval: limits.HeartbeatInterval,

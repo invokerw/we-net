@@ -25,7 +25,7 @@ const (
 type PacketType int32
 
 const (
-	PacketType_PACKET_APP       PacketType = 0
+	PacketType_PACKET_APP       PacketType = 0 // MsgID 为应用定义的业务消息号，载荷为业务字节，可为空
 	PacketType_PACKET_ACK       PacketType = 1 // 仅使用帧头 Ack，MsgID 为 0，消息体为空
 	PacketType_PACKET_HEARTBEAT PacketType = 2
 	PacketType_PACKET_SESSION   PacketType = 3
@@ -77,49 +77,6 @@ func (PacketType) EnumDescriptor() ([]byte, []int) {
 	return file_proto_message_proto_rawDescGZIP(), []int{0}
 }
 
-type AppMsgID int32
-
-const (
-	AppMsgID_APP_GAME_DATA AppMsgID = 0
-)
-
-// Enum value maps for AppMsgID.
-var (
-	AppMsgID_name = map[int32]string{
-		0: "APP_GAME_DATA",
-	}
-	AppMsgID_value = map[string]int32{
-		"APP_GAME_DATA": 0,
-	}
-)
-
-func (x AppMsgID) Enum() *AppMsgID {
-	p := new(AppMsgID)
-	*p = x
-	return p
-}
-
-func (x AppMsgID) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (AppMsgID) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_message_proto_enumTypes[1].Descriptor()
-}
-
-func (AppMsgID) Type() protoreflect.EnumType {
-	return &file_proto_message_proto_enumTypes[1]
-}
-
-func (x AppMsgID) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use AppMsgID.Descriptor instead.
-func (AppMsgID) EnumDescriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{1}
-}
-
 type HeartbeatMsgId int32
 
 const (
@@ -150,11 +107,11 @@ func (x HeartbeatMsgId) String() string {
 }
 
 func (HeartbeatMsgId) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_message_proto_enumTypes[2].Descriptor()
+	return file_proto_message_proto_enumTypes[1].Descriptor()
 }
 
 func (HeartbeatMsgId) Type() protoreflect.EnumType {
-	return &file_proto_message_proto_enumTypes[2]
+	return &file_proto_message_proto_enumTypes[1]
 }
 
 func (x HeartbeatMsgId) Number() protoreflect.EnumNumber {
@@ -163,7 +120,7 @@ func (x HeartbeatMsgId) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use HeartbeatMsgId.Descriptor instead.
 func (HeartbeatMsgId) EnumDescriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{2}
+	return file_proto_message_proto_rawDescGZIP(), []int{1}
 }
 
 // 每次接入或重拨先完成链路握手，再发送 SESSION_AUTH 或 SESSION_RESUME。
@@ -203,11 +160,11 @@ func (x HandshakeMsgId) String() string {
 }
 
 func (HandshakeMsgId) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_message_proto_enumTypes[3].Descriptor()
+	return file_proto_message_proto_enumTypes[2].Descriptor()
 }
 
 func (HandshakeMsgId) Type() protoreflect.EnumType {
-	return &file_proto_message_proto_enumTypes[3]
+	return &file_proto_message_proto_enumTypes[2]
 }
 
 func (x HandshakeMsgId) Number() protoreflect.EnumNumber {
@@ -216,7 +173,7 @@ func (x HandshakeMsgId) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use HandshakeMsgId.Descriptor instead.
 func (HandshakeMsgId) EnumDescriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{3}
+	return file_proto_message_proto_rawDescGZIP(), []int{2}
 }
 
 type EncryptionType int32
@@ -249,11 +206,11 @@ func (x EncryptionType) String() string {
 }
 
 func (EncryptionType) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_message_proto_enumTypes[4].Descriptor()
+	return file_proto_message_proto_enumTypes[3].Descriptor()
 }
 
 func (EncryptionType) Type() protoreflect.EnumType {
-	return &file_proto_message_proto_enumTypes[4]
+	return &file_proto_message_proto_enumTypes[3]
 }
 
 func (x EncryptionType) Number() protoreflect.EnumNumber {
@@ -262,7 +219,7 @@ func (x EncryptionType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use EncryptionType.Descriptor instead.
 func (EncryptionType) EnumDescriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{4}
+	return file_proto_message_proto_rawDescGZIP(), []int{3}
 }
 
 type CompressionType int32
@@ -295,11 +252,11 @@ func (x CompressionType) String() string {
 }
 
 func (CompressionType) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_message_proto_enumTypes[5].Descriptor()
+	return file_proto_message_proto_enumTypes[4].Descriptor()
 }
 
 func (CompressionType) Type() protoreflect.EnumType {
-	return &file_proto_message_proto_enumTypes[5]
+	return &file_proto_message_proto_enumTypes[4]
 }
 
 func (x CompressionType) Number() protoreflect.EnumNumber {
@@ -308,7 +265,7 @@ func (x CompressionType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use CompressionType.Descriptor instead.
 func (CompressionType) EnumDescriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{5}
+	return file_proto_message_proto_rawDescGZIP(), []int{4}
 }
 
 type SessionMsgId int32
@@ -350,11 +307,11 @@ func (x SessionMsgId) String() string {
 }
 
 func (SessionMsgId) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_message_proto_enumTypes[6].Descriptor()
+	return file_proto_message_proto_enumTypes[5].Descriptor()
 }
 
 func (SessionMsgId) Type() protoreflect.EnumType {
-	return &file_proto_message_proto_enumTypes[6]
+	return &file_proto_message_proto_enumTypes[5]
 }
 
 func (x SessionMsgId) Number() protoreflect.EnumNumber {
@@ -363,7 +320,7 @@ func (x SessionMsgId) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SessionMsgId.Descriptor instead.
 func (SessionMsgId) EnumDescriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{6}
+	return file_proto_message_proto_rawDescGZIP(), []int{5}
 }
 
 type KickoutReason int32
@@ -408,11 +365,11 @@ func (x KickoutReason) String() string {
 }
 
 func (KickoutReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_message_proto_enumTypes[7].Descriptor()
+	return file_proto_message_proto_enumTypes[6].Descriptor()
 }
 
 func (KickoutReason) Type() protoreflect.EnumType {
-	return &file_proto_message_proto_enumTypes[7]
+	return &file_proto_message_proto_enumTypes[6]
 }
 
 func (x KickoutReason) Number() protoreflect.EnumNumber {
@@ -421,60 +378,7 @@ func (x KickoutReason) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use KickoutReason.Descriptor instead.
 func (KickoutReason) EnumDescriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{7}
-}
-
-// 双向业务消息。应用按 data_type 定义和解析 payload。
-type GameData struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	DataType      int32                  `protobuf:"varint,1,opt,name=data_type,json=dataType,proto3" json:"data_type,omitempty"`
-	Payload       []byte                 `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *GameData) Reset() {
-	*x = GameData{}
-	mi := &file_proto_message_proto_msgTypes[0]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *GameData) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*GameData) ProtoMessage() {}
-
-func (x *GameData) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[0]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use GameData.ProtoReflect.Descriptor instead.
-func (*GameData) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{0}
-}
-
-func (x *GameData) GetDataType() int32 {
-	if x != nil {
-		return x.DataType
-	}
-	return 0
-}
-
-func (x *GameData) GetPayload() []byte {
-	if x != nil {
-		return x.Payload
-	}
-	return nil
+	return file_proto_message_proto_rawDescGZIP(), []int{6}
 }
 
 // 心跳时间使用 Unix 毫秒，两个方向的累计确认都放在帧头 Ack 中。
@@ -487,7 +391,7 @@ type HeartbeatReq struct {
 
 func (x *HeartbeatReq) Reset() {
 	*x = HeartbeatReq{}
-	mi := &file_proto_message_proto_msgTypes[1]
+	mi := &file_proto_message_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -499,7 +403,7 @@ func (x *HeartbeatReq) String() string {
 func (*HeartbeatReq) ProtoMessage() {}
 
 func (x *HeartbeatReq) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[1]
+	mi := &file_proto_message_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -512,7 +416,7 @@ func (x *HeartbeatReq) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatReq.ProtoReflect.Descriptor instead.
 func (*HeartbeatReq) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{1}
+	return file_proto_message_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *HeartbeatReq) GetClientTimeMs() int64 {
@@ -532,7 +436,7 @@ type HeartbeatResp struct {
 
 func (x *HeartbeatResp) Reset() {
 	*x = HeartbeatResp{}
-	mi := &file_proto_message_proto_msgTypes[2]
+	mi := &file_proto_message_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -544,7 +448,7 @@ func (x *HeartbeatResp) String() string {
 func (*HeartbeatResp) ProtoMessage() {}
 
 func (x *HeartbeatResp) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[2]
+	mi := &file_proto_message_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -557,7 +461,7 @@ func (x *HeartbeatResp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatResp.ProtoReflect.Descriptor instead.
 func (*HeartbeatResp) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{2}
+	return file_proto_message_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *HeartbeatResp) GetClientTimeMs() int64 {
@@ -585,7 +489,7 @@ type HandshakeStart struct {
 
 func (x *HandshakeStart) Reset() {
 	*x = HandshakeStart{}
-	mi := &file_proto_message_proto_msgTypes[3]
+	mi := &file_proto_message_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -597,7 +501,7 @@ func (x *HandshakeStart) String() string {
 func (*HandshakeStart) ProtoMessage() {}
 
 func (x *HandshakeStart) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[3]
+	mi := &file_proto_message_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -610,7 +514,7 @@ func (x *HandshakeStart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HandshakeStart.ProtoReflect.Descriptor instead.
 func (*HandshakeStart) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{3}
+	return file_proto_message_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *HandshakeStart) GetPadding() []byte {
@@ -624,7 +528,7 @@ type ServerHello struct {
 	state               protoimpl.MessageState `protogen:"open.v1"`
 	Encryption          EncryptionType         `protobuf:"varint,1,opt,name=encryption,proto3,enum=wenet.EncryptionType" json:"encryption,omitempty"`
 	Compression         CompressionType        `protobuf:"varint,2,opt,name=compression,proto3,enum=wenet.CompressionType" json:"compression,omitempty"`
-	MaxPlainBytes       uint32                 `protobuf:"varint,3,opt,name=max_plain_bytes,json=maxPlainBytes,proto3" json:"max_plain_bytes,omitempty"`                   // 序列化后、压缩前的整条 GameData 上限
+	MaxPlainBytes       uint32                 `protobuf:"varint,3,opt,name=max_plain_bytes,json=maxPlainBytes,proto3" json:"max_plain_bytes,omitempty"`                   // 压缩前的单条 APP 载荷字节数上限，不含帧头
 	KeyExchange         *KeyExchangeInfo       `protobuf:"bytes,4,opt,name=key_exchange,json=keyExchange,proto3" json:"key_exchange,omitempty"`                            // ENCRYPTION_AES_GCM 时必填，明文时禁止携带
 	HeartbeatIntervalMs uint32                 `protobuf:"varint,5,opt,name=heartbeat_interval_ms,json=heartbeatIntervalMs,proto3" json:"heartbeat_interval_ms,omitempty"` // 客户端发送心跳的间隔，必须大于 0
 	HeartbeatTimeoutMs  uint32                 `protobuf:"varint,6,opt,name=heartbeat_timeout_ms,json=heartbeatTimeoutMs,proto3" json:"heartbeat_timeout_ms,omitempty"`    // 两端收包超时，必须大于心跳间隔
@@ -635,7 +539,7 @@ type ServerHello struct {
 
 func (x *ServerHello) Reset() {
 	*x = ServerHello{}
-	mi := &file_proto_message_proto_msgTypes[4]
+	mi := &file_proto_message_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -647,7 +551,7 @@ func (x *ServerHello) String() string {
 func (*ServerHello) ProtoMessage() {}
 
 func (x *ServerHello) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[4]
+	mi := &file_proto_message_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -660,7 +564,7 @@ func (x *ServerHello) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServerHello.ProtoReflect.Descriptor instead.
 func (*ServerHello) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{4}
+	return file_proto_message_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *ServerHello) GetEncryption() EncryptionType {
@@ -726,7 +630,7 @@ type KeyExchangeInfo struct {
 
 func (x *KeyExchangeInfo) Reset() {
 	*x = KeyExchangeInfo{}
-	mi := &file_proto_message_proto_msgTypes[5]
+	mi := &file_proto_message_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -738,7 +642,7 @@ func (x *KeyExchangeInfo) String() string {
 func (*KeyExchangeInfo) ProtoMessage() {}
 
 func (x *KeyExchangeInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[5]
+	mi := &file_proto_message_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -751,7 +655,7 @@ func (x *KeyExchangeInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KeyExchangeInfo.ProtoReflect.Descriptor instead.
 func (*KeyExchangeInfo) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{5}
+	return file_proto_message_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *KeyExchangeInfo) GetServerRandom() []byte {
@@ -785,7 +689,7 @@ type KeyReq struct {
 
 func (x *KeyReq) Reset() {
 	*x = KeyReq{}
-	mi := &file_proto_message_proto_msgTypes[6]
+	mi := &file_proto_message_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -797,7 +701,7 @@ func (x *KeyReq) String() string {
 func (*KeyReq) ProtoMessage() {}
 
 func (x *KeyReq) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[6]
+	mi := &file_proto_message_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -810,7 +714,7 @@ func (x *KeyReq) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KeyReq.ProtoReflect.Descriptor instead.
 func (*KeyReq) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{6}
+	return file_proto_message_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *KeyReq) GetWrappedClientKey() []byte {
@@ -830,7 +734,7 @@ type KeyAck struct {
 
 func (x *KeyAck) Reset() {
 	*x = KeyAck{}
-	mi := &file_proto_message_proto_msgTypes[7]
+	mi := &file_proto_message_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -842,7 +746,7 @@ func (x *KeyAck) String() string {
 func (*KeyAck) ProtoMessage() {}
 
 func (x *KeyAck) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[7]
+	mi := &file_proto_message_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -855,7 +759,7 @@ func (x *KeyAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KeyAck.ProtoReflect.Descriptor instead.
 func (*KeyAck) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{7}
+	return file_proto_message_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *KeyAck) GetNonce() []byte {
@@ -885,7 +789,7 @@ type SessionAuth struct {
 
 func (x *SessionAuth) Reset() {
 	*x = SessionAuth{}
-	mi := &file_proto_message_proto_msgTypes[8]
+	mi := &file_proto_message_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -897,7 +801,7 @@ func (x *SessionAuth) String() string {
 func (*SessionAuth) ProtoMessage() {}
 
 func (x *SessionAuth) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[8]
+	mi := &file_proto_message_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -910,7 +814,7 @@ func (x *SessionAuth) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionAuth.ProtoReflect.Descriptor instead.
 func (*SessionAuth) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{8}
+	return file_proto_message_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *SessionAuth) GetMethod() string {
@@ -955,7 +859,7 @@ type SessionAuthAck struct {
 
 func (x *SessionAuthAck) Reset() {
 	*x = SessionAuthAck{}
-	mi := &file_proto_message_proto_msgTypes[9]
+	mi := &file_proto_message_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -967,7 +871,7 @@ func (x *SessionAuthAck) String() string {
 func (*SessionAuthAck) ProtoMessage() {}
 
 func (x *SessionAuthAck) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[9]
+	mi := &file_proto_message_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -980,7 +884,7 @@ func (x *SessionAuthAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionAuthAck.ProtoReflect.Descriptor instead.
 func (*SessionAuthAck) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{9}
+	return file_proto_message_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *SessionAuthAck) GetSuccess() bool {
@@ -1022,7 +926,7 @@ type SessionResume struct {
 
 func (x *SessionResume) Reset() {
 	*x = SessionResume{}
-	mi := &file_proto_message_proto_msgTypes[10]
+	mi := &file_proto_message_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1034,7 +938,7 @@ func (x *SessionResume) String() string {
 func (*SessionResume) ProtoMessage() {}
 
 func (x *SessionResume) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[10]
+	mi := &file_proto_message_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1047,7 +951,7 @@ func (x *SessionResume) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionResume.ProtoReflect.Descriptor instead.
 func (*SessionResume) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{10}
+	return file_proto_message_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *SessionResume) GetSessionToken() []byte {
@@ -1078,7 +982,7 @@ type SessionResumeAck struct {
 
 func (x *SessionResumeAck) Reset() {
 	*x = SessionResumeAck{}
-	mi := &file_proto_message_proto_msgTypes[11]
+	mi := &file_proto_message_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1090,7 +994,7 @@ func (x *SessionResumeAck) String() string {
 func (*SessionResumeAck) ProtoMessage() {}
 
 func (x *SessionResumeAck) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[11]
+	mi := &file_proto_message_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1103,7 +1007,7 @@ func (x *SessionResumeAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionResumeAck.ProtoReflect.Descriptor instead.
 func (*SessionResumeAck) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{11}
+	return file_proto_message_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *SessionResumeAck) GetSuccess() bool {
@@ -1137,7 +1041,7 @@ type KickoutNotify struct {
 
 func (x *KickoutNotify) Reset() {
 	*x = KickoutNotify{}
-	mi := &file_proto_message_proto_msgTypes[12]
+	mi := &file_proto_message_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1149,7 +1053,7 @@ func (x *KickoutNotify) String() string {
 func (*KickoutNotify) ProtoMessage() {}
 
 func (x *KickoutNotify) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_message_proto_msgTypes[12]
+	mi := &file_proto_message_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1162,7 +1066,7 @@ func (x *KickoutNotify) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KickoutNotify.ProtoReflect.Descriptor instead.
 func (*KickoutNotify) Descriptor() ([]byte, []int) {
-	return file_proto_message_proto_rawDescGZIP(), []int{12}
+	return file_proto_message_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *KickoutNotify) GetReason() KickoutReason {
@@ -1183,10 +1087,7 @@ var File_proto_message_proto protoreflect.FileDescriptor
 
 const file_proto_message_proto_rawDesc = "" +
 	"\n" +
-	"\x13proto/message.proto\x12\x05wenet\"A\n" +
-	"\bGameData\x12\x1b\n" +
-	"\tdata_type\x18\x01 \x01(\x05R\bdataType\x12\x18\n" +
-	"\apayload\x18\x02 \x01(\fR\apayload\"4\n" +
+	"\x13proto/message.proto\x12\x05wenet\"4\n" +
 	"\fHeartbeatReq\x12$\n" +
 	"\x0eclient_time_ms\x18\x01 \x01(\x03R\fclientTimeMs\"[\n" +
 	"\rHeartbeatResp\x12$\n" +
@@ -1244,9 +1145,7 @@ const file_proto_message_proto_rawDesc = "" +
 	"PACKET_ACK\x10\x01\x12\x14\n" +
 	"\x10PACKET_HEARTBEAT\x10\x02\x12\x12\n" +
 	"\x0ePACKET_SESSION\x10\x03\x12\x14\n" +
-	"\x10PACKET_HANDSHAKE\x10\x04*\x1d\n" +
-	"\bAppMsgID\x12\x11\n" +
-	"\rAPP_GAME_DATA\x10\x00*7\n" +
+	"\x10PACKET_HANDSHAKE\x10\x04*7\n" +
 	"\x0eHeartbeatMsgId\x12\x11\n" +
 	"\rHEARTBEAT_REQ\x10\x00\x12\x12\n" +
 	"\x0eHEARTBEAT_RESP\x10\x01*o\n" +
@@ -1287,38 +1186,36 @@ func file_proto_message_proto_rawDescGZIP() []byte {
 	return file_proto_message_proto_rawDescData
 }
 
-var file_proto_message_proto_enumTypes = make([]protoimpl.EnumInfo, 8)
-var file_proto_message_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_proto_message_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
+var file_proto_message_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_proto_message_proto_goTypes = []any{
 	(PacketType)(0),          // 0: wenet.PacketType
-	(AppMsgID)(0),            // 1: wenet.AppMsgID
-	(HeartbeatMsgId)(0),      // 2: wenet.HeartbeatMsgId
-	(HandshakeMsgId)(0),      // 3: wenet.HandshakeMsgId
-	(EncryptionType)(0),      // 4: wenet.EncryptionType
-	(CompressionType)(0),     // 5: wenet.CompressionType
-	(SessionMsgId)(0),        // 6: wenet.SessionMsgId
-	(KickoutReason)(0),       // 7: wenet.KickoutReason
-	(*GameData)(nil),         // 8: wenet.GameData
-	(*HeartbeatReq)(nil),     // 9: wenet.HeartbeatReq
-	(*HeartbeatResp)(nil),    // 10: wenet.HeartbeatResp
-	(*HandshakeStart)(nil),   // 11: wenet.HandshakeStart
-	(*ServerHello)(nil),      // 12: wenet.ServerHello
-	(*KeyExchangeInfo)(nil),  // 13: wenet.KeyExchangeInfo
-	(*KeyReq)(nil),           // 14: wenet.KeyReq
-	(*KeyAck)(nil),           // 15: wenet.KeyAck
-	(*SessionAuth)(nil),      // 16: wenet.SessionAuth
-	(*SessionAuthAck)(nil),   // 17: wenet.SessionAuthAck
-	(*SessionResume)(nil),    // 18: wenet.SessionResume
-	(*SessionResumeAck)(nil), // 19: wenet.SessionResumeAck
-	(*KickoutNotify)(nil),    // 20: wenet.KickoutNotify
-	nil,                      // 21: wenet.SessionAuth.MetadataEntry
+	(HeartbeatMsgId)(0),      // 1: wenet.HeartbeatMsgId
+	(HandshakeMsgId)(0),      // 2: wenet.HandshakeMsgId
+	(EncryptionType)(0),      // 3: wenet.EncryptionType
+	(CompressionType)(0),     // 4: wenet.CompressionType
+	(SessionMsgId)(0),        // 5: wenet.SessionMsgId
+	(KickoutReason)(0),       // 6: wenet.KickoutReason
+	(*HeartbeatReq)(nil),     // 7: wenet.HeartbeatReq
+	(*HeartbeatResp)(nil),    // 8: wenet.HeartbeatResp
+	(*HandshakeStart)(nil),   // 9: wenet.HandshakeStart
+	(*ServerHello)(nil),      // 10: wenet.ServerHello
+	(*KeyExchangeInfo)(nil),  // 11: wenet.KeyExchangeInfo
+	(*KeyReq)(nil),           // 12: wenet.KeyReq
+	(*KeyAck)(nil),           // 13: wenet.KeyAck
+	(*SessionAuth)(nil),      // 14: wenet.SessionAuth
+	(*SessionAuthAck)(nil),   // 15: wenet.SessionAuthAck
+	(*SessionResume)(nil),    // 16: wenet.SessionResume
+	(*SessionResumeAck)(nil), // 17: wenet.SessionResumeAck
+	(*KickoutNotify)(nil),    // 18: wenet.KickoutNotify
+	nil,                      // 19: wenet.SessionAuth.MetadataEntry
 }
 var file_proto_message_proto_depIdxs = []int32{
-	4,  // 0: wenet.ServerHello.encryption:type_name -> wenet.EncryptionType
-	5,  // 1: wenet.ServerHello.compression:type_name -> wenet.CompressionType
-	13, // 2: wenet.ServerHello.key_exchange:type_name -> wenet.KeyExchangeInfo
-	21, // 3: wenet.SessionAuth.metadata:type_name -> wenet.SessionAuth.MetadataEntry
-	7,  // 4: wenet.KickoutNotify.reason:type_name -> wenet.KickoutReason
+	3,  // 0: wenet.ServerHello.encryption:type_name -> wenet.EncryptionType
+	4,  // 1: wenet.ServerHello.compression:type_name -> wenet.CompressionType
+	11, // 2: wenet.ServerHello.key_exchange:type_name -> wenet.KeyExchangeInfo
+	19, // 3: wenet.SessionAuth.metadata:type_name -> wenet.SessionAuth.MetadataEntry
+	6,  // 4: wenet.KickoutNotify.reason:type_name -> wenet.KickoutReason
 	5,  // [5:5] is the sub-list for method output_type
 	5,  // [5:5] is the sub-list for method input_type
 	5,  // [5:5] is the sub-list for extension type_name
@@ -1336,8 +1233,8 @@ func file_proto_message_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_message_proto_rawDesc), len(file_proto_message_proto_rawDesc)),
-			NumEnums:      8,
-			NumMessages:   14,
+			NumEnums:      7,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

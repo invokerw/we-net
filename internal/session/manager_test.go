@@ -17,7 +17,7 @@ func newManager(t *testing.T) *Manager {
 	}
 	cfg.HeartbeatTimeout, cfg.ReconnectTimeout = 2*time.Second, 3*time.Second
 	cfg.PacketCodec = codec.NewPacketCodec(codec.CompressionConfig{})
-	m := NewManager(codec.NewMessageFactory(), cfg)
+	m := NewManager(cfg)
 	t.Cleanup(m.Close)
 	return m
 }

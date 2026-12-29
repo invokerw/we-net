@@ -123,7 +123,7 @@ func TestCallbacksReleaseHandshakeSlot(t *testing.T) {
 					block()
 				}
 			})
-			srv.OnGameData(func(_ session.Session, msg *pb.GameData) { h.data <- msg })
+			srv.OnMessage(h.onMessage)
 			ep := startServer(t, srv)
 			login := func(user string) session.Session {
 				t.Helper()
@@ -150,24 +150,24 @@ func TestCallbacksReleaseHandshakeSlot(t *testing.T) {
 				alice = login("alice")
 			}
 			wait(t, entered)
-			if err := alice.Send(&pb.GameData{DataType: 1}); err != nil {
+			if err := alice.Send(1, nil); err != nil {
 				t.Fatal(err)
 			}
 			bob := login("bob")
 			if wait(t, h.opened).AuthData() != "bob" {
 				t.Fatal("new session notified before old session destruction finished")
 			}
-			if err := bob.Send(&pb.GameData{DataType: 2}); err != nil {
+			if err := bob.Send(2, nil); err != nil {
 				t.Fatal(err)
 			}
-			if wait(t, h.data).DataType != 2 {
+			if wait(t, h.messages).id != 2 {
 				t.Fatal("received Alice's message before her callback returned")
 			}
 			unblock()
 			if event != "resume" && wait(t, h.opened).AuthData() != "alice" {
 				t.Fatal("missing new session notification")
 			}
-			if wait(t, h.data).DataType != 1 || len(h.opened) != 0 || srv.Stats().Rejected != 0 {
+			if wait(t, h.messages).id != 1 || len(h.opened) != 0 || srv.Stats().Rejected != 0 {
 				t.Fatal("incorrect delivery after unblocking", srv.Stats())
 			}
 		})

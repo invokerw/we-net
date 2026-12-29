@@ -2,7 +2,9 @@
 
 面向游戏的 Go 长连接库。一个逻辑会话可以跨多次 TCP、WebSocket 或 KCP 连接保留身份、业务上下文和双向收发进度。客户端自动重拨原端点，服务端在原进程中恢复该会话。
 
-[Manager](internal/session/manager.go) 在服务端管理会话索引、心跳超时和断线保留期。客户端和服务端使用同一个 [SessionImpl](internal/session/session.go) 收发 `GameData`，保留未确认的消息。[设计文档](docs/design.md) 第 7 节说明实现细节。
+[Manager](internal/session/manager.go) 在服务端管理会话索引、心跳超时和断线保留期。客户端和服务端使用同一个 [SessionImpl](internal/session/session.go) 收发业务消息，保留未确认的消息。[设计文档](docs/design.md) 第 4 节给出帧格式，第 7 节说明实现细节。
+
+每条业务消息占一帧 `PACKET_APP`。帧头的 `MsgID` 直接标识消息类型，`Payload` 携带应用提供的字节。**APP 帧格式与旧版不兼容，客户端和服务端需同步升级。**
 
 ## 运行回显
 
@@ -17,14 +19,14 @@ go run ./cmd/example/echo -endpoint kcp://127.0.0.1:0
 
 ## 建立会话
 
-服务端在 `Start` 前注册回调，客户端在 `Connect` 前注册回调。下面的片段使用 `pb` 作为 `github.com/invokerw/we-net/proto` 的导入别名。完整的错误处理和退出流程见[回显示例](cmd/example/echo/main.go)。
+服务端在 `Start` 前注册回调，客户端在 `Connect` 前注册回调。下面用消息号 `1` 回显文本，`ctx` 由调用方提供并设置超时。完整的错误处理和退出流程见[回显示例](cmd/example/echo/main.go)。
 
 ```go
 srv, err := server.New([]string{"tcp://127.0.0.1:0"})
 if err != nil { return err }
 defer srv.Shutdown(context.Background())
-srv.OnGameData(func(s session.Session, msg *pb.GameData) {
-    if err := s.Send(msg); err != nil {
+srv.OnMessage(func(s session.Session, msgID uint16, payload []byte) {
+    if err := s.Send(msgID, payload); err != nil {
         log.Print(err)
     }
 })
@@ -33,13 +35,23 @@ if err := srv.Start(); err != nil { return err }
 c, err := client.New("tcp://" + srv.ListenAddrs()[0])
 if err != nil { return err }
 defer c.Close(context.Background())
-c.OnGameData(func(_ session.Session, msg *pb.GameData) {
-    log.Print(string(msg.Payload))
+reply := make(chan []byte, 1)
+c.OnMessage(func(_ session.Session, msgID uint16, payload []byte) {
+    if msgID == 1 {
+        reply <- payload
+    }
 })
 s, err := c.Connect(ctx)
 if err != nil { return err }
-if err := s.Send(&pb.GameData{DataType: 1, Payload: []byte("hello")}); err != nil {
+if err := s.Send(1, []byte("hello")); err != nil {
     return err
+}
+select {
+case payload := <-reply:
+    log.Print(string(payload))
+    return nil
+case <-ctx.Done():
+    return ctx.Err()
 }
 ```
 
@@ -49,11 +61,11 @@ if err := s.Send(&pb.GameData{DataType: 1, Payload: []byte("hello")}); err != ni
 
 每次登录或重拨都先完成[链路握手](internal/protocol/handshake.go)。TCP、WS、WSS 由服务端先发 `ServerHello`。KCP 客户端先发带填充的 `HandshakeStart` 触发接入。**握手格式变更时，客户端与服务端需要配套升级。**
 
-`ServerHello` 下发记录加密方式、压缩方式、单条 `GameData` 上限、心跳间隔、收包超时和断线恢复期限。启用记录加密时，客户端先验证服务端签名，再交换 `KeyReq` 和 `KeyAck`，从 `SessionAuth` 或 `SessionResume` 开始加密整帧。双方的加密配置必须匹配，客户端校验失败会关闭连接，不发送登录凭据或恢复令牌。
+`ServerHello` 下发记录加密方式、压缩方式、单条 APP 载荷上限、心跳间隔、收包超时和断线恢复期限。启用记录加密时，客户端先验证服务端签名，再交换 `KeyReq` 和 `KeyAck`，从 `SessionAuth` 或 `SessionResume` 开始加密整帧。双方的加密配置必须匹配，客户端校验失败会关闭连接，不发送登录凭据或恢复令牌。
 
 ### 认证和顶号
 
-默认仅允许空方法的匿名连接。注册 `server.WithAuthenticator(method, fn)` 后，仅已注册的方法可以登录。客户端用 `client.WithAuth(&pb.SessionAuth{Method: method, Payload: ticket})` 传入凭据。
+默认仅允许空方法的匿名连接。注册 `server.WithAuthenticator(method, fn)` 后，仅已注册的方法可以登录。客户端用 `client.WithAuth(&pb.SessionAuth{Method: method, Payload: ticket})` 传入凭据，其中 `pb` 是 `github.com/invokerw/we-net/proto` 的导入别名。
 
 认证器接收带有截止时间的 `context.Context` 和完整的 `SessionAuth`，校验凭据后返回 `*server.AuthResult`。其中 `UserID` 是可信的非空账号标识，仅供服务端索引和处理重复登录，公共 `Session` 接口不提供账号 ID。
 
@@ -69,8 +81,10 @@ if err := s.Send(&pb.GameData{DataType: 1, Payload: []byte("hello")}); err != ni
 
 ### 收发与关闭
 
-- `s.Send(*pb.GameData)` 将序列化后的 APP 放入未确认缓冲区和发送队列。成功仅表示本地接管。累计 ACK 随 APP 或心跳捎带，用于释放已确认的消息。业务处理结果需要应用单独确认。
-- `OnGameData` 在读连接的协程中执行，可以直接调用 `Send`。服务端收到 APP 前须注册该回调。耗时处理会推迟后续读包和心跳。
+应用自行约定 `MsgID`（`0`～`65535`）、消息方向和载荷格式，无需向 we-net 注册消息类型。`nil` 和空切片都表示零字节载荷。例如 `s.Send(11, nil)` 可以发送无参数请求，服务端用 `s.Send(12, responseBytes)` 返回结果。每个方向的所有 APP 共享一组序号。
+
+- `s.Send(msgID, payload)` 复制载荷，将 APP 放入未确认缓冲区和发送队列。返回后可复用原切片。成功仅表示本地接管。累计 ACK 随 APP 或心跳捎带，用于释放已确认的消息。业务处理结果需要应用单独确认。
+- `OnMessage` 在读连接的协程中执行。回调收到会话、消息号和解压后的原始载荷，可直接调用 `Send`。应用按消息号校验、解析或转发载荷。服务端未注册回调时收到 APP 会关闭会话，客户端未注册时会跳过回调。耗时处理会推迟后续读包和心跳。
 - `s.Kickout` 由服务端同步尝试写出通知，然后关闭会话。客户端可以在 `c.OnClose` 中用 `errors.As` 读取 `*session.KickoutError`。
 - `s.Close()` 结束当前会话，关闭 `s.CloseChan()` 并丢弃待发包。服务端在清理循环移除会话时调用 `OnSessionDestroyed`。客户端主动关闭时，服务端仍可能按临时掉线处理。
 - `c.Close(ctx)` 永久关闭客户端并取消重连。`srv.Shutdown(ctx)` 停止接入，取消握手并关闭管理器。两者和 `srv.Wait()` 都需等待相关回调退出，应从回调外调用。
@@ -92,7 +106,7 @@ if err := s.Send(&pb.GameData{DataType: 1, Payload: []byte("hello")}); err != ni
 
 | 参数 | 默认值 | 含义 |
 | --- | ---: | --- |
-| `MaxPlain` | 8 KiB | 序列化后、压缩前的整条 `GameData` 大小 |
+| `MaxPlain` | 8 KiB | 压缩前的单条 APP 载荷字节数上限，按 `len(payload)` 计算，不含帧头 |
 | `HeartbeatInterval` / `HeartbeatTimeout` | 1 秒 / 5 秒 | 客户端请求间隔和两端收包超时 |
 | `ReconnectTimeout` | 300 秒 | 首次断开后的恢复期限，0 禁用恢复 |
 | `HandshakeTimeout` / `Handshakes` | 10 秒 / 256 | 服务端单次握手时限和并发上限 |
@@ -104,9 +118,9 @@ if err := s.Send(&pb.GameData{DataType: 1, Payload: []byte("hello")}); err != ni
 - `Accepted` 统计监听器接收的所有链路，其中因握手名额已满而立即关闭的链路计入 `Rejected`。
 - `AuthSuccesses` 和 `ResumeSuccesses` 分别在登记和恢复提交后增加。已进入认证或恢复流程的失败请求分别计入 `AuthFailures` 或 `ResumeFailures`。
 - `HandshakeTimeouts` 统计超过服务端握手时限的失败尝试。认证或恢复期间超时也会增加对应的失败计数。主动停机取消握手不会增加超时计数。
-- `Kicked` 和 `Destroyed` 统计顶号和销毁。`Sent` 在 APP 入队后增加，`Received` 在解码后增加，心跳和补发不重复计入。
+- `Kicked` 和 `Destroyed` 统计顶号和销毁。`Sent` 在 APP 入队后增加，`Received` 在载荷大小和序号校验通过后、业务回调前增加。心跳和补发不重复计入。
 
-[协议定义](proto/message.proto) 使用 16 字节大端帧头和 Protobuf 消息体。编解码器支持最长 65,524 字节的原始载荷。每个 `transport.Link` 记录携带一帧，受 65,535 字节记录上限约束，明文 `MaxPlain` 最多 65,519 字节，开启记录加密后最多 65,503 字节。TCP 和 KCP 记录另有两字节长度前缀，WS 和 WSS 使用二进制消息。
+所有包共用 [16 字节大端帧头](internal/codec/packet.go)。[握手、心跳和会话控制消息](proto/message.proto) 使用 Protobuf，纯 ACK 只有帧头。APP 直接携带业务字节，可选压缩。编解码器支持最长 65,524 字节的原始载荷。每个 `transport.Link` 记录携带一帧，受 65,535 字节记录上限约束，明文 `MaxPlain` 最多 65,519 字节，开启记录加密后最多 65,503 字节。TCP 和 KCP 记录另有两字节长度前缀，WS 和 WSS 使用二进制消息。
 
 `server.WithCompression(true)` 允许两端对至少 1,024 字节的 APP 尝试 LZ4 块压缩，仅在封装后更小时启用。接收端始终能解压合法的压缩 APP。
 

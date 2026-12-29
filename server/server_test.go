@@ -29,7 +29,7 @@ func serve(t *testing.T, h *observer, opts ...Option) (*Server, string) {
 	}
 	srv.OnSessionNew(func(s session.Session) { h.opened <- s })
 	srv.OnSessionDestroyed(func(s session.Session) { h.closed <- s })
-	srv.OnGameData(func(_ session.Session, data *pb.GameData) { h.data <- data })
+	srv.OnMessage(h.onMessage)
 	return srv, startServer(t, srv)
 }
 
@@ -62,11 +62,20 @@ func wait[T any](t *testing.T, ch <-chan T) T {
 
 type observer struct {
 	opened, closed chan session.Session
-	data           chan *pb.GameData
+	messages       chan message
+}
+
+type message struct {
+	id      uint16
+	payload []byte
+}
+
+func (h *observer) onMessage(_ session.Session, id uint16, payload []byte) {
+	h.messages <- message{id, payload}
 }
 
 func observe() *observer {
-	return &observer{opened: make(chan session.Session, 4), closed: make(chan session.Session, 4), data: make(chan *pb.GameData, 4)}
+	return &observer{opened: make(chan session.Session, 4), closed: make(chan session.Session, 4), messages: make(chan message, 4)}
 }
 
 func waitState(t *testing.T, s session.Session, state session.State) {
@@ -420,7 +429,7 @@ func TestTwoResumesOnWire(t *testing.T) {
 	bad[len(bad)-1] ^= 1
 	resume(0, bad, "RESUME_GONE").Close()
 	packetCodec := codec.NewPacketCodec(codec.CompressionConfig{})
-	app, _ := packetCodec.EncodePacket(codec.NewAppPacket(1, 0, 0, []byte{8, 11}))
+	app, _ := packetCodec.EncodePacket(codec.NewAppPacket(1, 0, 11, nil))
 	if err := link.WriteRecord(ctx, app); err != nil {
 		t.Fatal(err)
 	}
@@ -432,19 +441,19 @@ func TestTwoResumesOnWire(t *testing.T) {
 		t.Fatal(p, err)
 	}
 	for _, i := range []byte{1, 2} {
-		if err := remote.Send(&pb.GameData{Payload: []byte{i}}); err != nil {
+		if err := remote.Send(12, []byte{i}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := uint32(1); i <= 3; i++ {
 		p, err := protocol.Read(ctx, link)
-		if err != nil || p.Seq != i || p.Ack != 1 {
+		if err != nil || p.Seq != i || p.Ack != 1 || p.MsgID != 12 || len(p.Payload) != 1 || p.Payload[0] != byte(i) {
 			t.Fatal(i, p, err)
 		}
 		link.Close()
 		waitState(t, remote, session.StateDisconnected)
 		if i == 1 {
-			if err := remote.Send(&pb.GameData{Payload: []byte{3}}); err != nil {
+			if err := remote.Send(12, []byte{3}); err != nil {
 				t.Fatal(err)
 			}
 			resume(4, auth.SessionToken, "RESUME_HISTORY").Close()
@@ -459,7 +468,10 @@ func TestTwoResumesOnWire(t *testing.T) {
 	if srv.Manager().GetSession(remote.ID()) != nil || srv.Stats().ResumeSuccesses != 2 || len(h.opened) != 0 {
 		t.Fatal(srv.Stats())
 	}
-	if st := srv.Stats(); st.Sent != 3 || st.Received != 1 || st.Destroyed != 1 || wait(t, h.data).DataType != 11 {
+	if m := wait(t, h.messages); m.id != 11 || len(m.payload) != 0 {
+		t.Fatal("unexpected request", m)
+	}
+	if st := srv.Stats(); st.Sent != 3 || st.Received != 1 || st.Destroyed != 1 {
 		t.Fatal("unexpected application counters", st)
 	}
 	resume(3, auth.SessionToken, "RESUME_GONE").Close()

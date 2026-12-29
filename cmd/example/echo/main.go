@@ -19,6 +19,8 @@ import (
 	"github.com/invokerw/we-net/transport"
 )
 
+const echoMsgID uint16 = 1
+
 func main() {
 	if err := run(); err != nil {
 		log.Fatal(err)
@@ -60,8 +62,8 @@ func run() (err error) {
 	if err != nil {
 		return err
 	}
-	srv.OnGameData(func(s session.Session, msg *pb.GameData) {
-		if err := s.Send(msg); err != nil {
+	srv.OnMessage(func(s session.Session, msgID uint16, payload []byte) {
+		if err := s.Send(msgID, payload); err != nil {
 			log.Printf("echo: %v", err)
 		}
 	})
@@ -84,9 +86,12 @@ func run() (err error) {
 	defer shutdown(c.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c.OnGameData(func(_ session.Session, msg *pb.GameData) {
+	c.OnMessage(func(_ session.Session, msgID uint16, payload []byte) {
+		if msgID != echoMsgID {
+			return
+		}
 		select {
-		case replies <- msg.Payload:
+		case replies <- payload:
 		case <-ctx.Done():
 		}
 	})
@@ -94,7 +99,7 @@ func run() (err error) {
 	if err != nil {
 		return err
 	}
-	if err := s.Send(&pb.GameData{Payload: []byte(*message)}); err != nil {
+	if err := s.Send(echoMsgID, []byte(*message)); err != nil {
 		return err
 	}
 	select {
