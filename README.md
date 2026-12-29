@@ -126,6 +126,16 @@ case <-ctx.Done():
 
 认证凭据和恢复令牌需要受保护的链路。公网可使用校验证书的 WSS，通过 `server.WithDriver(ws.NewTLS(ws.WithTLSConfig(cfg)))` 配置服务端证书。记录加密默认关闭，独立于 WSS。启用时双方需配套使用 `server.WithServerKey(privateKey)` 和 `client.WithServerPublicKey(publicKey)`，经可信渠道分发 Ed25519 公钥。
 
+## 性能测试
+
+[基准程序](cmd/benchmark/main.go) 默认在本机分别测试 `transport.Link` 记录回显和 we-net 会话回显，覆盖 TCP、WebSocket 和 KCP。两层使用同样的载荷和并发数，程序输出 Markdown 表格。指标说明、分层实测和 TCP 版本对比见 [Benchmark.md](Benchmark.md)。
+
+```sh
+go run ./cmd/benchmark -layer transport
+go run ./cmd/benchmark -layer we-net
+go run ./cmd/benchmark -layer all -transport tcp -conns 1,32 -size 64,1024,4096 -count 4
+```
+
 ## 验证
 
 ```sh

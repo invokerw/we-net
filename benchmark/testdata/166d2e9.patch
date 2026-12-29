@@ -1,0 +1,25 @@
+--- a/internal/benchmark/wenet.go
++++ b/internal/benchmark/wenet.go
+@@ -9,0 +10 @@
++	pb "github.com/invokerw/we-net/proto"
+@@ -28,2 +29,2 @@
+-	srv.OnMessage(func(s session.Session, id uint16, payload []byte) {
+-		if err := s.Send(id, payload); err != nil {
++	srv.OnGameData(func(s session.Session, msg *pb.GameData) {
++		if err := s.Send(msg); err != nil {
+@@ -64,3 +65,3 @@
+-	c.OnMessage(func(_ session.Session, id uint16, payload []byte) {
+-		if id != 1 {
+-			fail(fmt.Errorf("unexpected echo message ID %d", id))
++	c.OnGameData(func(_ session.Session, msg *pb.GameData) {
++		if msg.DataType != 1 {
++			fail(fmt.Errorf("unexpected echo message ID %d", msg.DataType))
+@@ -70 +71 @@
+-		case replies <- payload:
++		case replies <- msg.Payload:
+@@ -78,0 +80 @@
++	msg := &pb.GameData{DataType: 1}
+@@ -80 +82,2 @@
+-		if err := s.Send(1, data); err != nil {
++		msg.Payload = data
++		if err := s.Send(msg); err != nil {
