@@ -45,8 +45,8 @@ type ManagerConfig struct {
 func DefaultManagerConfig() *ManagerConfig {
 	return &ManagerConfig{
 		ReconnectTimeout:  300 * time.Second,
-		HeartbeatTimeout:  5 * time.Second,
-		HeartbeatInterval: time.Second,
+		HeartbeatTimeout:  15 * time.Second,
+		HeartbeatInterval: 5 * time.Second,
 		MaxPlain:          protocol.MaxPlain,
 	}
 }

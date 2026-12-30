@@ -108,15 +108,16 @@ func (p *Packet) Validate() error {
 	return fmt.Errorf("invalid packet header: type=%d, msgID=%d, seq=%d, ack=%d", p.Type, p.MsgID, p.Seq, p.Ack)
 }
 
-// encode 将包编码为字节
 func (p *Packet) encode() []byte {
-	payloadLen := len(p.Payload)
-	totalLen := HeaderSize + payloadLen - 4 // Length 字段不含自身
+	buf := make([]byte, HeaderSize+len(p.Payload))
+	p.encodeTo(buf)
+	return buf
+}
 
-	buf := make([]byte, HeaderSize+payloadLen)
-
+// encodeTo 写满长度恰好为 HeaderSize + len(p.Payload) 的帧。
+func (p *Packet) encodeTo(buf []byte) {
 	// Length (不含自身4字节)
-	binary.BigEndian.PutUint32(buf[0:4], uint32(totalLen))
+	binary.BigEndian.PutUint32(buf[0:4], uint32(len(buf)-4))
 	// Seq
 	binary.BigEndian.PutUint32(buf[4:8], p.Seq)
 	// Ack
@@ -129,8 +130,6 @@ func (p *Packet) encode() []byte {
 	binary.BigEndian.PutUint16(buf[14:16], p.MsgID)
 	// Payload
 	copy(buf[HeaderSize:], p.Payload)
-
-	return buf
 }
 
 // DecodeFrame 校验帧长和帧头，保留原始载荷，握手阶段可直接拒绝非握手帧。

@@ -330,7 +330,9 @@ Session.sendLoop 取到该任务，获取 Session.mu
 
 ### 4.4 编码、读取、压缩和内存所有权
 
-**写方向**　`EncodePacket` 检查帧头和原始载荷长度，浅复制 Packet，清除副本的压缩位，按配置判断是否压缩，再组装大端帧。会话通过 `WriteRecord` 写出整帧。写入中断时，恢复后从完整逻辑包开始重放。
+**写方向**　编码器检查帧头和原始载荷长度，浅复制 Packet，清除副本的压缩位，按配置判断是否压缩，再组装大端帧。需要保留原始帧的握手使用 `EncodePacket`，调用方拥有返回的字节。会话通过 `WithEncodedPacket` 借用编码缓冲区，等 `WriteRecord` 返回后归还。普通写入和断线补发各自独占一份缓冲区，即使旧连接的写操作还未结束，补发也能独立更新 ACK。写入中断时，恢复后从完整逻辑包开始重放。
+
+编码缓冲区按线上载荷的大小分为 256 B、1 KiB、4 KiB 和 8 KiB 四档，每档另留 16 字节帧头。更大的帧单独分配，用完交给垃圾回收。内置 TCP 通过 `net.Buffers.WriteTo`、KCP 通过 `WriteBuffers` 一起提交两字节记录长度和正文，省去拼接整条记录的临时副本。WS 继续写入一条二进制消息。
 
 **读方向**　`protocol.Read` 读取一条完整记录后调用 `DecodePacket`，核对帧长、校验帧头并按需解压。独立的流式接口 `ReadPacket` 用 `io.ReadFull` 先取 4 字节长度，再读满剩余字节。`WritePacket` 循环处理短写，写入零字节且无错误时返回 `io.ErrShortWrite`。
 
@@ -409,15 +411,15 @@ wirePayload = uint32_be(rawPayloadBytes) | LZ4 Block
 
 ### 5.3 SendBuffer 的五个操作
 
-we-net 沿用 csNet 的未确认窗口，满时拒绝新包并关闭会话。
+we-net 用固定容量的环形队列保存未确认消息。`head` 标记最早的未确认项，`size` 记录有效项数。槽位下标和 APP 序号分别回绕。队列满时拒绝新包并关闭会话。
 
 | 操作 | 前置条件和效果 | 成本与注意事项 |
 | --- | --- | --- |
 | `Push(p)` | 拒绝 nil、零序号、满窗口。已有发送历史则要求 `p.Seq == nextSeq(lastSeq)`。成功后追加 | 首项本身允许任意非零值，正常起点由 Sequence 保证。满时不会覆盖最旧项 |
-| `Ack(x)` | 有效新确认移除已确认前缀，更新 `ackSeq` 和 `minSeq` | 当前实现扫描并原地压缩切片，推进一次最坏 O(窗口长度) |
+| `Ack(x)` | 清空已确认的槽位并推进队首，更新 `ackSeq` | 释放 k 条时耗时 O(k)，其余项留在原位 |
 | `CanResumeFrom(x)` | 判断是否还持有对端接下来需要的完整后缀 | 只查边界，不改变窗口 |
 | `GetUnacked(x)` | 按原顺序取环上晚于 x 的项 | 线性遍历，返回新切片，里面仍是原包指针 |
-| `Clear()` | 重置逻辑长度、`minSeq`、`lastSeq`、`ackSeq` | 用于全新会话。裁短切片可能保留底层数组中的旧指针 |
+| `Clear()` | 清空有效槽位，重置 `head`、`size`、`lastSeq` 和 `ackSeq` | 释放所有包引用，保留底层数组 |
 
 `MinSeq()` 与 `MaxSeq()` 描述**现存未确认项**。全部确认后两者都为 0，但 `lastSeq` 和 `ackSeq` 仍可能等于 106。若此时对方恢复时报告 105，发送方已经找不到 106，无法接续。
 
@@ -445,7 +447,7 @@ we-net 沿用 csNet 的未确认窗口，满时拒绝新包并关闭会话。
 
 在这个例子中，先 `CanResumeFrom` 再 `GetUnacked` 才能得出可靠的重放清单。单独 `GetUnacked(99)` 仍能返回 101 到 106，看起来有包可发，却无法交付第一条需要的 100。
 
-**源码入口**　[Sequence](../internal/reliable/sequence.go) · [RecvTracker](../internal/reliable/recv_tracker.go) · [SendBuffer](../internal/reliable/buffer.go) · [环绕及确认测试](../internal/reliable/buffer_test.go#L145)
+**源码入口**　[Sequence](../internal/reliable/sequence.go) · [RecvTracker](../internal/reliable/recv_tracker.go) · [SendBuffer](../internal/reliable/buffer.go) · [环绕及确认测试](../internal/reliable/buffer_test.go)
 
 ## 6 两次断线的完整推演
 
@@ -591,7 +593,7 @@ Send(msgID uint16, payload []byte) error
 
 服务端收到 APP 时若没有注册回调，会返回协议错误并关闭会话。客户端未注册时仍推进接收进度。两端都将业务消息号和载荷格式的校验交给应用。
 
-客户端主动发心跳，服务端回显客户端时间戳并附上服务端时间。两者都附带最新接收位置。收到纯 ACK 后无需回包。服务端在数据阶段收到 SESSION 包会终止会话，客户端可以接收 `SESSION_KICKOUT`。
+客户端按 `ServerHello` 下发的固定间隔发送心跳，默认每 5 秒一次，收发 APP 不改变发送节奏。两端默认收包超时为 15 秒。服务端回显客户端时间戳并附上服务端时间。心跳请求和响应都附带最新接收位置。收到纯 ACK 后无需回包。服务端在数据阶段收到 SESSION 包会终止会话，客户端可以接收 `SESSION_KICKOUT`。
 
 ### 7.5 断线和清理
 

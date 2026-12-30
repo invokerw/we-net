@@ -364,11 +364,9 @@ func (s *SessionImpl) sendLoop() {
 }
 
 func (s *SessionImpl) writePacket(ctx context.Context, conn protocol.Link, packet *codec.Packet) error {
-	data, err := s.packetCodec.EncodePacket(packet)
-	if err != nil {
-		return err
-	}
-	return conn.WriteRecord(ctx, data)
+	return s.packetCodec.WithEncodedPacket(packet, func(frame []byte) error {
+		return conn.WriteRecord(ctx, frame)
+	})
 }
 
 func (s *SessionImpl) enqueue(packet *codec.Packet) error {

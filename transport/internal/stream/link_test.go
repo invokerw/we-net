@@ -3,6 +3,7 @@ package stream
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -72,6 +73,38 @@ func TestOnlyCompletePrefixDelivered(t *testing.T) {
 type shortConn struct{ net.Conn }
 
 func (c shortConn) Write(p []byte) (int, error) { return c.Conn.Write(p[:min(1, len(p))]) }
+
+type vectorConn struct {
+	net.Conn
+	write func([][]byte) (int, error)
+}
+
+func (c vectorConn) WriteBuffers(parts [][]byte) (int, error) { return c.write(parts) }
+
+func TestVectorWrites(t *testing.T) {
+	payload := make([]byte, transport.MaxRecordSize)
+	for _, tc := range []struct {
+		n         int
+		err, want error
+	}{
+		{len(payload) + 2, nil, nil},
+		{len(payload), nil, io.ErrShortWrite},
+		{1, io.ErrClosedPipe, io.ErrClosedPipe},
+	} {
+		calls := 0
+		c := &framed{Conn: vectorConn{write: func(parts [][]byte) (int, error) {
+			calls++
+			if len(parts) != 2 || len(parts[0]) != 2 || int(binary.BigEndian.Uint16(parts[0])) != len(payload) ||
+				len(parts[1]) != len(payload) || &parts[1][0] != &payload[0] {
+				t.Fatal("expected prefix and original payload in one vector")
+			}
+			return tc.n, tc.err
+		}}}
+		if err := c.Write(payload); err != tc.want || calls != 1 || c.parts[1] != nil {
+			t.Fatalf("write error=%v calls=%d retained=%t", err, calls, c.parts[1] != nil)
+		}
+	}
+}
 
 func TestShortWrites(t *testing.T) {
 	a, b := net.Pipe()

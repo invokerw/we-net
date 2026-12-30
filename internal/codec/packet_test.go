@@ -130,6 +130,34 @@ func TestBoundaries(t *testing.T) {
 	}
 }
 
+func TestWithEncodedPacket(t *testing.T) {
+	for _, compressed := range []bool{false, true} {
+		c := NewPacketCodec(CompressionConfig{Enabled: compressed})
+		for _, size := range []int{0, 256, 257, 1024, 1025, 4096, 4097, 8192, 8193, MaxPayloadSize} {
+			p := NewAppPacket(7, 3, 88, bytes.Repeat([]byte{42}, size))
+			want, err := c.EncodePacket(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = c.WithEncodedPacket(p, func(frame []byte) error {
+				if cap(frame) != len(frame) || !bytes.Equal(frame, want) {
+					t.Fatalf("wrong frame for %d bytes, compression=%t", size, compressed)
+				}
+				return io.ErrClosedPipe
+			})
+			if err != io.ErrClosedPipe || p.Flags != 0 {
+				t.Fatal("lost write error or changed logical packet", err, p.Flags)
+			}
+		}
+	}
+	if err := NewPacketCodec(CompressionConfig{}).WithEncodedPacket(nil, func([]byte) error {
+		t.Fatal("invalid frame written")
+		return nil
+	}); err == nil {
+		t.Fatal("missing validation error")
+	}
+}
+
 func TestCompression(t *testing.T) {
 	writer := NewPacketCodec(CompressionConfig{Enabled: true})
 	reader := NewPacketCodec(CompressionConfig{})

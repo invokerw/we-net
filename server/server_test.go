@@ -345,6 +345,9 @@ func TestLoginWithoutResumeToken(t *testing.T) {
 	if err != nil || hello.ReconnectTimeoutMs != 0 {
 		t.Fatal("expected resume to be disabled", err)
 	}
+	if hello.HeartbeatIntervalMs != 5000 || hello.HeartbeatTimeoutMs != 15000 {
+		t.Fatal("unexpected default heartbeat parameters", hello)
+	}
 	if err := protocol.WriteControl(ctx, link, pb.SessionMsgId_SESSION_AUTH, &pb.SessionAuth{}); err != nil {
 		t.Fatal(err)
 	}

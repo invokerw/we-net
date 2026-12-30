@@ -15,12 +15,16 @@ go test ./benchmark -run '^$' -bench '^BenchmarkEcho$/^we-net$' -benchmem -bench
 
 # 同时选取两层的 TCP 32 连接、1 KiB 用例，每轮固定 10 万次往返
 go test ./benchmark -run '^$' -bench '^BenchmarkEcho$/^(transport|we-net)$/^tcp$/^1024B$/^conns=32$' -benchmem -benchtime=100000x -count=4
+
+# 单独测发送窗口在不同积压深度和确认批量下的维护成本
+go test ./internal/reliable -run '^$' -bench '^BenchmarkSendBufferSlide$' -benchmem -count=5
 ```
 
 - 每条连接建连并成功回显一次后才开始计时。计时不含启动、接入、预热、分位数排序和关闭。we-net 使用匿名认证，保留心跳和累计 ACK，关闭压缩和加密。
 - `echo/s` 是每秒成功往返数。`MB/s` 按双向业务载荷计算，每次计入两倍载荷字节数，不含任何协议头。`B/op` 和 `allocs/op` 包含客户端、服务端和测试驱动在计时期间的堆分配。
 - `p50-us` 和 `p99-us` 是逐次测量的往返延迟，单位为微秒。并发时 `ns/op` 是总耗时除以完成次数，不能作为单次请求的延迟。
 - 回环测试可以比较本机收发成本。跨机带宽、丢包、业务处理、流水线发送和重连都会改变结果，线上容量需要单独压测。
+- [BenchmarkSendBufferSlide](../internal/reliable/buffer_bench_test.go) 先压入 `pending` 条消息，每次操作用一个累计 ACK 释放 `ack` 条，再补入相同条数。`ns/op` 对应这一批操作，计时不含网络、编码和业务载荷分配。
 
 ## 2026-12-29 we-net 层历史结果
 

@@ -12,10 +12,10 @@ import (
 func newManager(t *testing.T) *Manager {
 	t.Helper()
 	cfg := DefaultManagerConfig()
-	if cfg.ReconnectTimeout != 300*time.Second || cfg.HeartbeatTimeout != 5*time.Second || cfg.HeartbeatInterval != time.Second {
+	if cfg.ReconnectTimeout != 300*time.Second || cfg.HeartbeatTimeout != 15*time.Second || cfg.HeartbeatInterval != 5*time.Second {
 		t.Fatal("unexpected manager defaults", cfg)
 	}
-	cfg.HeartbeatTimeout, cfg.ReconnectTimeout = 2*time.Second, 3*time.Second
+	cfg.ReconnectTimeout = 3 * time.Second
 	cfg.PacketCodec = codec.NewPacketCodec(codec.CompressionConfig{})
 	m := NewManager(cfg)
 	t.Cleanup(m.Close)
@@ -34,7 +34,7 @@ func TestManagerLifecycle(t *testing.T) {
 			destroyed = append(destroyed, s)
 		})
 		s := m.NewSession(newPipe(1), "player", "data")
-		if s.ID() != 1 || m.HeartbeatInterval() != time.Second || m.GetSession(s.ID()) != nil || m.GetSessionByUserID("player") != nil {
+		if s.ID() != 1 || m.HeartbeatInterval() != 5*time.Second || m.GetSession(s.ID()) != nil || m.GetSessionByUserID("player") != nil {
 			t.Fatal("published before registration")
 		}
 		if m.AddSession(s) != nil || m.GetSessionImplByUserID("player") != s || m.GetSession(s.ID()) != s || s.AuthData() != "data" {
@@ -44,7 +44,12 @@ func TestManagerLifecycle(t *testing.T) {
 		if st := m.SessionStats(); st != (SessionStats{Total: 1, Connected: 1}) {
 			t.Fatal(st)
 		}
-		time.Sleep(3 * time.Second)
+		time.Sleep(m.config.HeartbeatTimeout)
+		synctest.Wait()
+		if s.State() != session.StateConnected {
+			t.Fatal("disconnected before exceeding the heartbeat timeout")
+		}
+		time.Sleep(time.Second)
 		synctest.Wait()
 		if st := m.SessionStats(); st.Disconnected != 1 || st.Connected != 0 || m.GetSessionByUserID("player") != s {
 			t.Fatal(st)
@@ -56,7 +61,8 @@ func TestManagerLifecycle(t *testing.T) {
 		if s.State() != session.StateConnected || s.IsReconnectTimeout(0) {
 			t.Fatal("stale timeout closed a resumed session")
 		}
-		time.Sleep(8 * time.Second)
+		// 超时断开、恢复期满关闭和移除索引各需要一次扫描。
+		time.Sleep(m.config.HeartbeatTimeout + m.config.ReconnectTimeout + 3*time.Second)
 		synctest.Wait()
 		if m.SessionStats().Total != 0 || len(destroyed) != 1 || destroyed[0] != s {
 			t.Fatal("expired session not removed exactly once", m.SessionStats(), destroyed)

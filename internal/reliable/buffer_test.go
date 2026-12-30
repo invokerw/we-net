@@ -64,6 +64,53 @@ func TestBufferWrap(t *testing.T) {
 	}
 }
 
+func TestRingAndSequenceWrapTogether(t *testing.T) {
+	b := NewSendBuffer(4)
+	const last = math.MaxUint32
+	push := func(seqs ...uint32) {
+		t.Helper()
+		for _, seq := range seqs {
+			if err := b.Push(app(seq)); err != nil {
+				t.Fatal(seq, err)
+			}
+		}
+	}
+	push(last-3, last-2, last-1, last)
+	if n, err := b.Ack(last - 2); n != 2 || err != nil {
+		t.Fatal(n, err)
+	}
+	push(1, 2)
+	if b.MinSeq() != last-1 || b.MaxSeq() != 2 || !b.CanResumeFrom(last) || b.CanResumeFrom(0) {
+		t.Fatal("incorrect wrapped resume window")
+	}
+	if err := b.Push(app(3)); !errors.Is(err, ErrBufferFull) {
+		t.Fatal("overwrote full ring", err)
+	}
+	if n, err := b.Ack(0); err != nil || n != 0 || b.Size() != 4 {
+		t.Fatal("zero ACK released records at wrap", n, err)
+	}
+	if n, err := b.Ack(3); !errors.Is(err, ErrInvalidAck) || n != 0 || b.Size() != 4 {
+		t.Fatal("future ACK released records at wrap", n, err)
+	}
+	snapshot := b.GetUnacked(last - 1)
+	if n, err := b.Ack(1); n != 3 || err != nil || b.Size() != 1 || b.MinSeq() != 2 {
+		t.Fatal("ACK across both boundaries", n, err)
+	}
+	if n, err := b.Ack(last); n != 0 || err != nil {
+		t.Fatal("stale ACK changed wrapped window", n, err)
+	}
+	push(3, 4, 5)
+	b.Clear()
+	for _, item := range b.items {
+		if item != (BufferItem{}) {
+			t.Fatal("clear retained a wrapped item", item)
+		}
+	}
+	if len(snapshot) != 3 || snapshot[0].Seq != last || snapshot[1].Seq != 1 || snapshot[2].Seq != 2 {
+		t.Fatal("replay snapshot lost ordering or aliased ring slots", snapshot)
+	}
+}
+
 func TestTwoDisconnects(t *testing.T) {
 	for _, tc := range []struct{ end, acked, peer uint32 }{{46, 40, 42}, {106, 100, 103}} {
 		b := NewSendBuffer(110)
@@ -148,11 +195,11 @@ func TestSendBufferReuse(t *testing.T) {
 	if b.GetAll()[0] != before[2] || b.CanResumeFrom(1) || !b.CanResumeFrom(2) {
 		t.Fatal("wrong replay window or aliased slice")
 	}
-	if n, err := b.Ack(4); n != 2 || err != nil || b.items[:cap(b.items)][2].Packet != nil {
+	if n, err := b.Ack(4); n != 2 || err != nil || b.items[2].Packet != nil || b.items[0].Packet != nil {
 		t.Fatal("ack retained packet pointers", n, err)
 	}
 	b.Clear()
-	for _, item := range b.items[:cap(b.items)] {
+	for _, item := range b.items {
 		if item.Packet != nil {
 			t.Fatal("clear retained packet pointers")
 		}

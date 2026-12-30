@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -90,26 +91,28 @@ func TestFullSendQueueClosesSession(t *testing.T) {
 type delayedWrite struct {
 	*pipe
 	release chan struct{}
+	frame   []byte
 }
 
-func (d *delayedWrite) WriteRecord(context.Context, []byte) error {
+func (d *delayedWrite) WriteRecord(_ context.Context, frame []byte) error {
 	<-d.release
+	d.frame = bytes.Clone(frame)
 	return io.ErrShortWrite
 }
 
 func TestLateWriteAfterReplay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		old := &delayedWrite{newPipe(0), make(chan struct{})}
+		old := &delayedWrite{pipe: newPipe(0), release: make(chan struct{})}
 		s := start(t, old)
 		defer s.Close()
-		if err := s.Send(0, nil); err != nil {
+		if err := s.Send(0, []byte("first")); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
 		if err := s.HandlePacket(old, codec.NewAppPacket(1, 0, 0, nil)); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.Send(0, nil); err != nil {
+		if err := s.Send(0, []byte("other")); err != nil {
 			t.Fatal(err)
 		}
 		packets := s.sendBuffer.GetAll()
@@ -124,8 +127,11 @@ func TestLateWriteAfterReplay(t *testing.T) {
 		if err != nil || s.State() != session.StateConnected || packets[0].Ack != 0 || len(next.out) != 2 {
 			t.Fatal("stale writer changed connection or replay history", err)
 		}
-		for seq := uint32(1); seq <= 2; seq++ {
-			if p := read(t, next); p.Seq != seq || p.Ack != 1 {
+		if p, err := codec.DecodeFrame(old.frame); err != nil || p.Seq != 1 || p.Ack != 0 || string(p.Payload) != "first" {
+			t.Fatal("replay overwrote the old connection's in-flight frame", p, err)
+		}
+		for i, want := range []string{"first", "other"} {
+			if p := read(t, next); p.Seq != uint32(i+1) || p.Ack != 1 || string(p.Payload) != want {
 				t.Fatal(p)
 			}
 		}

@@ -10,15 +10,53 @@ import (
 	"github.com/invokerw/we-net/transport/internal/record"
 )
 
-type framed struct{ net.Conn }
+type framed struct {
+	net.Conn
+	// Link 只允许一个写协程，读端使用独立的长度前缀。
+	header [2]byte
+	parts  [2][]byte
+	vec    net.Buffers
+}
 
-func NewLink(conn net.Conn, scheme string) transport.Link { return record.New(framed{conn}, scheme) }
-func (c framed) Read() ([]byte, error)                    { return readRecord(c.Conn) }
-func (c framed) Write(payload []byte) error {
-	buf := make([]byte, 2+len(payload))
-	binary.BigEndian.PutUint16(buf, uint16(len(payload)))
-	copy(buf[2:], payload)
-	return writeFull(c.Conn, buf)
+// kcp-go 可在一次 WriteBuffers 内提交前缀和正文，避免单独刷新前缀。
+type bufferWriter interface {
+	WriteBuffers([][]byte) (int, error)
+}
+
+func NewLink(conn net.Conn, scheme string) transport.Link {
+	return record.New(&framed{Conn: conn}, scheme)
+}
+
+func (c *framed) Read() ([]byte, error) { return readRecord(c.Conn) }
+
+func (c *framed) Write(payload []byte) error {
+	binary.BigEndian.PutUint16(c.header[:], uint16(len(payload)))
+	c.parts[0], c.parts[1] = c.header[:], payload
+	defer clear(c.parts[:])
+	switch w := c.Conn.(type) {
+	case *net.TCPConn:
+		// WriteTo 会消费切片，短写时继续写剩余部分。
+		c.vec = c.parts[:]
+		for len(c.vec) > 0 {
+			n, err := c.vec.WriteTo(w)
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return io.ErrShortWrite
+			}
+		}
+		return nil
+	case bufferWriter:
+		n, err := w.WriteBuffers(c.parts[:])
+		if err == nil && n != len(c.header)+len(payload) {
+			return io.ErrShortWrite
+		}
+		return err
+	default:
+		// 包装过的连接可能依赖一次 Write 收到完整记录，保留原有短写处理。
+		return writeFull(w, append(c.header[:], payload...))
+	}
 }
 
 func readRecord(r io.Reader) ([]byte, error) {

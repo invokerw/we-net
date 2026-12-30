@@ -60,6 +60,8 @@ func (d *Driver) address(endpoint string) (string, error) {
 func (d *Driver) link(conn net.Conn) (transport.Link, error) {
 	s := conn.(*native.UDPSession)
 	s.SetStreamMode(true)
+	// 低延迟模式，每 20 ms 更新，快速重传阈值为 2，保留拥塞控制。
+	s.SetNoDelay(1, 20, 2, 0)
 	s.SetWindowSize(d.sendWindow, d.receiveWindow)
 	if !s.SetMtu(d.mtu) {
 		s.Close()

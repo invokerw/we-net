@@ -107,11 +107,13 @@ case <-ctx.Done():
 | 参数 | 默认值 | 含义 |
 | --- | ---: | --- |
 | `MaxPlain` | 8 KiB | 压缩前的单条 APP 载荷字节数上限，按 `len(payload)` 计算，不含帧头 |
-| `HeartbeatInterval` / `HeartbeatTimeout` | 1 秒 / 5 秒 | 客户端请求间隔和两端收包超时 |
+| `HeartbeatInterval` / `HeartbeatTimeout` | 5 秒 / 15 秒 | 客户端固定心跳间隔和两端收包超时，超时必须大于间隔 |
 | `ReconnectTimeout` | 300 秒 | 首次断开后的恢复期限，0 禁用恢复 |
 | `HandshakeTimeout` / `Handshakes` | 10 秒 / 256 | 服务端单次握手时限和并发上限 |
 
-每端每会话最多保留 **1,000 条未确认的 APP**，发送队列固定为 2,000 项，APP 和心跳共用。缓冲区或队列满时，下一次 APP 发送返回错误并关闭会话。即使一直在线，单向推送也应考虑两次 ACK 之间的消息量。单包超限返回 `session.ErrTooLarge`，不消耗序号。
+每端每会话最多保留 **1,000 条未确认的 APP**，发送队列固定为 2,000 项，APP 和心跳共用。缓冲区或队列满时，下一次 APP 发送返回错误并关闭会话。单向推送若只靠心跳捎带 ACK，每秒 200 条就可能在一个默认心跳周期内填满缓冲区。单包超限返回 `session.ErrTooLarge`，不消耗序号。
+
+[KCP 驱动](transport/kcp/kcp.go) 在两端启用低延迟模式 `SetNoDelay(1, 20, 2, 0)`，更新间隔为 20 ms，快速重传阈值为 2，保留拥塞控制。
 
 `srv.Manager().SessionStats()` 统计索引中的会话总数、连接数和断线数。`srv.Stats()` 还提供[累计计数](server/stats.go)。
 
