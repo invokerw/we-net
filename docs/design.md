@@ -28,7 +28,7 @@
 
 ```text
 游戏应用 / Gate
-   │ 注册认证器、OnSessionNew、OnMessage、OnSessionDestroyed
+   │ 配置认证器和 ServerCallbacks
    ▼
 Server ──────── 传输驱动、认证器、统计
    ├─ Listener × N ── Accept ── Conn ── 握手 ── readLoop(Conn, Session)
@@ -496,9 +496,9 @@ sequenceDiagram
 
 若成功响应已完整写出，后续补发失败会退回 `Disconnected`，不再向同一流写第二个握手结果。若尚未成功写出，当前调用方会尝试回失败响应。新项目要进一步区分“尚未写”和“已经写了一部分”，后者只能关流。
 
-**客户端**　`readLoop` 读失败后同步进入 `repair`，将状态切到 `Disconnected`，关闭并清空旧连接，触发 `OnDisconnect`。拨号后发送 `RESUME`，读到正确的成功响应，在 `sendMu` 内验证上行历史、**先** `Ack(serverAck)`、排空队列，再直接重放，安装候选连接。随后状态切回 `Connected`，更新时间，触发 `OnReconnect`，最后返回原读循环继续读下行。
+**客户端**　`readLoop` 读失败后同步进入 `repair`，将状态切到 `Disconnected`，关闭并清空旧连接，触发回调配置中的 `OnDisconnect`。拨号后发送 `RESUME`，读到正确的成功响应，在 `sendMu` 内验证上行历史、**先** `Ack(serverAck)`、排空队列，再直接重放，安装候选连接。随后状态切回 `Connected`，更新时间，触发回调配置中的 `OnReconnect`，最后返回原读循环继续读下行。
 
-`OnReconnect` 触发时下行重放可能还在底层缓冲中。若 UI 需要确认背包、房间或战斗状态已经同步，应等待明确的业务版本或同步结束信号。两端没有共同的原子提交点。
+回调配置中的 `OnReconnect` 触发时下行重放可能还在底层缓冲中。若 UI 需要确认背包、房间或战斗状态已经同步，应等待明确的业务版本或同步结束信号。两端没有共同的原子提交点。
 
 ### 6.3 刚收到恢复成功，连接又断了
 
@@ -631,7 +631,7 @@ Send(msgID uint16, payload []byte) error
 
 ### 7.7 关闭和踢出
 
-`Close` 可重复调用。关闭时更新状态、关闭 `CloseChan()` 和当前连接，释放排队消息和未确认缓冲区。`Kickout` 与普通写入共用写端，最多等待 500 毫秒尝试写出最后的 SESSION 通知，然后关闭会话。客户端使用 `OnClose` 接收原因。
+`Close` 可重复调用。关闭时更新状态、关闭 `CloseChan()` 和当前连接，释放排队消息和未确认缓冲区。`Kickout` 与普通写入共用写端，最多等待 500 毫秒尝试写出最后的 SESSION 通知，然后关闭会话。客户端使用回调配置中的 `OnClose` 接收原因。
 
 `Server.Shutdown` 取消握手和读循环，关闭监听器和管理器，等待连接协程退出。`Client.Close` 取消拨号、握手、读取和重连退避。业务层应在回调之外等待两者完成。
 

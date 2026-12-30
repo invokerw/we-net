@@ -23,13 +23,15 @@ const endpoint = "tcp://127.0.0.1:0"
 
 func serve(t *testing.T, h *observer, opts ...Option) (*Server, string) {
 	t.Helper()
+	opts = append(opts, WithCallbacks(ServerCallbacks{
+		OnSessionNew:       func(s session.Session) { h.opened <- s },
+		OnSessionDestroyed: func(s session.Session) { h.closed <- s },
+		OnMessage:          h.onMessage,
+	}))
 	srv, err := New([]string{endpoint}, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.OnSessionNew(func(s session.Session) { h.opened <- s })
-	srv.OnSessionDestroyed(func(s session.Session) { h.closed <- s })
-	srv.OnMessage(h.onMessage)
 	return srv, startServer(t, srv)
 }
 
@@ -89,6 +91,27 @@ func waitState(t *testing.T, s session.Session, state session.State) {
 	}
 }
 
+func TestWithCallbacksConfiguresServer(t *testing.T) {
+	var messageID uint16
+	callbacks := ServerCallbacks{
+		OnMessage:          func(_ session.Session, id uint16, _ []byte) { messageID = id },
+		OnSessionNew:       func(session.Session) {},
+		OnSessionDestroyed: func(session.Session) {},
+	}
+	srv, err := New([]string{endpoint}, WithCallbacks(callbacks))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(t.Context())
+	if srv.callbacks.OnMessage == nil || srv.callbacks.OnSessionNew == nil || srv.callbacks.OnSessionDestroyed == nil {
+		t.Fatal("callbacks were not configured")
+	}
+	srv.callbacks.OnMessage(nil, 7, nil)
+	if messageID != 7 {
+		t.Fatalf("message callback received %d, want 7", messageID)
+	}
+}
+
 func TestNewRejectsInvalidConfiguration(t *testing.T) {
 	limits := DefaultLimits()
 	limits.Handshakes = 0
@@ -133,12 +156,15 @@ func TestAuthenticationAndReplacement(t *testing.T) {
 	}))
 	req := &pb.SessionAuth{Method: "demo", Payload: []byte("ok"), ClientVersion: "v1", Metadata: map[string]string{"k": "v"}}
 	login := func(closed chan error, auth *pb.SessionAuth) (session.Session, error) {
-		c, err := client.New(ep, client.WithAuth(auth))
+		opts := []client.Option{client.WithAuth(auth)}
+		if closed != nil {
+			opts = append(opts, client.WithCallbacks(client.ClientCallbacks{
+				OnClose: func(_ session.Session, err error) { closed <- err },
+			}))
+		}
+		c, err := client.New(ep, opts...)
 		if err != nil {
 			t.Fatal(err)
-		}
-		if closed != nil {
-			c.OnClose(func(_ session.Session, err error) { closed <- err })
 		}
 		t.Cleanup(func() {
 			closeCtx, stop := context.WithTimeout(context.Background(), 2*time.Second)

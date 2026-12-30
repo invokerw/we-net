@@ -34,10 +34,15 @@ func (c *Client) maintain(ctx context.Context, cancel context.CancelFunc, a *con
 	}()
 	err := c.readLoop(ctx, a)
 	cancel()
+	if c.State() != StateClosing {
+		c.state.Store(int32(StateClosing))
+	}
 	a.s.Close()
 	<-heartbeatDone
-	if c.onClose != nil {
-		c.onClose(a.s, err)
+	// OnClose 观察到的是已经完成资源回收的终态。
+	c.state.Store(int32(StateClosed))
+	if handler := c.callbacks.OnClose; handler != nil {
+		handler(a.s, err)
 	}
 	c.finish(a)
 }
@@ -61,16 +66,24 @@ func (c *Client) readLoop(ctx context.Context, a *connection) error {
 				continue
 			}
 			if !errors.Is(err, session.ErrClosed) {
+				c.state.Store(int32(StateClosing))
 				return err
 			}
 		}
 		if reconnectTimeout == 0 || errors.Is(err, session.ProtocolError) {
+			c.state.Store(int32(StateClosing))
 			return err
 		}
 		s.Disconnect(conn)
+		if s.State() != session.StateDisconnected {
+			c.state.Store(int32(StateClosing))
+			return session.ErrClosed
+		}
+		c.state.Store(int32(StateDisconnected))
+		c.recordStats(func(stats *Stats) { stats.Disconnects++ })
 		retryCtx, stop := context.WithTimeout(ctx, reconnectTimeout)
-		if c.onDisconnect != nil {
-			c.onDisconnect(s, err)
+		if handler := c.callbacks.OnDisconnect; handler != nil {
+			handler(s, err)
 		}
 		err = c.reconnect(retryCtx, a)
 		stop()
@@ -78,32 +91,57 @@ func (c *Client) readLoop(ctx context.Context, a *connection) error {
 			return nil
 		}
 		if err != nil {
+			c.state.Store(int32(StateClosing))
 			return err
+		}
+		c.state.Store(int32(StateConnected))
+		if handler := c.callbacks.OnReconnect; handler != nil {
+			handler(s)
 		}
 	}
 	return nil
 }
 
 func (c *Client) reconnect(ctx context.Context, a *connection) error {
-	for delay := 100 * time.Millisecond; ; delay = min(2*delay, 2*time.Second) {
+	policy := c.reconnectPolicy
+	if len(policy.Backoff) == 0 {
+		policy = DefaultReconnectPolicy()
+	}
+	for attempt := 0; policy.MaxAttempts == 0 || attempt < policy.MaxAttempts; attempt++ {
+		delay := policy.Backoff[min(attempt, len(policy.Backoff)-1)]
+		if policy.Jitter {
+			delay = addJitter(delay)
+		}
 		select {
 		case <-ctx.Done():
 			return session.SessionGone
-		case <-time.After(delay/2 + rand.N(delay/2)):
+		case <-time.After(delay):
 		}
-		attempt, cancel := context.WithTimeout(ctx, handshakeTimeout)
-		err := c.resume(attempt, a)
+		attemptCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+		c.recordStats(func(stats *Stats) { stats.ResumeAttempts++ })
+		err := c.resume(attemptCtx, a)
 		cancel()
 		if err == nil {
-			c.mu.Lock()
-			c.stats.ResumeSuccesses++
-			c.mu.Unlock()
+			c.recordStats(func(stats *Stats) { stats.ResumeSuccesses++ })
 			return nil
+		}
+		c.recordStats(func(stats *Stats) { stats.ResumeFailures++ })
+		if c.logger != nil {
+			c.logger.Warn("resume attempt failed", "attempt", attempt+1, "error", err)
 		}
 		if errors.Is(err, session.SessionGone) || errors.Is(err, session.CursorMismatch) || errors.Is(err, session.ProtocolError) || errors.Is(err, session.EncryptionMismatch) || errors.Is(err, session.Shutdown) {
 			return err
 		}
 	}
+	return session.SessionGone
+}
+
+func addJitter(delay time.Duration) time.Duration {
+	if delay <= 1 {
+		return delay
+	}
+	span := int64(delay / 2)
+	return delay/2 + time.Duration(rand.Int64N(span+1))
 }
 
 func (c *Client) resume(ctx context.Context, a *connection) (err error) {

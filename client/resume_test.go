@@ -53,13 +53,17 @@ func TestHelloTimersWithResumeDisabled(t *testing.T) {
 		a := testConnection(t, link, &pb.ServerHello{MaxPlainBytes: 4096, HeartbeatIntervalMs: 10, HeartbeatTimeoutMs: 25, ReconnectTimeoutMs: 0}, nil)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		c := &Client{current: a}
 		var closeErr error
-		c.OnClose(func(_ session.Session, err error) { closeErr = err })
-		c.OnDisconnect(func(session.Session, error) {
-			t.Error("unexpected reconnect")
-			cancel()
-		})
+		c := &Client{
+			current: a,
+			callbacks: ClientCallbacks{
+				OnClose: func(_ session.Session, err error) { closeErr = err },
+				OnDisconnect: func(session.Session, error) {
+					t.Error("unexpected reconnect")
+					cancel()
+				},
+			},
+		}
 		go c.maintain(ctx, cancel, a)
 		time.Sleep(24 * time.Millisecond)
 		synctest.Wait()
@@ -70,6 +74,32 @@ func TestHelloTimersWithResumeDisabled(t *testing.T) {
 		synctest.Wait()
 		if !errors.Is(closeErr, context.DeadlineExceeded) || a.s.State() != session.StateClosed || c.Stats().DialAttempts != 0 {
 			t.Fatal("expected timeout without redial", closeErr, a.s.State(), c.Stats())
+		}
+	})
+}
+
+type offlineDriver struct{ *tcp.Driver }
+
+func (offlineDriver) Dial(context.Context, string) (transport.Link, error) {
+	return nil, errors.New("offline")
+}
+
+func TestReconnectRepeatsLastBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &Client{
+			driver:       offlineDriver{tcp.New()},
+			statsEnabled: true,
+			reconnectPolicy: ReconnectPolicy{
+				Backoff:     []time.Duration{time.Second, 2 * time.Second},
+				MaxAttempts: 3,
+			},
+		}
+		start := time.Now()
+		if err := c.reconnect(t.Context(), &connection{}); !errors.Is(err, session.SessionGone) {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 5*time.Second || c.Stats().ResumeFailures != 3 {
+			t.Fatalf("expected delays of 1s, 2s, 2s, got %v with stats %+v", elapsed, c.Stats())
 		}
 	})
 }

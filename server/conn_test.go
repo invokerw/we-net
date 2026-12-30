@@ -100,30 +100,35 @@ func TestCallbacksReleaseHandshakeSlot(t *testing.T) {
 			defer cancel()
 			limits := DefaultLimits()
 			limits.Handshakes = 1
-			srv, err := New([]string{endpoint}, WithLimits(limits), WithAuthenticator("demo", func(_ context.Context, req *pb.SessionAuth) (*AuthResult, error) {
-				user := string(req.Payload)
-				return &AuthResult{UserID: user, UserData: user}, nil
-			}))
-			if err != nil {
-				t.Fatal(err)
-			}
 			entered, release := make(chan struct{}), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
 			defer unblock()
 			block := sync.OnceFunc(func() { close(entered); <-release })
 			h := observe()
-			srv.OnSessionNew(func(s session.Session) {
-				if event == "new" && s.AuthData() == "alice" {
-					block()
-				}
-				h.opened <- s
-			})
-			srv.OnSessionDestroyed(func(s session.Session) {
-				if event == "replacement" && s.AuthData() == "alice" {
-					block()
-				}
-			})
-			srv.OnMessage(h.onMessage)
+			srv, err := New([]string{endpoint},
+				WithLimits(limits),
+				WithAuthenticator("demo", func(_ context.Context, req *pb.SessionAuth) (*AuthResult, error) {
+					user := string(req.Payload)
+					return &AuthResult{UserID: user, UserData: user}, nil
+				}),
+				WithCallbacks(ServerCallbacks{
+					OnSessionNew: func(s session.Session) {
+						if event == "new" && s.AuthData() == "alice" {
+							block()
+						}
+						h.opened <- s
+					},
+					OnSessionDestroyed: func(s session.Session) {
+						if event == "replacement" && s.AuthData() == "alice" {
+							block()
+						}
+					},
+					OnMessage: h.onMessage,
+				}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
 			ep := startServer(t, srv)
 			login := func(user string) session.Session {
 				t.Helper()

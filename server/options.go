@@ -11,6 +11,7 @@ import (
 	"github.com/invokerw/we-net/internal/protocol/secure"
 	intsession "github.com/invokerw/we-net/internal/session"
 	pb "github.com/invokerw/we-net/proto"
+	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 )
 
@@ -58,6 +59,22 @@ type serverConfig struct {
 }
 
 type Option func(*Server) error
+
+// ServerCallbacks contains optional callbacks for the server lifecycle.
+// Configure callbacks with WithCallbacks before the server starts.
+type ServerCallbacks struct {
+	OnMessage          func(session.Session, uint16, []byte)
+	OnSessionNew       func(session.Session)
+	OnSessionDestroyed func(session.Session)
+}
+
+// WithCallbacks configures all server lifecycle callbacks.
+func WithCallbacks(callbacks ServerCallbacks) Option {
+	return func(s *Server) error {
+		s.callbacks = callbacks
+		return nil
+	}
+}
 
 func WithDriver(d transport.Driver) Option {
 	return func(s *Server) error {

@@ -7,22 +7,15 @@ import (
 	"github.com/invokerw/we-net/session"
 )
 
-// OnMessage 在启动监听前注册，接收 APP 的业务消息号和解压后的原始载荷。
-func (s *Server) OnMessage(handler func(session.Session, uint16, []byte)) { s.onMessage = handler }
-
-func (s *Server) OnSessionNew(handler func(session.Session)) { s.onSessionNew = handler }
-
-func (s *Server) OnSessionDestroyed(handler func(session.Session)) { s.onSessionDestroyed = handler }
-
 // 仅在首次认证时安装计数和消息回调，恢复连接时沿用原会话。
 func (s *Server) newSession(link protocol.Link, auth *AuthResult) *intsession.SessionImpl {
 	sess := s.manager.NewSession(link, auth.UserID, auth.UserData)
 	sess.SetPacketHooks(func() { s.stats.sent.Add(1) }, func() { s.stats.received.Add(1) })
 	sess.OnMessage(func(msgID uint16, payload []byte) error {
-		if s.onMessage == nil {
+		if s.callbacks.OnMessage == nil {
 			return session.ProtocolError
 		}
-		s.onMessage(sess, msgID, payload)
+		s.callbacks.OnMessage(sess, msgID, payload)
 		return nil
 	})
 	return sess
@@ -39,8 +32,8 @@ func (s *Server) registerSession(link protocol.Link, sess *intsession.SessionImp
 			s.kickReplacedSession(replaced)
 		}
 		// 顶号通知期间，本次登录也可能已被另一条连接替换。
-		if s.onSessionNew != nil && sess.State() != session.StateClosed {
-			s.onSessionNew(sess)
+		if s.callbacks.OnSessionNew != nil && sess.State() != session.StateClosed {
+			s.callbacks.OnSessionNew(sess)
 		}
 	}
 	return handshakeResult{link: link, sess: sess, notify: notify}, nil
@@ -54,7 +47,7 @@ func (s *Server) kickReplacedSession(sess *intsession.SessionImpl) {
 
 func (s *Server) sessionDestroyed(sess *intsession.SessionImpl) {
 	s.stats.destroyed.Add(1)
-	if s.onSessionDestroyed != nil {
-		s.onSessionDestroyed(sess)
+	if s.callbacks.OnSessionDestroyed != nil {
+		s.callbacks.OnSessionDestroyed(sess)
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"github.com/invokerw/we-net/internal/codec"
 	"github.com/invokerw/we-net/internal/protocol"
 	intsession "github.com/invokerw/we-net/internal/session"
-	"github.com/invokerw/we-net/session"
 	"github.com/invokerw/we-net/transport"
 	"github.com/invokerw/we-net/transport/drivers"
 )
@@ -39,14 +38,12 @@ type Server struct {
 	workers   sync.WaitGroup
 	slots     chan struct{}
 
-	onMessage          func(session.Session, uint16, []byte)
-	onSessionNew       func(session.Session)
-	onSessionDestroyed func(session.Session)
+	callbacks ServerCallbacks
 
 	stats serverStats
 }
 
-// New 创建会话管理器。回调应在启动监听前注册。
+// New 创建会话管理器。回调通过 Option 在构造阶段配置。
 func New(listen []string, opts ...Option) (*Server, error) {
 	if len(listen) == 0 {
 		return nil, errors.New("server: listener required")

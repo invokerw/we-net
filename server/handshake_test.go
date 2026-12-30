@@ -32,6 +32,13 @@ func TestHandshakeOnAllTransports(t *testing.T) {
 			serverOpts := []Option{
 				WithLimits(limits), WithCompression(true),
 				WithDriver(ws.NewTLS(ws.WithTLSConfig(&tls.Config{Certificates: cert.TLS.Certificates}))),
+				WithCallbacks(ServerCallbacks{
+					OnMessage: func(s session.Session, id uint16, payload []byte) {
+						if err := s.Send(id, payload); err != nil {
+							t.Error(err)
+						}
+					},
+				}),
 			}
 			clientOpts := []client.Option{client.WithDriver(ws.NewTLS(ws.WithHTTPClient(cert.Client())))}
 			if mode == "encrypted" {
@@ -46,11 +53,6 @@ func TestHandshakeOnAllTransports(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			srv.OnMessage(func(s session.Session, id uint16, payload []byte) {
-				if err := s.Send(id, payload); err != nil {
-					t.Error(err)
-				}
-			})
 			if err := srv.Start(); err != nil {
 				t.Fatal(err)
 			}
@@ -68,13 +70,15 @@ func checkHandshakeEcho(t *testing.T, endpoint string, maxPlain int, opts ...cli
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	replies := make(chan message, 1)
+	opts = append(opts, client.WithCallbacks(client.ClientCallbacks{
+		OnMessage: func(_ session.Session, id uint16, payload []byte) { replies <- message{id, payload} },
+	}))
 	c, err := client.New(endpoint, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close(ctx)
-	replies := make(chan message, 1)
-	c.OnMessage(func(_ session.Session, id uint16, payload []byte) { replies <- message{id, payload} })
 	s, err := c.Connect(ctx)
 	if err != nil {
 		t.Fatal(err)

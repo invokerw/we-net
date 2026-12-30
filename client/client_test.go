@@ -82,28 +82,36 @@ func TestAutomaticResume(t *testing.T) {
 	}
 	up, down := make(chan message, 2), make(chan message, 2)
 	closed := make(chan error, 2)
-	srv, err := server.New([]string{"tcp://127.0.0.1:0"}, server.WithCompression(true))
+	srv, err := server.New([]string{"tcp://127.0.0.1:0"},
+		server.WithCompression(true),
+		server.WithCallbacks(server.ServerCallbacks{
+			OnSessionNew: func(s session.Session) {
+				s.OnResume(func() { upResumed <- s })
+				opened <- s
+			},
+			OnMessage: func(_ session.Session, id uint16, payload []byte) { up <- message{id, payload} },
+		}),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.OnSessionNew(func(s session.Session) {
-		s.OnResume(func() { upResumed <- s })
-		opened <- s
-	})
-	srv.OnMessage(func(_ session.Session, id uint16, payload []byte) { up <- message{id, payload} })
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
 	defer srv.Shutdown(ctx)
 	driver := &gatedDriver{Driver: tcp.New(), allow: make(chan struct{}), retry: make(chan struct{}, 1)}
-	c, err := client.New("tcp://"+srv.ListenAddrs()[0], client.WithDriver(driver))
+	c, err := client.New("tcp://"+srv.ListenAddrs()[0],
+		client.WithDriver(driver),
+		client.WithCallbacks(client.ClientCallbacks{
+			OnDisconnect: func(s session.Session, _ error) { lost <- s },
+			OnClose:      func(_ session.Session, err error) { closed <- err },
+			OnMessage:    func(_ session.Session, id uint16, payload []byte) { down <- message{id, payload} },
+		}),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close(ctx)
-	c.OnDisconnect(func(s session.Session, _ error) { lost <- s })
-	c.OnClose(func(_ session.Session, err error) { closed <- err })
-	c.OnMessage(func(_ session.Session, id uint16, payload []byte) { down <- message{id, payload} })
 	var wg sync.WaitGroup
 	var sessions [6]session.Session
 	for i := range sessions {

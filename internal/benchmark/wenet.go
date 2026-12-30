@@ -20,28 +20,28 @@ func runWeNet(ctx context.Context, fail context.CancelCauseFunc, cfg Config, tim
 			err = errors.Join(err, stopErr)
 		}
 	}
-	srv, err := server.New([]string{cfg.Transport + "://127.0.0.1:0"})
+	srv, err := server.New([]string{cfg.Transport + "://127.0.0.1:0"}, server.WithCallbacks(server.ServerCallbacks{
+		OnMessage: func(s session.Session, id uint16, payload []byte) {
+			if err := s.Send(id, payload); err != nil {
+				fail(err)
+			}
+		},
+	}))
 	if err != nil {
 		return nil, err
 	}
 	defer shutdown(srv.Shutdown)
-	srv.OnMessage(func(s session.Session, id uint16, payload []byte) {
-		if err := s.Send(id, payload); err != nil {
-			fail(err)
-		}
-	})
 	if err := srv.Start(); err != nil {
 		return nil, err
 	}
 	endpoint := cfg.Transport + "://" + srv.ListenAddrs()[0]
 	peers := make([]roundTrip, cfg.Conns)
 	for i := range peers {
-		c, err := client.New(endpoint)
-		if err != nil {
-			return nil, err
+		var c *client.Client
+		peers[i], c, err = dialEcho(ctx, fail, endpoint, i)
+		if c != nil {
+			defer shutdown(c.Close)
 		}
-		defer shutdown(c.Close)
-		peers[i], err = dialEcho(ctx, fail, c, i)
 		if err != nil {
 			return nil, fmt.Errorf("connect %d: %w", i, err)
 		}
@@ -58,23 +58,28 @@ func runWeNet(ctx context.Context, fail context.CancelCauseFunc, cfg Config, tim
 	return rtts, nil
 }
 
-func dialEcho(ctx context.Context, fail context.CancelCauseFunc, c *client.Client, index int) (roundTrip, error) {
+func dialEcho(ctx context.Context, fail context.CancelCauseFunc, endpoint string, index int) (roundTrip, *client.Client, error) {
 	replies := make(chan []byte, 1)
-	c.OnDisconnect(func(_ session.Session, err error) { fail(err) })
-	c.OnMessage(func(_ session.Session, id uint16, payload []byte) {
-		if id != 1 {
-			fail(fmt.Errorf("unexpected echo message ID %d", id))
-			return
-		}
-		select {
-		case replies <- payload:
-		default:
-			fail(fmt.Errorf("unexpected extra echo on connection %d", index))
-		}
-	})
+	c, err := client.New(endpoint, client.WithCallbacks(client.ClientCallbacks{
+		OnDisconnect: func(_ session.Session, err error) { fail(err) },
+		OnMessage: func(_ session.Session, id uint16, payload []byte) {
+			if id != 1 {
+				fail(fmt.Errorf("unexpected echo message ID %d", id))
+				return
+			}
+			select {
+			case replies <- payload:
+			default:
+				fail(fmt.Errorf("unexpected extra echo on connection %d", index))
+			}
+		},
+	}))
+	if err != nil {
+		return nil, nil, err
+	}
 	s, err := c.Connect(ctx)
 	if err != nil {
-		return nil, err
+		return nil, c, err
 	}
 	return func(data []byte) ([]byte, error) {
 		if err := s.Send(1, data); err != nil {
@@ -88,5 +93,5 @@ func dialEcho(ctx context.Context, fail context.CancelCauseFunc, c *client.Clien
 		case <-s.CloseChan():
 			return nil, session.ErrClosed
 		}
-	}, nil
+	}, c, nil
 }

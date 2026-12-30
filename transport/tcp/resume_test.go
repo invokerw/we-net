@@ -82,17 +82,21 @@ func TestResumePartialTCPWrite(t *testing.T) {
 	limits := server.DefaultLimits()
 	// 整个测试期间没有心跳，补发完成必须独立于对端的下一次 ACK。
 	limits.HeartbeatInterval, limits.HeartbeatTimeout = 10*time.Second, 30*time.Second
-	s, err := server.New([]string{"tcp://127.0.0.1:0"}, server.WithServerKey(key), server.WithDriver(d), server.WithLimits(limits))
+	s, err := server.New([]string{"tcp://127.0.0.1:0"},
+		server.WithServerKey(key), server.WithDriver(d), server.WithLimits(limits),
+		server.WithCallbacks(server.ServerCallbacks{
+			OnSessionNew: func(sess session.Session) { opened <- sess },
+			OnMessage: func(_ session.Session, id uint16, payload []byte) {
+				if id != 11 {
+					t.Errorf("unexpected message ID %d", id)
+				}
+				messages <- payload
+			},
+		}),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.OnSessionNew(func(sess session.Session) { opened <- sess })
-	s.OnMessage(func(_ session.Session, id uint16, payload []byte) {
-		if id != 11 {
-			t.Errorf("unexpected message ID %d", id)
-		}
-		messages <- payload
-	})
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(context.Background()) }()
 	defer func() {

@@ -19,28 +19,30 @@ go run ./cmd/example/echo -endpoint kcp://127.0.0.1:0
 
 ## 建立会话
 
-服务端在 `Start` 前注册回调，客户端在 `Connect` 前注册回调。下面用消息号 `1` 回显文本，`ctx` 由调用方提供并设置超时。完整的错误处理和退出流程见[回显示例](cmd/example/echo/main.go)。
+服务端通过 `server.WithCallbacks` 在 `New` 时传入回调，客户端通过 `client.WithCallbacks` 在 `New` 时传入回调。下面用消息号 `1` 回显文本，`ctx` 由调用方提供并设置超时。完整的错误处理和退出流程见[回显示例](cmd/example/echo/main.go)。
 
 ```go
-srv, err := server.New([]string{"tcp://127.0.0.1:0"})
+srv, err := server.New([]string{"tcp://127.0.0.1:0"}, server.WithCallbacks(server.ServerCallbacks{
+    OnMessage: func(s session.Session, msgID uint16, payload []byte) {
+        if err := s.Send(msgID, payload); err != nil {
+            log.Print(err)
+        }
+    },
+}))
 if err != nil { return err }
 defer srv.Shutdown(context.Background())
-srv.OnMessage(func(s session.Session, msgID uint16, payload []byte) {
-    if err := s.Send(msgID, payload); err != nil {
-        log.Print(err)
-    }
-})
 if err := srv.Start(); err != nil { return err }
 
-c, err := client.New("tcp://" + srv.ListenAddrs()[0])
+reply := make(chan []byte, 1)
+c, err := client.New("tcp://" + srv.ListenAddrs()[0], client.WithCallbacks(client.ClientCallbacks{
+    OnMessage: func(_ session.Session, msgID uint16, payload []byte) {
+        if msgID == 1 {
+            reply <- payload
+        }
+    },
+}))
 if err != nil { return err }
 defer c.Close(context.Background())
-reply := make(chan []byte, 1)
-c.OnMessage(func(_ session.Session, msgID uint16, payload []byte) {
-    if msgID == 1 {
-        reply <- payload
-    }
-})
 s, err := c.Connect(ctx)
 if err != nil { return err }
 if err := s.Send(1, []byte("hello")); err != nil {
@@ -84,14 +86,14 @@ case <-ctx.Done():
 应用自行约定 `MsgID`（`0`～`65535`）、消息方向和载荷格式，无需向 we-net 注册消息类型。`nil` 和空切片都表示零字节载荷。例如 `s.Send(11, nil)` 可以发送无参数请求，服务端用 `s.Send(12, responseBytes)` 返回结果。每个方向的所有 APP 共享一组序号。
 
 - `s.Send(msgID, payload)` 复制载荷，将 APP 放入未确认缓冲区和发送队列。返回后可复用原切片。成功仅表示本地接管。累计 ACK 随 APP 或心跳捎带，用于释放已确认的消息。业务处理结果需要应用单独确认。
-- `OnMessage` 在读连接的协程中执行。回调收到会话、消息号和解压后的原始载荷，可直接调用 `Send`。应用按消息号校验、解析或转发载荷。服务端未注册回调时收到 APP 会关闭会话，客户端未注册时会跳过回调。耗时处理会推迟后续读包和心跳。
-- `s.Kickout` 由服务端同步尝试写出通知，然后关闭会话。客户端可以在 `c.OnClose` 中用 `errors.As` 读取 `*session.KickoutError`。
+- 回调配置中的 `OnMessage` 在读连接的协程中执行。回调收到会话、消息号和解压后的原始载荷，可直接调用 `Send`。应用按消息号校验、解析或转发载荷。服务端未注册回调时收到 APP 会关闭会话，客户端未注册时会跳过回调。耗时处理会推迟后续读包和心跳。
+- `s.Kickout` 由服务端同步尝试写出通知，然后关闭会话。客户端可以在回调配置的 `OnClose` 中用 `errors.As` 读取 `*session.KickoutError`。
 - `s.Close()` 结束当前会话，关闭 `s.CloseChan()` 并丢弃待发包。服务端在清理循环移除会话时调用 `OnSessionDestroyed`。客户端主动关闭时，服务端仍可能按临时掉线处理。
 - `c.Close(ctx)` 永久关闭客户端并取消重连。`srv.Shutdown(ctx)` 停止接入，取消握手并关闭管理器。两者和 `srv.Wait()` 都需等待相关回调退出，应从回调外调用。
 
 ## 断线恢复
 
-启用恢复时，客户端通过 `c.OnDisconnect` 通知断线，随后退避重拨原端点。两端在 `StateDisconnected` 期间仍可发送 APP。重拨时重新校验 `ServerHello`，加密链路重新换钥。如果压缩方式、消息上限、心跳参数或恢复期限与首次登录不同，客户端终止恢复。恢复请求 `SessionResume.client_received` 报告客户端连续收到的最后一个下行序号。服务端用 `SessionResumeAck.success` 表示结果。
+启用恢复时，客户端通过回调配置的 `OnDisconnect` 通知断线，随后退避重拨原端点。两端在 `StateDisconnected` 期间仍可发送 APP。重拨时重新校验 `ServerHello`，加密链路重新换钥。如果压缩方式、消息上限、心跳参数或恢复期限与首次登录不同，客户端终止恢复。恢复请求 `SessionResume.client_received` 报告客户端连续收到的最后一个下行序号。服务端用 `SessionResumeAck.success` 表示结果。
 
 - 成功时，`server_received` 是服务端连续收到的最后一个上行序号，`0` 表示尚未收到上行 APP。客户端沿用首次认证的 `AuthData()` 和已有业务绑定。
 - 失败时，`reason` 给出公开的失败原因。只有 `RESUME_BUSY` 允许在保留期内重试。空应答视为协议错误。

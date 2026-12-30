@@ -58,15 +58,17 @@ func run() (err error) {
 		serverOpts = append(serverOpts, server.WithServerKey(private))
 		clientOpts = append(clientOpts, client.WithServerPublicKey(public))
 	}
+	serverOpts = append(serverOpts, server.WithCallbacks(server.ServerCallbacks{
+		OnMessage: func(s session.Session, msgID uint16, payload []byte) {
+			if err := s.Send(msgID, payload); err != nil {
+				log.Printf("echo: %v", err)
+			}
+		},
+	}))
 	srv, err := server.New([]string{*endpoint}, serverOpts...)
 	if err != nil {
 		return err
 	}
-	srv.OnMessage(func(s session.Session, msgID uint16, payload []byte) {
-		if err := s.Send(msgID, payload); err != nil {
-			log.Printf("echo: %v", err)
-		}
-	})
 	if err := srv.Start(); err != nil {
 		return err
 	}
@@ -79,22 +81,24 @@ func run() (err error) {
 	defer shutdown(srv.Shutdown)
 	u.Host = srv.ListenAddrs()[0]
 	replies := make(chan []byte, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	clientOpts = append(clientOpts, client.WithCallbacks(client.ClientCallbacks{
+		OnMessage: func(_ session.Session, msgID uint16, payload []byte) {
+			if msgID != echoMsgID {
+				return
+			}
+			select {
+			case replies <- payload:
+			case <-ctx.Done():
+			}
+		},
+	}))
 	c, err := client.New(u.String(), clientOpts...)
 	if err != nil {
 		return err
 	}
 	defer shutdown(c.Close)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	c.OnMessage(func(_ session.Session, msgID uint16, payload []byte) {
-		if msgID != echoMsgID {
-			return
-		}
-		select {
-		case replies <- payload:
-		case <-ctx.Done():
-		}
-	})
 	s, err := c.Connect(ctx)
 	if err != nil {
 		return err
